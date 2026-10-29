@@ -172,30 +172,35 @@ def returns(waves, wins=None):
 
 def dense_returns(waves, rewards, wins=None, elites=None):
     """({segment id: G_0}, {segment id: [G_i]}) over the waves of a round under dense
-    `rewards` (`dense.DenseRewards.returns`), as `returns` passes the outcome back: a
-    segment that reached its cut ends on the mean G_0 of the group played from its
-    save, stepping last to that group's first decision. `elites` maps a segment to the
-    (act, floor) of the elites it won. A segment without decisions has no states to
-    count and is left out, as one without a return is."""
+    `rewards`: G_i is the discounted dense rewards from the decision on
+    (`dense.DenseRewards.returns`) and the outcome, undiscounted, passed back as
+    `returns` passes it. A segment that reached its cut steps last to the first
+    decision of the group played from its save, and goes on with that group's mean
+    dense return D_0 (discounted) and mean outcome (not). `elites` maps a segment to
+    the (act, floor) of the elites it won. A segment without decisions has no states
+    to count and is left out, as one without a return is."""
     table, steps, children, starts, following = {}, {}, defaultdict(list), {}, None
     wins, elites = wins or {}, elites or {}
     for name, wave_segments in reversed(list(waves)):
         for segment in wave_segments:
             if not segment.decisions:
                 continue
-            after = None
+            after, later = None, 0.0
             if segment.outcome in RETURNS:
-                end = RETURNS[segment.outcome] + (wins.get(segment.run_id, 0.0) if segment.outcome == "win" else 0.0)
+                outcome = RETURNS[segment.outcome] + (wins.get(segment.run_id, 0.0) if segment.outcome == "win" else 0.0)
             elif segment.outcome == "reached" and following is not None:
-                child = f"{segment.run_id}:{following}"
-                if not children.get(child):
+                played = children.get(f"{segment.run_id}:{following}")
+                if not played:
                     continue
-                end, after = sum(children[child]) / len(children[child]), starts[child]
+                later = sum(dense for dense, _ in played) / len(played)
+                outcome = sum(outcome for _, outcome in played) / len(played)
+                after = starts[f"{segment.run_id}:{following}"]
             else:
                 continue
-            found = rewards.returns([d.state for d in segment.decisions], end, after, elites.get(segment.run_id, ()))
+            dense = rewards.returns([d.state for d in segment.decisions], after, elites.get(segment.run_id, ()), later)
+            found = [value + outcome for value in dense]
             table[segment.run_id], steps[segment.run_id] = found[0], found
-            children[segment.group].append(found[0])
+            children[segment.group].append((dense[0], outcome))
             starts.setdefault(segment.group, segment.decisions[0].state)
         following = name
     return table, steps

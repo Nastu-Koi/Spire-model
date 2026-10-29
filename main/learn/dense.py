@@ -16,18 +16,20 @@ so that a round sampled once is priced again under other weights:
 - A floor gone up: `floor` a floor. Gold gained (spent is not counted): `gold[act − 1]`
   a coin. A relic gained: `relic` each.
 
-A decision's return is G_i = Σ_{k≥i} γ^(p_{k+1} − p_i) r_k + γ^(p_end − p_i) R_end, with r_k
-the reward of the step from decision k to the next, p a decision's progress
+A decision's return is G_i = D_i + T: the dense rewards from it on, discounted,
+D_i = Σ_{k≥i} γ^(p_{k+1} − p_i) r_k + γ^(p_end − p_i) D_end, and the run's outcome T, the ±1
+with what a win adds, not discounted: however far the end, winning is worth the same.
+r_k is the reward of the step from decision k to the next, p a decision's progress
 ((act − 1) × `ACT_FLOORS` + floor: the floors count again from 1 each act) and γ the
 `discount` a floor. A segment that reached its wave's cut steps last to the first
-decision of the group played on from its save, and R_end is that group's mean G_0; a
-segment the run ended in counts no change of state after its last decision (its ±1
-is the outcome of it), and R_end is the ±1 with what a win adds.
+decision of the group played on from its save: D_end is that group's mean D_0 and T
+its mean outcome. A segment the run ended in counts no change of state after its last
+decision (its ±1 is the outcome of it), and D_end is 0.
 """
 
 from dataclasses import asdict, dataclass
 
-VERSION = "dense-v1"
+VERSION = "dense-v2"  # v1 discounted the outcome too
 HP_SCALE = 80.0  # the maximum HP the potential's weight is for
 ACT_FLOORS = 17  # the floors an act counts for in a decision's progress
 
@@ -75,10 +77,11 @@ class DenseRewards:
             reward += self.relic * (next_relics - relics)
         return reward
 
-    def returns(self, states, end, following=None, elites=()):
-        """[G_i] of a segment whose decisions had `states`: `end` is R_end, `following`
-        the first state of the group played on from the segment's save (None where the
-        run ended in it), `elites` the (act, floor) of each elite it won."""
+    def returns(self, states, following=None, elites=(), later=0.0):
+        """[D_i], the discounted dense rewards from each decision on, of a segment whose
+        decisions had `states`: `following` is the first state of the group played on
+        from the segment's save (None where the run ended in it), `later` that group's
+        mean D_0 (D_end), `elites` the (act, floor) of each elite the segment won."""
         count = len(states)
         rewards = [self.step(states[k], states[k + 1]) for k in range(count - 1)]
         rewards.append(self.step(states[-1], following) if following is not None else 0.0)
@@ -87,7 +90,7 @@ class DenseRewards:
             if before:
                 rewards[before[-1]] += self.elite
         places = [progress(state) for state in states] + [progress(following if following is not None else states[-1])]
-        found, value = [0.0] * count, end
+        found, value = [0.0] * count, later
         for k in reversed(range(count)):
             value = self.discount ** max(0, places[k + 1] - places[k]) * (rewards[k] + value)
             found[k] = value

@@ -65,15 +65,15 @@ def test_a_decisions_return_is_discounted_by_floors_and_an_elite_pays_the_path_t
     rewards = DenseRewards(hp=0.0, max_hp=0.0, elite=0.02, act_boss=0.0, floor=0.0, gold=(0.001, 0.0, 0.0),
                            relic=0.0, discount=0.5)
     states = [state(floor=1), state(floor=1, gold=199), state(floor=3), state(floor=3)]
-    found = rewards.returns(states, -1.0, elites=[(1, 3)])
-    # Decision 3 ends the run: no step after it, the outcome alone.
-    assert found[3] == -1.0
-    assert found[2] == -1.0
+    found = rewards.returns(states, elites=[(1, 3)])
+    # Decision 3 ends the run: no step after it, nothing dense (the outcome is added apart).
+    assert found[3] == 0.0 and found[2] == 0.0
     # The elite on floor 3 is paid on the step out of decision 1, the last before its floor.
-    assert found[1] == pytest.approx(0.25 * (0.02 - 1.0))
+    assert found[1] == pytest.approx(0.25 * 0.02)
     assert found[0] == pytest.approx(0.1 + found[1])
-    # Without rewards and discount every decision has the segment's return.
-    assert NONE.returns(states, 0.5) == [0.5] * 4
+    # What the group played on from the save earned is discounted from the cut.
+    assert rewards.returns(states, state(floor=4), later=1.0)[3] == pytest.approx(0.5)
+    assert NONE.returns(states) == [0.0] * 4
 
 
 def test_a_reached_segment_ends_on_the_group_played_from_its_save():
@@ -86,9 +86,17 @@ def test_a_reached_segment_ends_on_the_group_played_from_its_save():
              Segment("f1", "g", "Ironclad", "loss", [decision(0, "j", "b", state(act=1, floor=16))])]
     table, steps = dense_returns([("act1", first), ("act2", last)], rewards, wins={"f0:act2-0": 0.1})
     assert table["f0:act2-0"] == pytest.approx(1.1) and table["f0:act2-1"] == -1.0
-    # Two floors to the next act's first decision: (act boss + mean of the group) × 0.9².
-    assert table["f0"] == pytest.approx(0.81 * (0.05 + 0.05)) and steps["f0"] == [table["f0"]]
+    # Two floors to the next act's first decision: the act boss is discounted by 0.9², the
+    # outcome the group came to (mean 0.05) is not.
+    assert table["f0"] == pytest.approx(0.81 * 0.05 + 0.05) and steps["f0"] == [table["f0"]]
     assert table["f1"] == -1.0
+    # A later wave's dense rewards are discounted back up the chain; its outcome is not.
+    gold = DenseRewards(hp=0.0, max_hp=0.0, elite=0.0, act_boss=0.0, floor=0.0, gold=(0.0, 0.001, 0.0),
+                        relic=0.0, discount=0.9)
+    rich = [Segment("f0:act2-0", "f0:act2", "Ironclad", "win",
+                    [decision(0, "k", "a", start), decision(1, "l", "a", state(act=2, floor=1, gold=199))])]
+    table, _ = dense_returns([("act1", first[:1]), ("act2", rich)], gold)
+    assert table["f0:act2-0"] == pytest.approx(1.1) and table["f0"] == pytest.approx(0.81 * 0.1 + 1.0)
     # Without rewards the returns are the segments' own.
     plain, plain_steps = dense_returns([("act1", first), ("act2", last)], NONE)
     assert plain == returns([("act1", first), ("act2", last)])
@@ -126,7 +134,7 @@ def test_a_round_is_priced_under_dense_rewards_and_again_when_they_change(tmp_pa
     full = advantages(directory, processes=1, dense="full")
     assert "rewards" not in plain["act1"]
     assert full["act1"]["rewards"] == dict(ARMS["full"].identity(), arm="full")
-    assert full["act1"]["rewards"]["version"] == "dense-v1"
+    assert full["act1"]["rewards"]["version"] == "dense-v2"
     assert advantages(directory, processes=1, dense="full") == full
     fights = advantages(directory, processes=1, dense="fight")
     assert fights["act1"]["rewards"]["arm"] == "fight"
