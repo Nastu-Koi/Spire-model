@@ -78,6 +78,7 @@ from main.demos import rounds as demo_rounds
 from main.learn import batches, clipped, combat_demos, costs, grpo, mixed, potion_prices, streams
 from main.learn.advantage import FILE as ADVANTAGES
 from main.learn.fight_groups import advantages as fight_advantages
+from main.learn.dense import ARMS as DENSE_ARMS
 from main.learn.groups import KIND as GROUPS, advantages as group_advantages
 from main.play import demo_picks, digests, fight_groups as fight_waves, fights as fight_files, groups as act_groups
 from main.play.groups import group_rounds, groups_summary, sample_groups
@@ -135,6 +136,9 @@ class Settings:
     # (`groups.win_bonuses`, from the fights' records): a tie-break among wins that parts
     # the groups whose segments all won. 0 adds nothing.
     win_hp_bonus: float = 0.0
+    # The act groups' dense rewards (`learn.dense.ARMS`: "fight" or "full"), each decision
+    # measured by its own discounted return; None keeps a segment's one return.
+    dense_rewards: str | None = None
     # Stop once an update's mean policy entropy on its act groups' decisions falls below this
     # (`guarded_entropy`: the demonstrations a batch also holds are not the policy's choices).
     min_entropy: float | None = None
@@ -238,6 +242,8 @@ class Settings:
         bonus = self.win_hp_bonus
         if isinstance(bonus, bool) or not isinstance(bonus, (int, float)) or not 0 <= bonus < 1:
             raise ValueError("A win's HP bonus is a weight in [0, 1): a win stays worth more than a loss by most")
+        if self.dense_rewards is not None and self.dense_rewards not in DENSE_ARMS:
+            raise ValueError(f"Dense rewards: one of {', '.join(DENSE_ARMS)}, or none")
         for name in ("fight_group_shares", "fight_hindsight_shares"):
             shares = getattr(self, name)
             if shares is not None and (set(shares) != set(fight_waves.SHARES) or not sum(shares.values()) > 0
@@ -747,7 +753,8 @@ class Driver:
         directory = self.groups / f"round-{iteration}"
         written = group_advantages(directory, drop_uniform=DROP_UNIFORM, win_hp_bonus=self.settings.win_hp_bonus,
                                    explored_on_tree=self.settings.explored_on_tree,
-                                   explored_centered=self.settings.explored_centered)
+                                   explored_centered=self.settings.explored_centered,
+                                   dense=self.settings.dense_rewards)
         found = {wave: dict(
             runs=head["runs"], decisions=head["decisions"], advantage=head["advantage"],
             **{key: head["stats"][key] for key in ("groups", "return_mean", "between_share", "uniform_groups")},
@@ -756,6 +763,7 @@ class Driver:
             r2_within=head["stats"]["baseline"]["r2_within"], explored=head["stats"].get("explored"),
             forked=head["stats"].get("forked"), fights=head["stats"].get("fights"),
             by_ascension=head["stats"].get("by_ascension"),
+            **({"rewards": head["rewards"]["arm"]} if head.get("rewards") else {}),
             **({"explored_outside": head["stats"]["explored_outside"]}
                if (head["stats"].get("explored_outside") or {}).get("decisions") else {}),
             **({"win_bonus": head["stats"]["win_bonus"]} if "win_bonus" in head["stats"] else {}))

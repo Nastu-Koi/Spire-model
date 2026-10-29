@@ -19,6 +19,11 @@ ways so that every decision gets an advantage of its own:
   and what the player has. A few dozen weights, nothing to memorize a run with; the
   corrections sum to zero within a group.
 
+With dense rewards (`dense`, ticket 38) a decision's return is its own: what the
+segment earned from it on, discounted by floors, and what it came to (`segments.
+dense_returns`). The tree and the baseline measure that; a group's statistics, and
+whether it is uniform, take its segments' returns from their first decision.
+
 A group whose segments all came to the same return (a uniform group) has nothing to
 compare: its tree gives 0 and after the parting only the regression's small noise is
 left. With `drop_uniform` such groups are left out, as a segment without a return is:
@@ -41,8 +46,9 @@ from pathlib import Path
 import numpy as np
 
 from main.learn.advantage import header, write
+from main.learn.dense import ARMS
 from main.learn.features import NAMES
-from main.learn.segments import RIDGE, TREE, fit, read_waves, returns, tree
+from main.learn.segments import RIDGE, TREE, dense_returns, fit, read_waves, returns, tree, value_at
 from main.play.fights import fight_rows
 from main.play.groups import groups_summary
 
@@ -71,7 +77,7 @@ def uniform(members, table):
 
 
 def wave_advantages(wave_segments, table, ridge=RIDGE, drop_uniform=False, explored_on_tree=False,
-                    explored_centered=False):
+                    explored_centered=False, steps=None):
     """{segment id: [(macro index, value, advantage)]} of one wave's segments that have
     a return, and the statistics of how they were computed. With `drop_uniform` the
     uniform groups' segments are left out, and the baseline is fitted without them;
@@ -89,13 +95,14 @@ def wave_advantages(wave_segments, table, ridge=RIDGE, drop_uniform=False, explo
     likely down through the shared weights (ticket 33: the sixteenth segment's fixed-set
     entropy fell every round, and rose with the explored decisions' advantages at 0);
     what is left is which proposals did better than the others. The statistics take
-    the advantages before; `centered` has each phase's mean taken off."""
+    the advantages before; `centered` has each phase's mean taken off. With `steps`
+    ({segment id: [G_i]}, dense rewards) each decision is measured by its own return."""
     groups = defaultdict(list)
     for segment in wave_segments:
         if segment.run_id in table:
             groups[segment.group].append(segment)
     kept = {name: members for name, members in groups.items() if not (drop_uniform and uniform(members, table))}
-    weights, r2, fitted = fit(kept, table, ridge)
+    weights, r2, fitted = fit(kept, table, ridge, steps)
     counts, runs = Counter(), {}
     explored, forked = [], []  # the advantages of the explored and of the forked decisions
     explored_at = defaultdict(list)  # the explored decisions' advantages by ascension
@@ -108,23 +115,23 @@ def wave_advantages(wave_segments, table, ridge=RIDGE, drop_uniform=False, explo
     learning = defaultdict(list)  # the explored decisions outside fights that learn, by phase: (segment, place)
     prefix = {}
     for members in kept.values():
-        found, node_counts = tree(members, table)
+        found, node_counts = tree(members, table, steps)
         prefix.update(found)
         counts.update(node_counts)
     for members in kept.values():
-        decisions = [(d.features, table[s.run_id]) for s in members for d in s.decisions]
+        decisions = [(d.features, value_at(table, steps, s, k)) for s in members for k, d in enumerate(s.decisions)]
         if not decisions:
             continue
         mean_features = np.mean([f for f, _ in decisions], axis=0)
         mean_return = sum(r for _, r in decisions) / len(decisions)
         for segment in members:
             entries = []
-            for decision in segment.decisions:
+            for position, decision in enumerate(segment.decisions):
                 if (segment.run_id, decision.index) in prefix:
                     value, advantage = prefix[segment.run_id, decision.index]
                 else:
                     value = mean_return + float(np.dot(weights, np.asarray(decision.features) - mean_features))
-                    advantage = table[segment.run_id] - value
+                    advantage = value_at(table, steps, segment, position) - value
                 entries.append((decision.index, value, advantage))
                 if decision.explored:
                     explored.append(advantage)
@@ -232,16 +239,28 @@ def win_bonuses(directory, waves, weight):
     return found
 
 
+def elite_wins(directory, waves):
+    """{segment id: [(act, floor)]} of the elites each segment of a round's `waves`
+    lived through, from the waves' fight records."""
+    found = defaultdict(list)
+    for wave in waves:
+        for row in fight_rows(directory, wave):
+            if row["kind"] == "elite" and not row["died"]:
+                found[row["run_id"]].append((row["act"], row["floor"]))
+    return dict(found)
+
+
 def advantages(directory, ridge=RIDGE, processes=None, drop_uniform=False, win_hp_bonus=0.0, explored_on_tree=False,
-               explored_centered=False):
+               explored_centered=False, dense=None):
     """Compute and write the advantages of every wave of a round of act groups, the
     uniform groups left out with `drop_uniform` (`wave_advantages`), a win's return
     raised by `win_hp_bonus` times the share of its maximum HP it ended with
     (`win_bonuses`; the round played with fight entries), the explored decisions outside
     fights off the tree at 0 with `explored_on_tree`, those that learn centered by phase
-    with `explored_centered`. Returns {wave: header}; a round
-    holding advantages of this kind, ridge, dropping, bonus and explored rule already is
-    left as it is."""
+    with `explored_centered`, under the dense rewards of the arm `dense` names
+    (`dense.ARMS`; the round played with fight entries) when given. Returns {wave:
+    header}; a round holding advantages of this kind, ridge, dropping, bonus, explored
+    rule and rewards already is left as it is."""
     directory = Path(directory)
     summary_ = groups_summary(directory)
     if summary_ is None:
@@ -255,6 +274,14 @@ def advantages(directory, ridge=RIDGE, processes=None, drop_uniform=False, win_h
         if not summary_.get("fight_entries"):
             raise ValueError("A win's HP bonus reads the HP from the fights' records: play the round with fight entries")
         identity["win_hp_bonus"] = win_hp_bonus
+    rewards = None
+    if dense is not None:
+        if dense not in ARMS:
+            raise ValueError(f"Dense rewards: one of {', '.join(ARMS)}")
+        if not summary_.get("fight_entries"):
+            raise ValueError("Dense rewards read the elites won from the fights' records: play the round with fight entries")
+        rewards = ARMS[dense]
+        identity["rewards"] = dict(rewards.identity(), arm=dense)
     if explored_on_tree:
         identity["explored_on_tree"] = True
     if explored_centered:
@@ -264,14 +291,19 @@ def advantages(directory, ridge=RIDGE, processes=None, drop_uniform=False, win_h
            and found[wave].get("win_hp_bonus", 0.0) == win_hp_bonus
            and found[wave].get("explored_on_tree", False) == explored_on_tree
            and found[wave].get("explored_centered", False) == explored_centered
+           and found[wave].get("rewards") == identity.get("rewards")
            and all(found[wave].get(key) == value for key, value in identity.items()) for wave in summary_["waves"]):
         return found
     waves = list(read_waves(directory, summary_["waves"], processes).items())
     bonuses = win_bonuses(directory, summary_["waves"], win_hp_bonus) if win_hp_bonus else {}
-    table = returns(waves, bonuses)
+    if rewards is None:
+        table, steps = returns(waves, bonuses), None
+    else:
+        table, steps = dense_returns(waves, rewards, bonuses, elite_wins(directory, summary_["waves"]))
     written = {}
     for wave, wave_segments in waves:
-        runs, stats = wave_advantages(wave_segments, table, ridge, drop_uniform, explored_on_tree, explored_centered)
+        runs, stats = wave_advantages(wave_segments, table, ridge, drop_uniform, explored_on_tree, explored_centered,
+                                      steps)
         if win_hp_bonus:
             won = [s.run_id for s in wave_segments if s.outcome == "win"]
             given = [bonuses[run_id] for run_id in won if run_id in bonuses]

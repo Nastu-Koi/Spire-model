@@ -10,6 +10,10 @@ node is a frame every segment that reached it saw alike (same public state and
 candidates), and the node branches by the action chosen there; a node reached by at
 least two segments has their mean return as its value.
 
+Under dense rewards (`dense_returns`, `main/learn/dense.py`) each decision has a
+return of its own, what the segment earned from it on, discounted by floors, and what
+it came to; the tree and the regression then measure a decision by it (`value_at`).
+
 A segment is read with what pricing its decisions needs and nothing else of its
 frames (`read_waves`): from its wave's digest (`play.digests`), or from the shards.
 
@@ -50,6 +54,8 @@ class Decision:
     forked: bool = False  # given at a hindsight fork (`RolloutRunner.run(hindsight=)`)
     fight: bool = False  # made inside a fight
     phase: str | None = None  # the frame's phase; none in a digest written before it was kept
+    # (act, floor, hp, max_hp, gold, relics) as the digest has them: what dense rewards count (`dense`).
+    state: tuple | None = None
 
 
 @dataclass(slots=True)
@@ -87,9 +93,10 @@ def _digested(entry):
     count = len(digests.STATE)
     for index, key, action, act, floor, *rest in entry["decisions"]:
         state, (fight, explored, forked, *phase) = rest[:count], rest[count:]
-        decisions.append(Decision(index, key, tuple(action),
-                                  summary(character, act, floor, dict(zip(digests.STATE, state)), fight),
-                                  explored, forked, bool(fight), phase[0] if phase else None))
+        values = dict(zip(digests.STATE, state))
+        decisions.append(Decision(index, key, tuple(action), summary(character, act, floor, values, fight),
+                                  explored, forked, bool(fight), phase[0] if phase else None,
+                                  (act, floor, values["hp"], values["max_hp"], values["gold"], values["relics"])))
     return Segment(entry["run_id"], entry["group"], character, entry["outcome"], decisions, entry.get("ascension"),
                    entry.get("frameless", 0))
 
@@ -163,7 +170,44 @@ def returns(waves, wins=None):
     return table
 
 
-def tree(members, table):
+def dense_returns(waves, rewards, wins=None, elites=None):
+    """({segment id: G_0}, {segment id: [G_i]}) over the waves of a round under dense
+    `rewards` (`dense.DenseRewards.returns`), as `returns` passes the outcome back: a
+    segment that reached its cut ends on the mean G_0 of the group played from its
+    save, stepping last to that group's first decision. `elites` maps a segment to the
+    (act, floor) of the elites it won. A segment without decisions has no states to
+    count and is left out, as one without a return is."""
+    table, steps, children, starts, following = {}, {}, defaultdict(list), {}, None
+    wins, elites = wins or {}, elites or {}
+    for name, wave_segments in reversed(list(waves)):
+        for segment in wave_segments:
+            if not segment.decisions:
+                continue
+            after = None
+            if segment.outcome in RETURNS:
+                end = RETURNS[segment.outcome] + (wins.get(segment.run_id, 0.0) if segment.outcome == "win" else 0.0)
+            elif segment.outcome == "reached" and following is not None:
+                child = f"{segment.run_id}:{following}"
+                if not children.get(child):
+                    continue
+                end, after = sum(children[child]) / len(children[child]), starts[child]
+            else:
+                continue
+            found = rewards.returns([d.state for d in segment.decisions], end, after, elites.get(segment.run_id, ()))
+            table[segment.run_id], steps[segment.run_id] = found[0], found
+            children[segment.group].append(found[0])
+            starts.setdefault(segment.group, segment.decisions[0].state)
+        following = name
+    return table, steps
+
+
+def value_at(table, steps, segment, position):
+    """A segment's return from its `position`-th decision on: its own under dense
+    rewards (`steps`), the segment's otherwise."""
+    return table[segment.run_id] if steps is None else steps[segment.run_id][position]
+
+
+def tree(members, table, steps=None):
     """The advantages on the shared prefix of one group: {(segment id, macro index):
     (node value, advantage)} and the counts of the tree's nodes. A node's value is the
     mean return of the segments that reached it and did not explore there: an explored
@@ -171,7 +215,8 @@ def tree(members, table):
     own it would lower the value when worse, handing the policy's actions an advantage
     of no choice of theirs (ticket 33: +0.01 to +0.03 at the nodes with an explored
     sibling); the explored ones are measured against it too. A node every segment
-    explored at takes the mean of all."""
+    explored at takes the mean of all. With `steps` (dense rewards) a segment counts
+    there its return from the node on."""
     found, counts = {}, Counter()
 
     def visit(reached, depth):
@@ -185,7 +230,7 @@ def tree(members, table):
             if len(same) < 2:
                 continue
             plain = [s for s in same if not s.decisions[depth].explored] or same
-            value = sum(table[s.run_id] for s in plain) / len(plain)
+            value = sum(value_at(table, steps, s, depth) for s in plain) / len(plain)
             by_action = defaultdict(list)
             for segment in same:
                 by_action[segment.decisions[depth].action].append(segment)
@@ -195,7 +240,7 @@ def tree(members, table):
                 counts["branching_nodes"] += 1
                 counts["branching_decisions"] += len(same)
             for chosen in by_action.values():
-                quality = sum(table[s.run_id] for s in chosen) / len(chosen)
+                quality = sum(value_at(table, steps, s, depth) for s in chosen) / len(chosen)
                 for segment in chosen:
                     found[segment.run_id, segment.decisions[depth].index] = (value, quality - value)
                 visit(chosen, depth + 1)
@@ -204,12 +249,12 @@ def tree(members, table):
     return found, counts
 
 
-def within(groups, table):
+def within(groups, table, steps=None):
     """What a ridge regression of a wave is fitted on, within groups: every decision's
-    features and its segment's return, less their group's means, as (x, y) arrays."""
+    features and its return (`value_at`), less their group's means, as (x, y) arrays."""
     rows, targets = [], []
     for members in groups.values():
-        decisions = [(d.features, table[s.run_id]) for s in members for d in s.decisions]
+        decisions = [(d.features, value_at(table, steps, s, k)) for s in members for k, d in enumerate(s.decisions)]
         if not decisions:
             continue
         mean_features = np.mean([f for f, _ in decisions], axis=0)
@@ -220,10 +265,10 @@ def within(groups, table):
     return np.asarray(rows).reshape(len(rows), len(NAMES)), np.asarray(targets, dtype=float)
 
 
-def fit(groups, table, ridge=RIDGE):
+def fit(groups, table, ridge=RIDGE, steps=None):
     """The ridge regression of a wave, within groups (`within`): returns (weights,
     within-group R², decisions fitted)."""
-    x, y = within(groups, table)
+    x, y = within(groups, table, steps)
     if not len(y):
         return np.zeros(len(NAMES)), 0.0, 0
     weights = np.linalg.solve(x.T @ x + ridge * np.eye(x.shape[1]), x.T @ y)

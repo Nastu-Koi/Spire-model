@@ -210,6 +210,10 @@ def parser():
     x.add_argument("--win-hp-bonus", type=float, default=0.0,
                    help="A won run's return is 1 plus this times the share of its maximum HP it ended with, a "
                         "tie-break among wins (from the fights' records); 0 adds nothing")
+    x.add_argument("--dense-rewards", choices=("fight", "full"), default=None,
+                   help="The act groups' dense rewards (ticket 38): fight counts HP, maximum HP, elites and the "
+                        "first two bosses won; full adds floors, gold and relics gained. Each decision is measured "
+                        "by its own return, discounted 0.98 a floor; none by default")
     x.add_argument("--output", required=True,
                    help="The records of the iterations (state, rounds' summaries, evaluations); "
                         "an existing one is continued")

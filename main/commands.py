@@ -366,6 +366,7 @@ def run_iterate(args, runtime):
         exclude_seeds=args.exclude_seeds, workers=args.workers, processes=args.processes,
         max_steps=args.max_steps, engine_root=args.engine_root, config=args.config,
         wave_shares=args.wave_shares, win_hp_bonus=args.win_hp_bonus,
+        dense_rewards=args.dense_rewards,
         boundaries=args.boundary_acts, group_n=args.group_n, group_m=args.group_m, ascensions=args.ascensions,
         min_entropy=args.min_entropy, clip=args.clip, kl=args.kl, learning_rates=args.learning_rates,
         fight_kl=args.fight_kl, passes=args.passes, freeze_outside=args.freeze_outside,

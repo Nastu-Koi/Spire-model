@@ -392,15 +392,18 @@ def test_the_fight_groups_and_their_hindsight_forks_share_their_kinds_part_of_th
 
 def test_hindsight_forks_are_sampled_after_the_fight_groups_priced_and_learned_beside_them(world, keep_uniform):
     """With a win's HP bonus beside them, as the fifth stretch runs: the act waves' wins priced with it;
-    and a growth reward, the fight groups picked and priced with it."""
+    and a growth reward, the fight groups picked and priced with it; the act waves under dense rewards."""
     # The tiny policy's batch of eight has a sample of every stream at these shares: forked
     # mid-fight, the arms are shorter than the fight groups' segments, hence many trunks.
     on = dict(eval_seeds=None, fight_groups=11, fight_group_size=3,
               wave_shares=[1, 1, 1], source_shares={"act-groups": 1, "fight-groups": 1})
-    state = Driver(world.output, settings(world, fight_hindsight=11, win_hp_bonus=0.1, growth_bonus=0.5, **on),
+    state = Driver(world.output, settings(world, fight_hindsight=11, win_hp_bonus=0.1, growth_bonus=0.5,
+                                            dense_rewards="full", **on),
                    checkpoints=world.checkpoints, engine=late_brawls, say=lambda _: None).run(1)
     entry = state["iterations"]["0"]
     assert entry["settings"]["fight_hindsight"] == 11 and entry["settings"]["win_hp_bonus"] == 0.1
+    assert entry["settings"]["dense_rewards"] == "full"
+    assert all(entry["advantages"][wave]["rewards"] == "full" for wave in ("act1", "act2", "act3"))
     assert entry["sample"]["prices"] == potion_prices.digest(with_growth(FIXED, 0.5))
     assert "growth_per_segment" in entry["advantages"][WAVE]["kinds"]["boss"]
     assert all(entry["advantages"][wave]["win_bonus"]["missing"] == 0 for wave in ("act1", "act2", "act3"))
@@ -424,10 +427,11 @@ def test_hindsight_forks_are_sampled_after_the_fight_groups_priced_and_learned_b
     # It needs fight groups; the CLI names it.
     for wrong in (dict(fight_hindsight=-1, **on), dict(on, fight_groups=0, fight_hindsight=4),
                   dict(on, win_hp_bonus=1.0), dict(on, win_hp_bonus=-0.1),
-                  dict(on, growth_bonus=-0.5), dict(eval_seeds=None, growth_bonus=0.5)):
+                  dict(on, growth_bonus=-0.5), dict(eval_seeds=None, growth_bonus=0.5), dict(on, dense_rewards="dense")):
         with pytest.raises(ValueError):
             settings(world, **wrong)
     common = ["iterate", "--checkpoint", "c", "--output", "o", "--iterations", "1"]
-    parsed = parser().parse_args([*common, "--fight-hindsight", "300", "--win-hp-bonus", "0.1"])
-    assert (parsed.fight_hindsight, parsed.win_hp_bonus) == (300, 0.1)
+    parsed = parser().parse_args([*common, "--fight-hindsight", "300", "--win-hp-bonus", "0.1", "--dense-rewards", "fight"])
+    assert (parsed.fight_hindsight, parsed.win_hp_bonus, parsed.dense_rewards) == (300, 0.1, "fight")
+    assert parser().parse_args(common).dense_rewards is None
     assert (parser().parse_args(common).fight_hindsight, parser().parse_args(common).win_hp_bonus) == (0, 0.0)
