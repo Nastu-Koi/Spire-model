@@ -9,12 +9,14 @@ namespace SpireTakeover;
 // The one place the player meets the mod: the switches (control, which
 // phases the model plays), the step interval, what the bridge is doing, the error it
 // stopped on with the reset, the current decision and the recent ones. A small
-// button in the corner folds it away.
+// button in the corner folds it away; the panel itself is dragged by anything that
+// is not a control.
 internal sealed class LivePanel
 {
     private const int HistoryShown = 20;
     private readonly FeatureSettings _settings;
     private readonly Action _apply;
+    private readonly Control _root;
     private readonly Button _toggle;
     private readonly PanelContainer _panel;
     private readonly CheckButton _control, _combat, _outside;
@@ -24,16 +26,19 @@ internal sealed class LivePanel
     private readonly ItemList _history;
     private string _shownHistory = "";
     private bool _binding;
+    private Vector2? _grab; // while dragging: the mouse's offset from the panel's corner
 
     private LivePanel(FeatureSettings settings, Action apply)
     {
         _settings = settings;
         _apply = apply;
+        _root = new Control { MouseFilter = Control.MouseFilterEnum.Ignore };
         _toggle = new Button { Text = Caption(settings.PanelOpen), FocusMode = Control.FocusModeEnum.None };
         _toggle.AddThemeFontSizeOverride("font_size", 16);
         _toggle.Pressed += () => { _settings.PanelOpen = !_settings.PanelOpen; Show(_settings.PanelOpen); _apply(); };
 
         _panel = new PanelContainer { CustomMinimumSize = new Vector2(460, 0), MouseFilter = Control.MouseFilterEnum.Stop };
+        _panel.GuiInput += Drag;
         var margin = new MarginContainer();
         foreach (var side in new[] { "margin_left", "margin_right", "margin_top", "margin_bottom" })
             margin.AddThemeConstantOverride(side, 10);
@@ -84,23 +89,59 @@ internal sealed class LivePanel
     {
         var panel = new LivePanel(settings, apply);
         var layer = new CanvasLayer { Name = "SpireTakeoverPanel", Layer = 999 };
-        var root = new Control { MouseFilter = Control.MouseFilterEnum.Ignore };
+        var root = panel._root;
         root.SetAnchorsPreset(Control.LayoutPreset.FullRect);
         panel._toggle.SetAnchorsPreset(Control.LayoutPreset.BottomLeft);
         panel._toggle.OffsetLeft = 18f; panel._toggle.OffsetRight = 118f;
         panel._toggle.OffsetTop = -44f; panel._toggle.OffsetBottom = -12f;
         panel._panel.SetAnchorsPreset(Control.LayoutPreset.BottomLeft);
         panel._panel.GrowVertical = Control.GrowDirection.Begin;
-        panel._panel.OffsetLeft = 18f; panel._panel.OffsetRight = 478f;
-        panel._panel.OffsetBottom = -52f; panel._panel.OffsetTop = -52f;
         root.AddChild(panel._panel);
         root.AddChild(panel._toggle);
         layer.AddChild(root);
         parent.AddChild(layer, forceReadableName: false, Node.InternalMode.Disabled);
+        panel.Place();
         return panel;
     }
 
     private static string Caption(bool open) => open ? "模型 ▾" : "模型 ▸";
+
+    private Vector2 Corner => new(_settings.PanelLeft, _settings.PanelBottom);
+
+    // The offsets stay collapsed to the corner so the panel keeps growing upward and
+    // shrinking back with its content. The saved corner is left alone, so a panel
+    // pushed in by a smaller window or taller content returns when there is room.
+    private void Place()
+    {
+        var corner = Fit(Corner);
+        _panel.OffsetLeft = corner.X;
+        _panel.OffsetRight = corner.X + _panel.CustomMinimumSize.X;
+        _panel.OffsetTop = corner.Y;
+        _panel.OffsetBottom = corner.Y;
+    }
+
+    // Past the top matters more than past the bottom: the heading stays reachable.
+    private Vector2 Fit(Vector2 corner) => new(
+        Math.Max(0f, Math.Min(corner.X, _root.Size.X - _panel.Size.X)),
+        Math.Max(_panel.Size.Y - _root.Size.Y, Math.Min(corner.Y, 0f)));
+
+    // A pressed control keeps the mouse until release, so this follows a drag that
+    // leaves the panel. Positions are the root's: the panel moves under its own.
+    private void Drag(InputEvent input)
+    {
+        if (input is InputEventMouseButton { ButtonIndex: MouseButton.Left } button)
+        {
+            if (button.Pressed) _grab = _root.GetLocalMousePosition() - Fit(Corner);
+            else if (_grab != null) { _grab = null; _apply(); }
+        }
+        else if (input is InputEventMouseMotion && _grab is Vector2 grab)
+        {
+            var corner = Fit(_root.GetLocalMousePosition() - grab);
+            _settings.PanelLeft = corner.X;
+            _settings.PanelBottom = corner.Y;
+            Place();
+        }
+    }
 
     private void Show(bool open)
     {
@@ -140,6 +181,7 @@ internal sealed class LivePanel
         {
             _toggle.Text = LiveBridge.HaltError != null && !_panel.Visible ? "模型 ▸ 已停止" : Caption(_panel.Visible);
             if (!_panel.Visible) return;
+            Place();
             _binding = true;
             try
             {

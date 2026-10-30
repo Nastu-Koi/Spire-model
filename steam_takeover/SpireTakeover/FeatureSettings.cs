@@ -23,6 +23,13 @@ internal sealed class FeatureSettings
     [JsonPropertyName("panel_open")]
     public bool PanelOpen { get; set; } = false;
 
+    // The panel's bottom-left corner, as an offset from the screen's bottom-left.
+    [JsonPropertyName("panel_left")]
+    public float PanelLeft { get; set; } = 18f;
+
+    [JsonPropertyName("panel_bottom")]
+    public float PanelBottom { get; set; } = -52f;
+
     internal static FeatureSettings Load(string path) => File.Exists(path)
         ? JsonSerializer.Deserialize<FeatureSettings>(File.ReadAllText(path))
             ?? throw new JsonException("SpireTakeover settings must be a JSON object")
