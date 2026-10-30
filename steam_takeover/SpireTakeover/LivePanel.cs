@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using Godot;
 using MegaCrit.Sts2.Core.Nodes;
 
@@ -8,12 +7,11 @@ namespace SpireTakeover;
 
 // The one place the player meets the mod: the switches (control, which
 // phases the model plays), the step interval, what the bridge is doing, the error it
-// stopped on with the reset, the current decision and the recent ones. A small
+// stopped on with the reset and the current decision. A small
 // button in the corner folds it away; the panel itself is dragged by anything that
 // is not a control.
 internal sealed class LivePanel
 {
-    private const int HistoryShown = 20;
     private readonly FeatureSettings _settings;
     private readonly Action _apply;
     private readonly Control _root;
@@ -23,8 +21,6 @@ internal sealed class LivePanel
     private readonly SpinBox _interval;
     private readonly Label _status, _notice, _error, _current;
     private readonly Button _reset;
-    private readonly ItemList _history;
-    private string _shownHistory = "";
     private bool _binding;
     private Vector2? _grab; // while dragging: the mouse's offset from the panel's corner
 
@@ -77,11 +73,6 @@ internal sealed class LivePanel
 
         column.AddChild(Heading("当前决策"));
         _current = Text(column, 15);
-        column.AddChild(Heading("最近决策"));
-        _history = new ItemList { CustomMinimumSize = new Vector2(0, 230), SelectMode = ItemList.SelectModeEnum.Single,
-                                  FocusMode = Control.FocusModeEnum.None, AutoHeight = false };
-        _history.AddThemeFontSizeOverride("font_size", 13);
-        column.AddChild(_history);
         Show(settings.PanelOpen);
     }
 
@@ -199,14 +190,6 @@ internal sealed class LivePanel
             _error.Visible = error != null;
             _reset.Visible = error != null;
             _current.Text = LiveBridge.Current ?? "—";
-            var recent = LiveBridge.Decisions.AsEnumerable().Reverse().Take(HistoryShown).ToArray();
-            string key = string.Join("\n", recent);
-            if (key != _shownHistory)
-            {
-                _shownHistory = key;
-                _history.Clear();
-                foreach (var line in recent) _history.AddItem(line, null, false);
-            }
         }
         catch (Exception ex)
         {

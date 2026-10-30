@@ -41,7 +41,6 @@ internal static class LiveBridge
     // cards; a chest is opened by an action; a rest site that keeps options after a
     // choice offers leaving (its Proceed) beside them.
     private const string Protocol = "steam-live-v5";
-    private const int HistoryLimit = 50;
     private static readonly AsyncLocal<bool> Origin = new();
     internal static bool Executing => Origin.Value;
     private static Snapshot _snapshot = new() { TrackObjects = true };
@@ -63,7 +62,6 @@ internal static class LiveBridge
     internal static DateTime HaltedAt { get; private set; }
     internal static string? Notice { get; private set; }
     internal static string? Current { get; private set; }
-    internal static readonly List<string> Decisions = new();
     internal static bool Connected => DateTime.UtcNow - _lastRequest < TimeSpan.FromSeconds(30);
     private static bool InCombat => CombatManager.Instance?.IsInProgress == true;
     private static bool Playing => InCombat ? Settings.ControlCombat : Settings.ControlOutside;
@@ -457,12 +455,10 @@ internal static class LiveBridge
                 string floor = request.TryGetProperty("floor", out var f) && f.ValueKind == JsonValueKind.Number ? "F" + f.GetInt32() + " " : "";
                 bool rule = request.TryGetProperty("controller", out var c) && c.ValueKind == JsonValueKind.True;
                 Current = (floor + Field("phase") + " " + Field("summary") + (rule ? "（规则）" : "")).Trim();
-                Remember(Current);
                 break;
             case "error":
                 HaltError = Field("error") is { Length: > 0 } error ? error : "unknown error";
                 HaltedAt = DateTime.UtcNow;
-                Remember("错误：" + HaltError);
                 break;
             case "warning":
                 Notice = Field("message");
@@ -473,11 +469,6 @@ internal static class LiveBridge
         return new { status = "reported" };
     }
 
-    private static void Remember(string line)
-    {
-        Decisions.Add($"{DateTime.Now:HH:mm:ss} {line}");
-        if (Decisions.Count > HistoryLimit) Decisions.RemoveAt(0);
-    }
 
     private static object Advance()
     {
