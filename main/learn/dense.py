@@ -43,7 +43,7 @@ class DenseRewards:
     floor: float = 0.005
     gold: tuple = (0.0002, 0.0002, 0.0001)  # a coin, by act
     relic: float = 0.02
-    discount: float = 0.98  # a floor
+    discount: float = 0.95  # a floor
 
     def identity(self):
         """What the advantages written under these rewards are told apart by."""
