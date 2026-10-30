@@ -130,6 +130,29 @@ def test_other_prices_price_the_same_records_again():
     assert describe(costs.FIXED) == dict(tiers=[7.0, 9.0, 11.0], final=[1.0, 1.0, 1.0], free=[ROCK])
 
 
+def test_scaling_by_the_root_of_a_groups_spread_keeps_the_waves_total_and_moves_it_to_the_quiet_groups():
+    deaths, death_rows = elite_group("d")
+    quiet = [segment(f"q-{k}", "q", "reached", [("h0", "ab"[k % 2]), (f"h1-{k}", "x")]) for k in range(4)]
+    quiet_rows = [record(f"q-{k}", "q", exit=40 + k) for k in range(4)]
+    alike, alike_rows = uniform_group()
+    wave, rows = deaths + quiet + alike, death_rows + quiet_rows + alike_rows
+    plain, _ = wave_advantages(wave, rows, costs.FIXED)
+    scaled, _ = wave_advantages(wave, rows, costs.FIXED, sqrt_scale=True)
+
+    def total(runs, prefix=""):
+        return sum(abs(a) for run, entries in runs.items() if run.startswith(prefix) for _, _, a in entries)
+
+    assert total(scaled) == pytest.approx(total(plain))
+    assert total(scaled, "q") > total(plain, "q") and total(scaled, "d") < total(plain, "d")
+    # Within a group only the size changes, and the group's spread sets it; a uniform group stays at 0.
+    ratios = {round(a / p, 9) for run in scaled if run.startswith("d")
+              for (_, _, a), (_, _, p) in zip(scaled[run], plain[run]) if p}
+    assert len(ratios) == 1
+    assert total(scaled, "n") == 0
+    assert {run: [e[:2] for e in entries] for run, entries in scaled.items()} \
+        == {run: [e[:2] for e in entries] for run, entries in plain.items()}
+
+
 def test_dropping_the_uniform_groups_leaves_them_out_whole():
     elite, elite_rows = elite_group()
     alike, alike_rows = uniform_group()

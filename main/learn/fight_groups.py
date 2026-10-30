@@ -174,13 +174,16 @@ def diagnostics(groups, facts, table):
     return found
 
 
-def wave_advantages(wave_segments, rows, prices, drop_uniform=False):
+def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=False):
     """{segment id: [(macro index, value, advantage)]} of a wave of fight groups, its
     segments' returns counted from their fights' records `rows` at `prices`, and the
     statistics of how they were computed. With `drop_uniform` the uniform groups'
     segments are left out; the counts of the groups, of their returns and the
     diagnostics by kind still take in every group, the advantages' and the tree's the
-    groups kept."""
+    groups kept. With `sqrt_scale` a group's advantages are divided by the root of its
+    returns' standard deviation and the wave's by one factor, so that their total size
+    stays what it was: a group split by a death speaks less loud, one apart by a few HP
+    louder. The statistics stay the unscaled advantages'."""
     records = records_of(wave_segments, rows)
     table = {segment.run_id: costs.fight_return(records[segment.run_id], prices) for segment in wave_segments}
     facts = {segment.run_id: fought(records[segment.run_id], prices) for segment in wave_segments}
@@ -191,12 +194,14 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False):
     kept = {name: members for name, members in groups.items() if not (drop_uniform and uniform(members, table))}
     counts, runs, explored, forked = Counter(), {}, [], []
     explored_by_hp = {name: [] for name, _ in HP_BANDS}
+    plain_size = scaled_size = 0.0
     for members in kept.values():
         found, node_counts = tree(members, table)
         counts.update(node_counts)
         returns = [table[s.run_id] for s in members]
         alike = uniform(members, table)
         mean = statistics.fmean(returns)
+        factor = 1.0 / statistics.pstdev(returns) ** 0.5 if sqrt_scale and not alike else 1.0
         for segment in members:
             entries = []
             for decision in segment.decisions:
@@ -207,13 +212,19 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False):
                     value, advantage = found[segment.run_id, decision.index]
                 else:
                     value, advantage = mean, table[segment.run_id] - mean
-                entries.append((decision.index, value, advantage))
+                entries.append((decision.index, value, advantage * factor))
+                plain_size += abs(advantage)
+                scaled_size += abs(advantage * factor)
                 if decision.explored:
                     explored.append(advantage)
                     explored_by_hp[hp_band(decision)].append(advantage)
                 if decision.forked:
                     forked.append(advantage)
             runs[segment.run_id] = entries
+    if sqrt_scale and scaled_size:
+        restore = plain_size / scaled_size
+        runs = {run: [(index, value, advantage * restore) for index, value, advantage in entries]
+                for run, entries in runs.items()}
     returns = [[table[s.run_id] for s in members] for members in groups.values()]
     between, _ = share(returns)
     spread = within_variance(returns)
@@ -304,11 +315,12 @@ def hindsight_diagnostics(groups, facts, named):
     return found
 
 
-def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE):
+def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE, sqrt_scale=False):
     """Compute and write the advantages of the fight groups of the round of act groups
     in `directory`, or with `wave` `HINDSIGHT` of its hindsight forks, their returns at
     `prices` (`costs.Prices`, or anything with its `price(potion, fight)`), the uniform
-    groups left out with `drop_uniform` (`wave_advantages`). Made anew every time, the
+    groups left out with `drop_uniform`, each group scaled with `sqrt_scale`
+    (`wave_advantages`). Made anew every time, the
     prices being the caller's: reading the wave's digest and records takes seconds.
     Returns the header."""
     if wave not in (WAVE, HINDSIGHT):
@@ -323,7 +335,7 @@ def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE)
         raise FileNotFoundError(f"{directory / wave} holds no finished wave of {named}")
     segments = read_waves(directory, [wave], processes)[wave]
     rows = fight_rows(directory, wave)
-    runs, stats = wave_advantages(segments, rows, prices, drop_uniform)
+    runs, stats = wave_advantages(segments, rows, prices, drop_uniform, sqrt_scale)
     if wave == HINDSIGHT:
         named = arms(read_picks(directory / wave)["forks"])
         records = records_of(segments, rows)
@@ -336,4 +348,6 @@ def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE)
                     written=summary[part]["written"])
     if drop_uniform:
         identity["drop_uniform_groups"] = True
+    if sqrt_scale:
+        identity["sqrt_scale"] = True
     return write(directory / wave, dict(identity, stats=stats), runs)

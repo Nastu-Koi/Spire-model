@@ -299,6 +299,9 @@ def parser():
                    help="Passes an update makes over its round, all at the round's sampled log-probabilities")
     x.add_argument("--freeze-outside", action="store_true",
                    help="The act waves' advantages are 0: only their KL to the reference pulls, while the fights learn")
+    x.add_argument("--fight-sqrt-scale", action="store_true",
+                   help="Divide each fight group's advantages by the root of its returns' standard deviation, "
+                        "keeping their total size")
     x.add_argument("--learning-rates",
                    help="JSON file of the rates this run trains at (muon, backbone, embedding, head); "
                         "the checkpoint's without it")

@@ -370,6 +370,7 @@ def run_iterate(args, runtime):
         boundaries=args.boundary_acts, group_n=args.group_n, group_m=args.group_m, ascensions=args.ascensions,
         min_entropy=args.min_entropy, clip=args.clip, kl=args.kl, learning_rates=args.learning_rates,
         fight_kl=args.fight_kl, passes=args.passes, freeze_outside=args.freeze_outside,
+        fight_sqrt_scale=args.fight_sqrt_scale,
         explore_outside=explore_outside(args.explore_outside),
         explore_prior=explore_outside(args.explore_prior), prior=args.prior, explored_on_tree=args.explored_on_tree,
         explored_centered=args.explored_centered,
