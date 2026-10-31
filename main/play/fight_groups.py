@@ -44,7 +44,9 @@ the decision shows, not by how the fight went: the first in danger with a potion
 drink (`danger`: one arm for each potion, made to drink it, and `CONTROLS` that draw),
 the one from the second round on where the policy's two most likely distinct actions
 are closest (`uncertain`: `FORCED` arms taking each of the two), and the first of a
-round drawn from the second on (`turn`: `DRAWS` arms that draw). Every arm draws to
+round drawn from the second on (`turn`: `DRAWS` arms that draw), or, asked for in
+place of `turn` (`places`), the first decision of every round from the second on
+(`turns`: `DRAWS` arms a round, each round a group of its own). Every arm draws to
 the fight's end. The wave (`HINDSIGHT`) is written as the fight groups' is, its forks
 (`PICKS`) before anything is played; the round's summary takes its summary under
 `fight_hindsight`.
@@ -71,7 +73,9 @@ THIN = 2  # a natural pick keeps this many times a kind's quota before its prior
 SHARES = {"normal": 3, "elite": 4, "boss": 4}
 HINDSIGHT = "fight-hindsight"
 HINDSIGHT_FORMAT = "fight-hindsight-v2"
-PLACES = ("danger", "uncertain", "turn")  # the kinds of decision a trunk parts at (`branch_points`)
+PLACES = ("danger", "uncertain", "turn")  # the kinds of decision a trunk parts at by default (`branch_points`)
+TURNS = "turns"  # every round's first decision from the second on, in place of `turn`
+ALL_PLACES = (*PLACES, TURNS)
 CONTROLS = 2  # arms of a danger point that draw beside those that drink
 FORCED = 2  # arms of an uncertain point taking each of its two actions
 DRAWS = 4  # arms of a turn's first decision, all of them drawing
@@ -369,14 +373,29 @@ def distinct_pair(frame, log_probs):
     return candidates[first]["candidate_ref"], candidates[second]["candidate_ref"], log_probs[first] - log_probs[second]
 
 
-def branch_points(run, key):
-    """Where a trunk parts, each once: the first decision in danger (HP under `DANGER`
-    of the max) where a potion can be drunk; from the second round on, the decision
-    whose two most likely distinct actions are closest (`distinct_pair`, from the
-    distributions the segment kept); and the first decision of a round from the second
-    on, drawn by `key` and the segment. None of them looks at how the fight went. Each
-    is (`place`, the round, the decision's index among those with a choice, its frame's
-    key, its arms: {"potion": …}, {"force": …} or None for an arm that draws)."""
+def places_of(places):
+    """`places` as the kinds of decision trunks part at (`ALL_PLACES`), in that order:
+    some of them, each once, `turn` or `turns` but not both."""
+    places = list(places)
+    if not places or any(place not in ALL_PLACES for place in places) or len(set(places)) != len(places):
+        raise ValueError(f"Branch points: some of {', '.join(ALL_PLACES)}, each once")
+    if "turn" in places and TURNS in places:
+        raise ValueError("A trunk parts at one round's first decision (turn) or at every round's (turns), not both")
+    return tuple(place for place in ALL_PLACES if place in places)
+
+
+def branch_points(run, key, places=PLACES):
+    """Where a trunk parts, at the kinds of decision `places` (`places_of`), each
+    decision once: the first decision in danger (HP under `DANGER` of the max) where a
+    potion can be drunk (`danger`); from the second round on, the decision whose two
+    most likely distinct actions are closest (`uncertain`: `distinct_pair`, from the
+    distributions the segment kept); the first decision of a round from the second
+    on, drawn by `key` and the segment (`turn`); or the first decision of every round
+    from the second on (`turns`, in place of `turn`). None of them looks at how the
+    fight went. Each is (`place`, the round, the decision's index among those with a
+    choice, its frame's key, its arms: {"potion": …}, {"force": …} or None for an arm
+    that draws)."""
+    places = places_of(places)
     steps = drawn_decisions(run)
     rounds = [combat_round(step["frame"]) for step in steps]
     points, taken = [], set()
@@ -385,30 +404,35 @@ def branch_points(run, key):
         taken.add(at)
         points.append(dict(place=place, round=rounds[at], at=at, key=frame_key(steps[at]["frame"]), arms=arms))
 
-    for at, step in enumerate(steps):
-        ratio = hp_ratio(step["frame"])
-        potions = sorted(potion for potion in drinks(step["frame"]) if potion is not None)
-        if ratio is not None and ratio < DANGER and potions:
-            add("danger", at, [*({"potion": potion} for potion in potions), *[None] * CONTROLS])
-            break
-    closest = None
-    for at, step in enumerate(steps):
-        if at in taken or rounds[at] is None or rounds[at] < 2 or step.get("log_probs") is None:
-            continue
-        pair = distinct_pair(step["frame"], step["log_probs"])
-        if pair is not None and (closest is None or pair[2] < closest[1][2]):
-            closest = (at, pair)
-    if closest is not None:
-        at, (first, second, _) = closest
-        add("uncertain", at, [*[{"force": first}] * FORCED, *[{"force": second}] * FORCED])
+    if "danger" in places:
+        for at, step in enumerate(steps):
+            ratio = hp_ratio(step["frame"])
+            potions = sorted(potion for potion in drinks(step["frame"]) if potion is not None)
+            if ratio is not None and ratio < DANGER and potions:
+                add("danger", at, [*({"potion": potion} for potion in potions), *[None] * CONTROLS])
+                break
+    if "uncertain" in places:
+        closest = None
+        for at, step in enumerate(steps):
+            if at in taken or rounds[at] is None or rounds[at] < 2 or step.get("log_probs") is None:
+                continue
+            pair = distinct_pair(step["frame"], step["log_probs"])
+            if pair is not None and (closest is None or pair[2] < closest[1][2]):
+                closest = (at, pair)
+        if closest is not None:
+            at, (first, second, _) = closest
+            add("uncertain", at, [*[{"force": first}] * FORCED, *[{"force": second}] * FORCED])
     starts = {}
     for at, value in enumerate(rounds):
         if value is not None and value >= 2 and value not in starts:
             starts[value] = at
     starts = {value: at for value, at in starts.items() if at not in taken}
-    if starts:
+    if "turn" in places and starts:
         value = random.Random(f"{key}:{run['run_id']}:turn").choice(sorted(starts))
         add("turn", starts[value], [None] * DRAWS)
+    elif TURNS in places:
+        for value in sorted(starts):
+            add(TURNS, starts[value], [None] * DRAWS)
     return sorted(points, key=lambda point: point["at"])
 
 
@@ -426,16 +450,24 @@ def segments_of(directory, chosen, take):
     return found
 
 
-def pick_hindsight(directory, count, key, shares=SHARES):
+def group_of(run_id, point):
+    """The name of the hindsight group of the trunk `run_id` forked at `point`: the
+    trunk and the place, and the round where a trunk parts at every round (`turns`)."""
+    name = f"{run_id}:{point['place']}"
+    return f"{name}:r{point['round']}" if point["place"] == TURNS else name
+
+
+def pick_hindsight(directory, count, key, shares=SHARES, places=PLACES):
     """The hindsight forks of the round in `directory` and an account of the pick: of
     the fight groups' segments `count` trunks, shared among the kinds by `shares` (`quotas`)
     and drawn evenly within a kind by `key`, died or not, each forked at its
-    `branch_points`. Each fork is its group, the segment it comes from, where it stands
+    `branch_points` of the kinds `places`. Each fork is its group, the segment it comes from, where it stands
     (the entry save of the segment's fight, its character, seed and ascension, the
     fight's kind, the fork's round and place), the actions it replays, its frame's key
     and its arms."""
     if type(count) is not int or count < 0:
         raise ValueError("Hindsight forks: a number of segments, 0 or more")
+    places = places_of(places)
     picks = read_picks(Path(directory) / WAVE)
     if picks is None:
         raise FileNotFoundError(f"{directory} holds no pick of fight groups")
@@ -452,17 +484,17 @@ def pick_hindsight(directory, count, key, shares=SHARES):
 
     def forks_of(run):
         record, steps = records[run["run_id"]], drawn_steps(run)
-        return [dict(group=f"{run['run_id']}:{point['place']}", source=run["run_id"], character=run["character"],
+        return [dict(group=group_of(run["run_id"], point), source=run["run_id"], character=run["character"],
                      seed=run["seed"], ascension=run.get("ascension"), path=saves[run["group"]], kind=record["kind"],
                      round=point["round"], place=point["place"], replay=[ref for ref, _ in steps[:point["at"]]],
                      key=point["key"], arms=point["arms"])
-                for point in branch_points(run, key)]
+                for point in branch_points(run, key, places)]
 
     found = segments_of(directory, set(chosen), forks_of)
     forks = [fork for run_id in chosen for fork in found[run_id]]
-    places = {place: sum(fork["place"] == place for fork in forks) for place in PLACES}
+    by_place = {place: sum(fork["place"] == place for fork in forks) for place in places}
     account = dict(trunks=len(chosen), short=short, died=sum(records[run_id]["died"] for run_id in chosen),
-                   forked=len({fork["source"] for fork in forks}), forks=len(forks), places=places,
+                   forked=len({fork["source"] for fork in forks}), forks=len(forks), places=by_place,
                    kinds={kind: sum(fork["kind"] == kind for fork in forks) for kind in SHARES},
                    segments=sum(len(fork["arms"]) for fork in forks))
     return forks, account
@@ -511,9 +543,11 @@ def hindsight_summary(directory):
         else None
 
 
-def sample_hindsight(samplers, runner, directory, count, *, key, shares=SHARES, shard_samples=2000, on_run=None):
+def sample_hindsight(samplers, runner, directory, count, *, key, shares=SHARES, places=PLACES, shard_samples=2000,
+                     on_run=None):
     """Fork `count` trunks of the finished fight groups of the round in `directory`
-    (`pick_hindsight`, seeded by `key`, shared among the kinds by `shares`) and play every arm of
+    (`pick_hindsight`, seeded by `key`, shared among the kinds by `shares`, parting at the
+    kinds of decision `places`) and play every arm of
     every fork by the sampling processes `samplers` with `runner` (the round's policy,
     its fights drawn), into the round's `HINDSIGHT` wave. Returns
     the round's summary, the wave's under `fight_hindsight`. A wave cut off on the
@@ -525,7 +559,8 @@ def sample_hindsight(samplers, runner, directory, count, *, key, shares=SHARES, 
         raise FileNotFoundError(f"{directory} holds no finished fight groups to fork")
     if runner.greedy_fights:
         raise ValueError("Hindsight forks draw their fights")
-    plan = dict(count=count, places=list(PLACES), arms=dict(controls=CONTROLS, forced=FORCED, draws=DRAWS), key=key,
+    places = places_of(places)
+    plan = dict(count=count, places=list(places), arms=dict(controls=CONTROLS, forced=FORCED, draws=DRAWS), key=key,
                 temperature=dict(runner.temperatures), policy_digest=runner.digest)
     if shares != SHARES:
         plan["shares"] = dict(shares)
@@ -542,7 +577,7 @@ def sample_hindsight(samplers, runner, directory, count, *, key, shares=SHARES, 
     if partial:
         forks, account = stored["forks"], stored["account"]
     else:
-        forks, account = pick_hindsight(directory, count, key, shares)
+        forks, account = pick_hindsight(directory, count, key, shares, places)
         wave.mkdir(parents=True)
         stage = wave / (PICKS + ".tmp")
         stage.write_text(json.dumps(dict(plan=plan, account=account, forks=forks), ensure_ascii=False,

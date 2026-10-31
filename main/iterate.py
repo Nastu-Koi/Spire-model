@@ -193,6 +193,9 @@ class Settings:
     # arms drink each potion, take each of two actions or draw. The update learns them
     # beside the fight groups, a stream of theirs. 0 forks none; it needs `fight_groups`.
     fight_hindsight: int = 0
+    # The kinds of decision the trunks part at (`fight_groups.places_of`: some of its
+    # `ALL_PLACES`; `turns`, every round's first decision, in place of `turn`).
+    fight_hindsight_places: list = field(default_factory=lambda: list(fight_waves.PLACES))
     # How the fight groups share their fights among the kinds ({kind: share}; None is
     # `fight_groups.SHARES`), the kinds whose groups are of a size of their own
     # ({kind: segments}), the fight evaluation sets whose entry saves give a
@@ -266,6 +269,7 @@ class Settings:
             raise ValueError("Hindsight forks: a number of segments, 0 or more")
         if self.fight_hindsight and not self.fight_groups:
             raise ValueError("Hindsight forks are of the fight groups' segments: they need fight groups")
+        self.fight_hindsight_places = list(fight_waves.places_of(self.fight_hindsight_places))
         if self.potion_prices is not None:
             if not self.fight_groups:
                 raise ValueError("Potion prices price the fight groups: they need fight groups")
@@ -450,7 +454,8 @@ def play_round(samplers, runner, seeds, directory, settings, output, ascensions=
             forks = runner.variant(greedy_fights=False, explore_outside=0.0, explore_prior=0.0)
             summary = fight_waves.sample_hindsight(pool, forks, directory, settings.fight_hindsight,
                                                    key=f"{settings.seed_root}:{runner.iteration}",
-                                                   shares=settings.fight_hindsight_shares or fight_waves.SHARES)
+                                                   shares=settings.fight_hindsight_shares or fight_waves.SHARES,
+                                                   places=settings.fight_hindsight_places)
         return summary
 
 

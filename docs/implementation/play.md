@@ -106,11 +106,12 @@ greedy 战斗（`RolloutRunner.greedy_fights`，`iterate` 的幕组固定开、�
 `main/play/fight_groups.py` 的 `sample_hindsight`：战斗组打完之后，从它的段里按种类挑一批主干（不论死活），每条按自己的动作从入场存档重放到选定的决策，在那里分成[回溯组](../../CONTEXT.md)，每条臂都抽到这场战斗结束（`iterate --fight-hindsight N`，见 [learn 迭代驱动](learn.md#迭代驱动)）。主干自己不当对照：它的那条路只是组里的一种可能，各臂另打。
 
 - **重放**（`RolloutRunner.run(hindsight=)`，任务键 `hindsight`，`play()` 照传）：`replay` 是主干在有选择的决策上取的候选，按先后排；`key` 是分叉点的帧键（`digests.frame_key`）；`potion` 是要喝的药水 content id，`force` 是要取的候选引用，两者至多一个，都为 null 时是照常由策略选的臂。只接受抽样、截在战斗结束、不是 greedy 战斗的段，否则报错。分叉点之前的决策（有选择的照 `replay` 取，没有选择的取唯一候选）不调策略、不进宏动作，只记进战况（用掉的药照记）；段头的 `hindsight` 记 `potion`、`force` 与重放了几个决策（`replayed`）。重放完后第一个有选择的决策就是分叉点：帧键必须等于 `key`；给了药就只在这瓶药的候选里由策略按温度选（有目标的药每个目标一个候选），记为探索步；给了 `force` 就取它，对数概率是策略自己的，记为分叉步；之后照常抽，不再强制（这一波的 runner 不探索）。候选不在、帧键不符、这瓶药喝不了，或战斗在分叉点之前就结束，都是这条段的协议错误，进 `quarantine/`。依据是续打在动作给定时确定（见[战斗组](#战斗组)的"续打确定"）。
-- **分叉点**（`branch_points`）：主干有选择的决策里至多三个，各取一次，只看帧上的信息：
+- **分叉点**（`branch_points`，`places` 定类型：默认 `PLACES` 三类，`places_of` 校验每类至多一次、`turn` 与 `turns` 互斥并排成固定顺序）：主干有选择的决策里按类型取，每个决策至多一次，只看帧上的信息：
   - `danger`：第一个 HP 低于最大生命 `fights.DANGER`（30%）、能喝药的决策；臂是每种能喝的药各一（排序去重）加 `CONTROLS`（2）条照常选的。
   - `uncertain`：第 2 回合起（玩家实体的 `round`），用段采样时记下的分布（步的 `log_probs`）取前两名不同动作对数概率差最小的决策；不同动作由 `distinct_pair` 定：按概率排序，跳过与第一名等价的候选（`same_action`：动词与目标相同、来源实体除位置类字段外全同，即同一张牌的副本）。臂是两个动作各 `FORCED`（2）条。没记分布的段没有这一类点。
   - `turn`：第 2 回合起各回合的第一个决策里，去掉已被前两类占用的，按 `<key>:<主干>:turn` 随机取一个回合；臂是 `DRAWS`（4）条照常选的。
-- **挑选**（`pick_hindsight`）：候选是这一轮战斗组 `fights.jsonl` 的全部段，N 条主干按普通、精英、Boss 3:4:4 分（`shares` 可改，某类为 0 就不分叉这一类；`quotas`），类内按 id 排序后用 `<key>:hindsight` 打乱、取前几条；某类不够就全取，记为短缺。从分片读出它们的动作、帧与分布（`segments_of`，一个分片一读）。每个分叉点一组：组名 `<主干>:<类型>`；段名是组名加 `-p<序号>`（喝药）、`-f<序号>`（强制动作）或 `-c<序号>`（照常选）（`arm_name`）。入场存档取主干所在战斗组的那一行（`picks.json`）。账：主干数、短缺的类、其中死掉的、有分叉点的主干数、分叉点数（按类型、按战斗种类）、段数。
+  - `turns`（代替 `turn`）：同样的回合开头每个都取一个点，臂同 `turn`；组名带回合（`group_of`：`<主干>:turns:r<回合>`），其余类型的组名仍是 `<主干>:<类型>`。
+- **挑选**（`pick_hindsight`，`places` 照传给 `branch_points`）：候选是这一轮战斗组 `fights.jsonl` 的全部段，N 条主干按普通、精英、Boss 3:4:4 分（`shares` 可改，某类为 0 就不分叉这一类；`quotas`），类内按 id 排序后用 `<key>:hindsight` 打乱、取前几条；某类不够就全取，记为短缺。从分片读出它们的动作、帧与分布（`segments_of`，一个分片一读）。每个分叉点一组：组名 `group_of`；段名是组名加 `-p<序号>`（喝药）、`-f<序号>`（强制动作）或 `-c<序号>`（照常选）（`arm_name`）。入场存档取主干所在战斗组的那一行（`picks.json`）。账：主干数、短缺的类、其中死掉的、有分叉点的主干数、分叉点数（按类型、按战斗种类）、段数。
 - **存储**：轮目录的 `fight-hindsight/`，格式同战斗组那一波：分片加索引、`decisions.jsonl.gz`、`fights.jsonl`、`quarantine/`、`summary.json`（`kind=fight_hindsight_wave`，`format=fight-hindsight-v2`，`plan` 是 N、分叉点类型、各类臂数、`key`、温度与权重摘要，`shares` 不是默认时另记，`picks` 是账）。开打之前先写 `picks.json`（`plan`、账与全部分叉点，每个带重放的动作、帧键和臂）。轮 summary 多 `fight_hindsight`。续跑规则与战斗组相同。
 
 ## 药价拟合的取点与续打

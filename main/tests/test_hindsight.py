@@ -22,6 +22,7 @@ from main.play.digests import frame_key
 from main.play.fight_groups import (CONTROLS, DRAWS, FORCED, HINDSIGHT, PLACES, WAVE, arms, branch_points,
                                     combat_round, distinct_pair, drawn_decisions, drawn_steps, hp_ratio, pick_hindsight,
                                     quotas, read_picks, same_action, sample_fight_groups, sample_hindsight)
+from main.play.fight_groups import TURNS, group_of, places_of
 from main.play.fights import DANGER, drinks, fight_rows
 from main.play.groups import sample_groups
 from main.play.sampling import Samplers
@@ -308,6 +309,13 @@ def test_a_rounds_fight_segments_fork_into_groups_by_what_their_decisions_show(t
     # Shared otherwise, a kind at 0 is forked none of.
     _, bosses = pick_hindsight(directory, 6, "test:0", shares=dict(normal=0, elite=0, boss=1))
     assert bosses["trunks"] == min(6, kinds["boss"]) and bosses["kinds"]["normal"] == 0
+    # Asked to part at every round instead, a trunk gives a group a round from the second on.
+    turns, told = pick_hindsight(directory, 6, "test:0", places=[TURNS])
+    assert turns and set(told["places"]) == {TURNS} and told["places"][TURNS] == len(turns) == told["forks"]
+    assert all(fork["place"] == TURNS and fork["arms"] == [None] * DRAWS and fork["round"] >= 2
+               and fork["group"] == f"{fork['source']}:{TURNS}:r{fork['round']}" for fork in turns)
+    assert len({fork["group"] for fork in turns}) == len(turns)
+    assert {fork["source"] for fork in turns} <= {fork["source"] for fork in forks}
     assert forks and set(account["places"]) == set(PLACES) and sum(account["places"].values()) == len(forks)
     for fork in forks:
         assert fork["group"] == f"{fork['source']}:{fork['place']}" and fork["source"] in records
@@ -435,3 +443,74 @@ def test_hindsight_forks_are_sampled_after_the_fight_groups_priced_and_learned_b
     assert (parsed.fight_hindsight, parsed.win_hp_bonus, parsed.dense_rewards) == (300, 0.1, "fight")
     assert parser().parse_args(common).dense_rewards is None
     assert (parser().parse_args(common).fight_hindsight, parser().parse_args(common).win_hp_bonus) == (0, 0.0)
+    # The kinds of decision the trunks part at: the three by default, or turns in place of turn.
+    assert parser().parse_args(common).fight_hindsight_places == list(PLACES)
+    assert parser().parse_args([*common, "--fight-hindsight-places", "turns"]).fight_hindsight_places == ["turns"]
+    with pytest.raises(SystemExit):
+        parser().parse_args([*common, "--fight-hindsight-places", "later"])
+    assert settings(world, fight_hindsight=11, fight_hindsight_places=["turns"], **on).fight_hindsight_places == ["turns"]
+    assert settings(world, fight_hindsight=11, fight_hindsight_places=("turn", "danger"), **on).fight_hindsight_places \
+        == ["danger", "turn"]
+    for wrong in (["turn", "turns"], [], ["danger", "danger"]):
+        with pytest.raises(ValueError):
+            settings(world, fight_hindsight=11, fight_hindsight_places=wrong, **on)
+
+
+# ---- Parting at every round ----
+
+def test_a_segment_parts_at_every_rounds_first_decision_when_asked_to_in_place_of_one():
+    run = longest(played() for _ in range(6))
+    steps = drawn_decisions(run)
+    rounds = [combat_round(step["frame"]) for step in steps]
+    assert rounds[-1] >= 2
+    starts = [rounds.index(value) for value in sorted(set(rounds)) if value >= 2]
+    points = branch_points(run, "k", places=[TURNS])
+    assert [point["at"] for point in points] == starts
+    assert all(point["place"] == TURNS and point["arms"] == [None] * DRAWS and point["round"] == rounds[point["at"]]
+               and point["key"] == frame_key(steps[point["at"]]["frame"]) for point in points)
+    # Each round a group of its own, named by its round; a kind beside it keeps its decision.
+    assert len({group_of(run["run_id"], point) for point in points}) == len(points)
+    assert group_of("g-0", points[0]) == f"g-0:{TURNS}:r{points[0]['round']}"
+    assert group_of("g-0", dict(place="turn", round=3)) == "g-0:turn"
+    both = branch_points(with_distributions(run, {starts[0]: 0.5}), "k", places=["uncertain", TURNS])
+    assert [p["at"] for p in both if p["place"] == "uncertain"] == [starts[0]]
+    assert [p["at"] for p in both if p["place"] == TURNS] == starts[1:]
+    # The kinds asked for, in one order, each once; one round's first decision or every round's.
+    assert places_of([TURNS, "danger"]) == ("danger", TURNS) and places_of(PLACES) == PLACES
+    assert places_of(("turn",)) == ("turn",)
+    for wrong in ([], ["turn", TURNS], ["danger", "danger"], ["later"]):
+        with pytest.raises(ValueError):
+            places_of(wrong)
+    assert {point["place"] for point in branch_points(run, "k", places=["danger", "turn"])} <= {"danger", "turn"}
+
+
+def test_a_round_may_fork_its_trunks_at_every_round_and_learn_a_group_a_round(tmp_path):
+    policy = learner()
+    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
+    greedy = runner(policy, greedy_fights=True)
+    fights = greedy.variant(greedy_fights=False)
+    directory = tmp_path / "round"
+    shares = dict(normal=0, elite=1, boss=1)
+    with Samplers(brawls, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
+        sample_groups(pool, greedy, seeds, directory, n=2, m=[1, 1], fight_entries=True)
+        sample_fight_groups(pool, fights, directory, 11, cost=fight_cost, key="test:0", size=3)
+        summary = sample_hindsight(pool, fights, directory, 6, key="test:0", shares=shares, places=[TURNS])
+    wave = summary["fight_hindsight"]
+    forks = read_picks(directory / HINDSIGHT)["forks"]
+    assert wave["plan"]["places"] == [TURNS] and wave["plan"]["shares"] == shares
+    assert forks and wave["picks"]["places"] == {TURNS: len(forks)} and wave["picks"]["kinds"]["normal"] == 0
+    assert all(fork["kind"] == "boss" for fork in forks)
+    assert wave["failed"] == {} and wave["written"] == wave["segments"] == DRAWS * len(forks)
+    assert wave["groups"] == len(forks)
+    # Every arm stands on its fork's frame and draws from there: none forced, none explored.
+    first = {entry["run_id"]: entry["decisions"][0] for entry in digests.entries(directory / HINDSIGHT / digests.FILE)}
+    for run_id, (fork, arm) in arms(forks).items():
+        assert arm is None and first[run_id][1] == fork["key"]
+    head = advantages(directory, costs.FIXED, wave=HINDSIGHT)
+    assert head["runs"] == wave["written"]
+    told = head["stats"]["hindsight"]
+    assert set(told["places"]) == {TURNS} and told["places"][TURNS]["groups"] == len(forks)
+    assert told["drinks"] == {} and told["uncertain"] == {}
+    # The same plan again stands; another set of places is played anew.
+    assert sample_hindsight(Idle(), fights, directory, 6, key="test:0", shares=shares, places=[TURNS])[
+        "fight_hindsight"] == wave

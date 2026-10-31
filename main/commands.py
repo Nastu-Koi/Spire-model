@@ -381,6 +381,7 @@ def run_iterate(args, runtime):
         fight_pool=list(args.fight_pool), fight_pool_share=args.fight_pool_share,
         fight_group_natural=args.fight_group_natural,
         fight_hindsight_shares=dict(args.fight_hindsight_shares) or None,
+        fight_hindsight_places=list(args.fight_hindsight_places),
         potion_prices=args.potion_prices, growth_bonus=args.growth_bonus,
         source_shares=dict(args.source_shares) if args.source_shares else None,
         round_demos=args.round_demos, demo_buffer=args.demo_buffer, demo_opening=args.demo_opening,

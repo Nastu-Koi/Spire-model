@@ -12,6 +12,7 @@ import torch
 from main.env.protocol import CHARACTERS, ProtocolError
 from main.env.runtime import configure_runtime
 from main.commands import COMMANDS
+from main.play.fight_groups import ALL_PLACES as BRANCH_PLACES, PLACES as DEFAULT_PLACES
 from main.play.rollout import PRECISIONS
 from main.steam import parse_duration
 
@@ -271,6 +272,11 @@ def parser():
     x.add_argument("--fight-hindsight-shares", type=kind_number, nargs="+", default=[],
                    help="KIND=SHARE for each of normal, elite and boss: how the hindsight trunks are shared among "
                         "the kinds (3:4:4 without it); a share of 0 forks none of the kind")
+    x.add_argument("--fight-hindsight-places", nargs="+", choices=BRANCH_PLACES, default=list(DEFAULT_PLACES),
+                   metavar="PLACE",
+                   help="The kinds of decision the hindsight trunks part at: danger, uncertain and turn (all three "
+                        "without it), or turns, the first decision of every round from the second on, in place of "
+                        "turn (a group a round)")
     x.add_argument("--potion-prices",
                    help="Prices of a fit (fit-prices' prices.json) the fight groups are picked and priced at; the "
                         "fixed 7/9/11 (the last fight 1/1/1) without. An iteration keeps the prices it was sampled at")
