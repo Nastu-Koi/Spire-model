@@ -4,6 +4,8 @@ candidate or left to draw; the decisions a segment parts at (`branch_points`), t
 a round's fight groups give them and the wave they make
 (`main.play.fight_groups.sample_hindsight`)."""
 
+import random
+from collections import Counter
 from copy import deepcopy
 
 import pytest
@@ -23,6 +25,7 @@ from main.play.fight_groups import (CONTROLS, DRAWS, FORCED, HINDSIGHT, PLACES, 
                                     combat_round, distinct_pair, drawn_decisions, drawn_steps, hp_ratio, pick_hindsight,
                                     quotas, read_picks, same_action, sample_fight_groups, sample_hindsight)
 from main.play.fight_groups import TURNS, group_of, places_of
+from main.play.fight_groups import DISCARD, TOP, candidate_arms, candidates_of, capped, hindsight_jobs
 from main.play.fights import DANGER, drinks, fight_rows
 from main.play.groups import sample_groups
 from main.play.sampling import Samplers
@@ -514,3 +517,212 @@ def test_a_round_may_fork_its_trunks_at_every_round_and_learn_a_group_a_round(tm
     # The same plan again stands; another set of places is played anew.
     assert sample_hindsight(Idle(), fights, directory, 6, key="test:0", shares=shares, places=[TURNS])[
         "fight_hindsight"] == wave
+
+
+# ---- Candidate forks (ticket 46) ----
+
+def test_a_candidate_fork_forces_the_most_likely_distinct_actions_and_one_other_never_a_discard():
+    run = longest(played() for _ in range(4))
+    step = deepcopy(next(step for step in drawn(run) if len(step["frame"]["legal"]["candidates"]) >= 4))
+    frame = step["frame"]
+    # c0 plays a card, c1 ends the turn, c2 and c3 drink the block and the fire potion; a discard beside them.
+    frame["legal"]["candidates"].append(dict(verb=DISCARD, source_refs=["potion:0"], target_refs=[], candidate_ref="c9",
+                                             decoder_slot_ref="discard:0"))
+    assert [c["candidate_ref"] for c in frame["legal"]["candidates"]] == ["c0", "c1", "c2", "c3", "c9"]
+    assert drinks(frame) == {BLOCK: ["c2"], FIRE: ["c3"]}
+    step["log_probs"] = [-0.5, -1.0, -3.0, -4.0, -0.1]
+    plan = candidates_of(dict(top=2, arms=3, extra=2))
+    arms = candidate_arms(step, TURNS, plan, random.Random(0))
+    # The discard, most likely of all, is never forced; the two most likely of the rest take three
+    # arms each, then one of the others two.
+    assert arms[:6] == [{"force": "c0", "label": f"{TOP}1"}] * 3 + [{"force": "c1", "label": f"{TOP}2"}] * 3
+    assert len(arms) == 8 and arms[6] == arms[7] and arms[6]["label"] == "explore" and arms[6]["force"] in {"c2", "c3"}
+    # At a danger frame the others are the potions, each by its most likely candidate.
+    assert candidate_arms(step, "danger", candidates_of(dict(top=2, arms=1, extra=1)), random.Random(0)) == [
+        {"force": "c0", "label": f"{TOP}1"}, {"force": "c1", "label": f"{TOP}2"},
+        {"force": "c2", "label": f"potion:{BLOCK}"}, {"force": "c3", "label": f"potion:{FIRE}"}]
+    # A potion already ranked is not forced again; without extra arms the ranked ones alone.
+    step["log_probs"] = [-3.0, -4.0, -0.5, -1.0, -0.1]
+    assert [arm["label"] for arm in candidate_arms(step, "danger", candidates_of(dict(top=2, arms=1, extra=1)),
+                                                    random.Random(0))] == [f"{TOP}1", f"{TOP}2"]
+    assert [arm["force"] for arm in candidate_arms(step, TURNS, candidates_of(dict(top=3, arms=1, extra=0)),
+                                                    random.Random(0))] == ["c2", "c3", "c0"]
+    # Two copies of a card are one action: the second distinct one is forced, not the copy.
+    copies = deepcopy(step)
+    card = dict(entity_type="card", content_id="CARD.STRIKE", cost=1, upgraded=False, zone="hand")
+    copies["frame"]["public"]["entities"] += [dict(card, ref="card:1", position=0), dict(card, ref="card:2", position=1)]
+    copies["frame"]["legal"]["candidates"] = [
+        dict(verb="PLAY_CARD", source_refs=["card:1"], target_refs=[], candidate_ref="a"),
+        dict(verb="PLAY_CARD", source_refs=["card:2"], target_refs=[], candidate_ref="b"),
+        dict(verb="END_TURN", source_refs=[], target_refs=[], candidate_ref="e")]
+    copies["log_probs"] = [-0.3, -0.4, -2.0]
+    assert candidate_arms(copies, TURNS, candidates_of(dict(top=2, arms=1, extra=1)), random.Random(0)) == [
+        {"force": "a", "label": f"{TOP}1"}, {"force": "e", "label": f"{TOP}2"}]
+    # Without the distribution, or with one candidate besides the discards, no fork.
+    assert candidate_arms(dict(step, log_probs=None), TURNS, plan, random.Random(0)) is None
+    one = deepcopy(step)
+    one["frame"]["legal"]["candidates"] = [frame["legal"]["candidates"][1], frame["legal"]["candidates"][4]]
+    one["log_probs"] = [-0.5, -1.0]
+    assert candidate_arms(one, TURNS, plan, random.Random(0)) is None
+    # The arms of a candidate fork: two or more distinct actions, an arm or more each, extras 0 or more.
+    assert candidates_of(None) is None and candidates_of(dict(top=3, arms=8, extra=8)) == dict(top=3, arms=8, extra=8)
+    for wrong in (dict(top=1, arms=8, extra=8), dict(top=2, arms=0, extra=0), dict(top=2, arms=1, extra=-1),
+                  dict(top=2), 5, dict(top=2.0, arms=1, extra=0)):
+        with pytest.raises(ValueError):
+            candidates_of(wrong)
+
+
+def test_a_trunk_keeps_its_other_points_and_rounds_spread_evenly_up_to_the_cap():
+    points = [dict(place="danger", at=1), *(dict(place=TURNS, at=at) for at in (2, 5, 8, 11, 14))]
+    assert capped(points, None) == points and capped(points, 6) == points
+    # The danger point stays; the rounds' spread over the rounds: the first, the middle and the last.
+    assert [p["at"] for p in capped(points, 4)] == [1, 2, 8, 14]
+    assert [p["at"] for p in capped(points, 2)] == [1, 2]
+    assert [p["at"] for p in capped(points, 1)] == [1]
+    assert [p["at"] for p in capped(points[1:], 3)] == [2, 8, 14]
+    # The cap holds on a trunk's points, the arms of its candidates in place.
+    run = longest(played() for _ in range(6))
+    plan = dict(top=2, arms=2, extra=1)
+    every = branch_points(run, "k", places=[TURNS], candidates=plan)
+    assert every and all(all("force" in arm for arm in point["arms"]) for point in every)
+    assert all(point["arms"][0]["label"] == f"{TOP}1" and point["arms"][2]["label"] == f"{TOP}2" for point in every)
+    assert [p["at"] for p in branch_points(run, "k", places=[TURNS], candidates=plan, max_points=1)] == [every[0]["at"]]
+    assert branch_points(run, "k", places=[TURNS], candidates=plan, max_points=len(every)) == every
+    assert branch_points(run, "k", places=[TURNS], candidates=plan, max_points=len(every) + 1) == every
+    # The other candidate is the key's: the same arms again, others with another key.
+    assert branch_points(run, "k", places=[TURNS], candidates=plan) == every
+    with pytest.raises(ValueError):
+        branch_points(run, "k", places=[TURNS], candidates=dict(top=1, arms=2, extra=1))
+
+
+def test_a_fork_pushed_by_its_score_is_a_forked_and_an_explored_decision():
+    first = longest(played() for _ in range(4))
+    steps = drawn(first)
+    at = len(steps) // 2
+    candidate = steps[at]["frame"]["legal"]["candidates"][-1]["candidate_ref"]
+    again = runner(learner()).run(Brawl(4, 2, rooms=4), "Regent", "S", resume=entry(1), until_fight_end=True,
+                                  run_id="h-0", group="h", hindsight=dict(fork_of(first, at, force=candidate), score=True))
+    assert again["status"] == "complete", again.get("error")
+    fork, *rest = drawn(again)
+    assert fork["candidate_ref"] == candidate and fork["forked"] is True and fork["explored"] is True
+    assert not any(step.get("forked") or step.get("explored") for step in rest)
+    assert again["hindsight"] == dict(potion=None, force=candidate, replayed=at, score=True)
+    # The jobs of candidate forks say so; the others do not.
+    fork = dict(group="g-0:turns:r2", source="g-0", character="Regent", seed="S", ascension=None, path="save",
+                kind="boss", round=2, place=TURNS, replay=["c0"], key="k",
+                arms=[{"force": "c1", "label": f"{TOP}1"}, {"force": "c2", "label": f"{TOP}2"}])
+    jobs = hindsight_jobs([fork], score=True)
+    assert [job[1]["hindsight"] for job in jobs] == [dict(replay=["c0"], key="k", potion=None, force="c1", score=True),
+                                                     dict(replay=["c0"], key="k", potion=None, force="c2", score=True)]
+    assert [job[1]["run_id"] for job in jobs] == ["g-0:turns:r2-f0", "g-0:turns:r2-f1"]
+    assert all("score" not in job[1]["hindsight"] for job in hindsight_jobs([fork]))
+
+
+def test_a_round_may_fork_candidates_and_learn_the_forks_decisions_alone(tmp_path):
+    policy = learner()
+    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
+    greedy = runner(policy, greedy_fights=True)
+    fights = greedy.variant(greedy_fights=False)
+    directory = tmp_path / "round"
+    shares = dict(normal=0, elite=1, boss=1)
+    plan = dict(top=2, arms=2, extra=1)
+    asked = dict(key="test:0", shares=shares, places=["danger", TURNS], candidates=plan, max_points=2)
+    with Samplers(brawls, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
+        sample_groups(pool, greedy, seeds, directory, n=2, m=[1, 1], fight_entries=True)
+        sample_fight_groups(pool, fights, directory, 11, cost=fight_cost, key="test:0", size=3)
+        summary = sample_hindsight(pool, fights, directory, 6, **asked)
+    wave = summary["fight_hindsight"]
+    stored = read_picks(directory / HINDSIGHT)
+    forks, account = stored["forks"], stored["account"]
+    assert wave["plan"]["candidates"] == dict(plan, score=True) and wave["plan"]["max_points"] == 2
+    assert forks and wave["failed"] == {} and wave["written"] == wave["segments"] == sum(len(f["arms"]) for f in forks)
+    # At most two points a trunk; every arm forces a labelled candidate: the two most likely, two
+    # arms each, and one other on one.
+    assert max(Counter(fork["source"] for fork in forks).values()) <= 2
+    for fork in forks:
+        labels = [arm["label"] for arm in fork["arms"]]
+        assert labels[:4] == [f"{TOP}1", f"{TOP}1", f"{TOP}2", f"{TOP}2"] and all("force" in arm for arm in fork["arms"])
+        assert fork["arms"][0]["force"] == fork["arms"][1]["force"] != fork["arms"][2]["force"] == fork["arms"][3]["force"]
+        assert labels[4:] in ([], ["explore"]) or all(label.startswith("potion:") for label in labels[4:])
+    assert set(account["candidates"]) == {"explore", "potions"}
+    assert account["candidates"]["explore"] == sum(any(arm["label"] == "explore" for arm in f["arms"]) for f in forks)
+    # Each arm's first decision is its fork's, forced and explored both; the rest draw.
+    first = {entry["run_id"]: entry["decisions"][0] for entry in digests.entries(directory / HINDSIGHT / digests.FILE)}
+    segments = {run["run_id"]: run for window in RunShards(directory / HINDSIGHT).windows(shards=1) for run in window}
+    for run_id, (fork, arm) in arms(forks).items():
+        assert first[run_id][1] == fork["key"] and first[run_id][-3] is True and first[run_id][-2] is True
+        assert drawn_steps(segments[run_id])[0][0] == arm["force"] and segments[run_id]["hindsight"]["score"] is True
+        assert sum(bool(step.get("forked")) for step in drawn(segments[run_id])) == 1
+    # Learned at the fork alone: one advantage a segment, the arms' mean by action against the fork's.
+    rows = fight_rows(directory, HINDSIGHT)
+    returns = {row["run_id"]: costs.fight_return(row, costs.FIXED) for row in rows}
+    read = read_waves(directory, [HINDSIGHT])[HINDSIGHT]
+    runs, stats = wave_advantages(read, rows, costs.FIXED, fork_only=True)
+    whole, _ = wave_advantages(read, rows, costs.FIXED)
+    assert all(len(entries) == 1 for entries in runs.values())
+    assert stats["fork_only"]["decisions_after_forks"] == sum(len(entries) - 1 for entries in whole.values())
+    for fork in forks:
+        members = [segment for segment in read if segment.group == fork["group"]]
+        mean = sum(returns[s.run_id] for s in members) / len(members)
+        for segment in members:
+            index, value, advantage = runs[segment.run_id][0]
+            assert (index, value, advantage) == whole[segment.run_id][0] and index == segment.decisions[0].index
+            if len({returns[s.run_id] for s in members}) > 1:
+                alike = [returns[s.run_id] for s in members if s.decisions[0].action == segment.decisions[0].action]
+                assert value == pytest.approx(mean) and advantage == pytest.approx(sum(alike) / len(alike) - mean)
+    head = advantages(directory, costs.FIXED, wave=HINDSIGHT, fork_only=True)
+    assert head["fork_only"] is True and head["decisions"] == wave["written"] and head["runs"] == wave["written"]
+    told = head["stats"]["hindsight"]["candidates"]
+    assert set(told) <= {"danger", TURNS} and sum(cell["groups"] for cell in told.values()) == len(forks)
+    for cell in told.values():
+        assert cell["uniform"] + cell["alt_better"] + cell["top1_better"] <= cell["groups"]
+        assert cell["extra_better"] <= cell["extras"] <= cell["groups"]
+        assert (cell["top1_minus_best_alt_cost"] is None) == (cell["uniform"] == cell["groups"])
+    with pytest.raises(ValueError):
+        advantages(directory, costs.FIXED, fork_only=True)
+    # The same plan again stands.
+    assert sample_hindsight(Idle(), fights, directory, 6, **asked)["fight_hindsight"] == wave
+
+
+def test_the_hindsight_forks_may_take_a_share_of_their_kinds_part_as_given():
+    shares = stream_shares({"act1": 30, "act2": 10}, {"fight-groups": {"fight-groups": 30, HINDSIGHT: 10}},
+                           sources={"act-groups": 1, "fight-groups": 1}, fights={"fight-groups": 0.5, HINDSIGHT: 0.5})
+    assert shares == pytest.approx({"act1": 0.375, "act2": 0.125, "fight-groups": 0.25, HINDSIGHT: 0.25})
+    assert stream_shares({"act1": 30}, {"fight-groups": 10}, fights={"fight-groups": 1}) == pytest.approx(
+        {"act1": 0.75, "fight-groups": 0.25})
+    for wrong in ({"fight-groups": 1}, {"fight-groups": 1, HINDSIGHT: 1, "more": 1}, {"fight-groups": 1, HINDSIGHT: 0}):
+        with pytest.raises(ValueError):
+            stream_shares({"act1": 30}, {"fight-groups": {"fight-groups": 30, HINDSIGHT: 10}}, fights=wrong)
+    with pytest.raises(ValueError):
+        stream_shares({"act1": 30}, fights={"fight-groups": 1})
+
+
+def test_candidate_forks_their_cap_the_forks_decisions_alone_and_their_share_are_settings(world):
+    on = dict(fight_groups=11)
+    common = ["iterate", "--checkpoint", "c", "--output", "o", "--iterations", "1"]
+    names = ("fight_hindsight_candidates", "fight_hindsight_arms", "fight_hindsight_explore", "fight_hindsight_points",
+             "fight_hindsight_fork_only", "fight_hindsight_share")
+    parsed = parser().parse_args(common)
+    assert tuple(getattr(parsed, name) for name in names) == (0, 8, 8, None, False, None)
+    parsed = parser().parse_args([*common, "--fight-hindsight-candidates", "3", "--fight-hindsight-arms", "4",
+                                  "--fight-hindsight-explore", "2", "--fight-hindsight-points", "12",
+                                  "--fight-hindsight-fork-only", "--fight-hindsight-share", "0.5"])
+    assert tuple(getattr(parsed, name) for name in names) == (3, 4, 2, 12, True, 0.5)
+    made = settings(world, fight_hindsight=6, fight_hindsight_candidates=3, fight_hindsight_arms=4,
+                    fight_hindsight_explore=0, fight_hindsight_points=12, fight_hindsight_fork_only=True,
+                    fight_hindsight_share=0.5, **on)
+    assert made.hindsight_candidates() == dict(top=3, arms=4, extra=0)
+    assert settings(world, fight_hindsight=6, **on).hindsight_candidates() is None
+    for wrong in (dict(fight_hindsight_candidates=1), dict(fight_hindsight_candidates=2, fight_hindsight_arms=0),
+                  dict(fight_hindsight_explore=-1), dict(fight_hindsight_points=0), dict(fight_hindsight_share=1.0),
+                  dict(fight_hindsight_share=0), dict(fight_hindsight_candidates=-1)):
+        with pytest.raises(ValueError):
+            settings(world, fight_hindsight=6, **wrong, **on)
+    # Both need hindsight forks.
+    for wrong in (dict(fight_hindsight_fork_only=True), dict(fight_hindsight_share=0.5)):
+        with pytest.raises(ValueError):
+            settings(world, **wrong, **on)
+    # Both fight streams there, the forks take their share of the kind; one stream alone, by decisions.
+    assert made.group_shares({"act1": 10}, {"fight-groups": {"fight-groups": 30, HINDSIGHT: 10}}) == pytest.approx(
+        {"act1": 0.2, "fight-groups": 0.4, HINDSIGHT: 0.4})
+    assert made.group_shares({"act1": 10}, {"fight-groups": 30}) == pytest.approx({"act1": 0.25, "fight-groups": 0.75})

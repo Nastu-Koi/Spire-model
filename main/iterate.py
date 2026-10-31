@@ -196,6 +196,21 @@ class Settings:
     # The kinds of decision the trunks part at (`fight_groups.places_of`: some of its
     # `ALL_PLACES`; `turns`, every round's first decision, in place of `turn`).
     fight_hindsight_places: list = field(default_factory=lambda: list(fight_waves.PLACES))
+    # Candidate forks (`fight_groups.candidate_arms`, ticket 46): at every point the policy's
+    # `fight_hindsight_candidates` most likely distinct actions forced on `fight_hindsight_arms`
+    # arms each, beside `fight_hindsight_explore` arms each for one other legal candidate (a
+    # turn's decision) or each potion that can be drunk (a danger frame); their forced
+    # decisions are pushed by their score. 0 candidates arms the points as the places do.
+    # A trunk keeps at most `fight_hindsight_points` of its points (None keeps all).
+    fight_hindsight_candidates: int = 0
+    fight_hindsight_arms: int = 8
+    fight_hindsight_explore: int = 8
+    fight_hindsight_points: int | None = None
+    # Only the decision at the fork of each arm learns (`fight_groups.advantages(fork_only=)`).
+    fight_hindsight_fork_only: bool = False
+    # The hindsight forks' share of the fight groups' part of the batch, in (0, 1)
+    # (`batches.stream_shares(fights=)`); by decisions when None.
+    fight_hindsight_share: float | None = None
     # How the fight groups share their fights among the kinds ({kind: share}; None is
     # `fight_groups.SHARES`), the kinds whose groups are of a size of their own
     # ({kind: segments}), the fight evaluation sets whose entry saves give a
@@ -270,6 +285,23 @@ class Settings:
         if self.fight_hindsight and not self.fight_groups:
             raise ValueError("Hindsight forks are of the fight groups' segments: they need fight groups")
         self.fight_hindsight_places = list(fight_waves.places_of(self.fight_hindsight_places))
+        if type(self.fight_hindsight_candidates) is not int or self.fight_hindsight_candidates < 0:
+            raise ValueError("Candidate forks: a number of candidates, 0 or more")
+        if self.fight_hindsight_candidates:
+            fight_waves.candidates_of(self.hindsight_candidates())
+        for name in ("fight_hindsight_arms", "fight_hindsight_explore"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
+                raise ValueError(f"{name}: a number of arms, 0 or more")
+        points = self.fight_hindsight_points
+        if points is not None and (type(points) is not int or points < 1):
+            raise ValueError("A hindsight trunk keeps one point or more, or all of them")
+        if type(self.fight_hindsight_fork_only) is not bool or (self.fight_hindsight_fork_only
+                                                                and not self.fight_hindsight):
+            raise ValueError("Learning the forks' decisions alone is on or off, and needs hindsight forks")
+        share = self.fight_hindsight_share
+        if share is not None and (isinstance(share, bool) or not isinstance(share, (int, float))
+                                  or not 0 < share < 1 or not self.fight_hindsight):
+            raise ValueError("The hindsight forks' share of the fight groups' part is in (0, 1), and needs them")
         if self.potion_prices is not None:
             if not self.fight_groups:
                 raise ValueError("Potion prices price the fight groups: they need fight groups")
@@ -331,12 +363,26 @@ class Settings:
                 raise ValueError("The ascension window is two integers, lowest and highest, from 0 to 10")
             self.ascensions = window
 
+    def hindsight_candidates(self):
+        """The candidate forks' arms (`fight_groups.candidates_of`), or None without them."""
+        if not self.fight_hindsight_candidates:
+            return None
+        return dict(top=self.fight_hindsight_candidates, arms=self.fight_hindsight_arms,
+                    extra=self.fight_hindsight_explore)
+
     def group_shares(self, macros, others=None):
         """The shares of an update's batch, `macros` being each wave's priced
         decisions and `others` the decisions of the update's other kinds of source:
         the kinds by their decisions or at `source_shares`, the waves by their
-        decisions or at `wave_shares` (`batches.stream_shares`)."""
-        return batches.stream_shares(macros, others, waves=self.wave_shares, sources=self.source_shares)
+        decisions or at `wave_shares`, the fight groups' streams by their decisions or
+        at `fight_hindsight_share` where the update has both (`batches.stream_shares`)."""
+        fights = None
+        streams = (others or {}).get(mixed.FIGHTS)
+        if self.fight_hindsight_share is not None and isinstance(streams, dict) and len(streams) == 2 \
+                and fight_waves.HINDSIGHT in streams:
+            fights = {name: self.fight_hindsight_share if name == fight_waves.HINDSIGHT else 1 - self.fight_hindsight_share
+                      for name in streams}
+        return batches.stream_shares(macros, others, waves=self.wave_shares, sources=self.source_shares, fights=fights)
 
 
 def _stop(*_):
@@ -455,7 +501,9 @@ def play_round(samplers, runner, seeds, directory, settings, output, ascensions=
             summary = fight_waves.sample_hindsight(pool, forks, directory, settings.fight_hindsight,
                                                    key=f"{settings.seed_root}:{runner.iteration}",
                                                    shares=settings.fight_hindsight_shares or fight_waves.SHARES,
-                                                   places=settings.fight_hindsight_places)
+                                                   places=settings.fight_hindsight_places,
+                                                   candidates=settings.hindsight_candidates(),
+                                                   max_points=settings.fight_hindsight_points)
         return summary
 
 
@@ -525,7 +573,8 @@ def fight_groups_advantages(head):
                 dropped=stats.get("dropped"), tree_share=stats["tree"]["share"],
                 branching_share=stats["tree"]["branching_share"], explored=stats["explored"], forked=stats["forked"],
                 explored_by_hp=stats.get("explored_by_hp"), kinds=stats["kinds"],
-                **({"hindsight": stats["hindsight"]} if "hindsight" in stats else {}))
+                **({"hindsight": stats["hindsight"]} if "hindsight" in stats else {}),
+                **({"fork_only": stats["fork_only"]} if "fork_only" in stats else {}))
 
 
 # What an iteration's history keeps of every kind of source's report (`mixed.Mixed.means`).
@@ -789,7 +838,8 @@ class Driver:
                                                                                sqrt_scale=scaled))
             if groups_summary(directory).get("fight_hindsight"):
                 found[fight_waves.HINDSIGHT] = fight_groups_advantages(fight_advantages(
-                    directory, prices, drop_uniform=DROP_UNIFORM, wave=fight_waves.HINDSIGHT, sqrt_scale=scaled))
+                    directory, prices, drop_uniform=DROP_UNIFORM, wave=fight_waves.HINDSIGHT, sqrt_scale=scaled,
+                    fork_only=self.settings.fight_hindsight_fork_only))
         return found
 
     @staticmethod

@@ -351,7 +351,8 @@ class RolloutRunner:
         says how many it replayed). Its first decision with a choice after them is the
         fork, which must be at `key`: there it drinks `potion`, among that potion's
         candidates by the policy, as an explored decision, or takes `force` with the
-        policy's own log-probability, as a forked decision; with neither it draws as it
+        policy's own log-probability, as a forked decision (with `score`, an explored
+        one too, which the update pushes by its score); with neither it draws as it
         would. It goes on drawing to the fight's end. A replay that does not come back
         to its key, a potion the fork cannot drink or a candidate it does not offer is
         an error of the segment.
@@ -420,7 +421,8 @@ class RolloutRunner:
         if group is not None:
             trace["group"] = group
         if hindsight is not None:
-            trace["hindsight"] = dict(potion=hindsight.get("potion"), force=hindsight.get("force"), replayed=0)
+            trace["hindsight"] = dict(potion=hindsight.get("potion"), force=hindsight.get("force"), replayed=0,
+                                      **({"score": True} if hindsight.get("score") else {}))
         if sample and self.greedy_fights:
             # Its fights' macro-actions record no temperature: they were not drawn.
             trace["greedy_fights"] = True
@@ -612,8 +614,11 @@ class RolloutRunner:
                         "forced": not branching,
                     }
                     if forced:
-                        # The fork's candidate given, not drawn.
+                        # The fork's candidate given, not drawn; pushed by its score when asked
+                        # to (`score`): an explored decision too.
                         step["forked"], forced = True, False
+                        if hindsight.get("score"):
+                            step["explored"] = True
                     elif getattr(choice, "explored", False):
                         step["explored"] = True
                         if getattr(choice, "explored_by", None):

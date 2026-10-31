@@ -277,6 +277,25 @@ def parser():
                    help="The kinds of decision the hindsight trunks part at: danger, uncertain and turn (all three "
                         "without it), or turns, the first decision of every round from the second on, in place of "
                         "turn (a group a round)")
+    x.add_argument("--fight-hindsight-candidates", type=int, default=0, metavar="K",
+                   help="Candidate forks: at every point of a hindsight trunk force the policy's K most likely "
+                        "distinct actions on --fight-hindsight-arms arms each, beside --fight-hindsight-explore arms "
+                        "each for one other legal candidate (a round's decision) or each potion that can be drunk "
+                        "(a danger frame), never a discard; the forced decisions are pushed by their score. "
+                        "0 arms the points as the places do")
+    x.add_argument("--fight-hindsight-arms", type=int, default=8, metavar="N",
+                   help="Arms of each of a candidate fork's K candidates")
+    x.add_argument("--fight-hindsight-explore", type=int, default=8, metavar="M",
+                   help="Arms of each other candidate of a candidate fork; 0 forces none")
+    x.add_argument("--fight-hindsight-points", type=int, metavar="P",
+                   help="A hindsight trunk keeps at most this many points, the rounds' spread evenly over its rounds; "
+                        "all of them without it")
+    x.add_argument("--fight-hindsight-fork-only", action="store_true",
+                   help="Only the decision at the fork of each hindsight arm learns; the decisions after it get no "
+                        "advantage")
+    x.add_argument("--fight-hindsight-share", type=float, metavar="SHARE",
+                   help="The hindsight forks' share, in (0, 1), of the fight groups' part of an update's batch; by "
+                        "decisions without it")
     x.add_argument("--potion-prices",
                    help="Prices of a fit (fit-prices' prices.json) the fight groups are picked and priced at; the "
                         "fixed 7/9/11 (the last fight 1/1/1) without. An iteration keeps the prices it was sampled at")

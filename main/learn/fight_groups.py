@@ -34,7 +34,13 @@ mean, and the decisions after it their return against the group's mean. Their he
 says beside it, by the kind of decision forked at, how many groups split on dying,
 how the arms that drank a potion fared against those that drew, and how the arms
 that took the policy's most likely action fared against those that took its second
-(`hindsight_diagnostics`).
+(`hindsight_diagnostics`). With `fork_only` (ticket 46) only the decision at the fork
+of each arm gets an advantage: what a candidate fork is for is the arms' means by
+candidate against the fork's, and the decisions after the fork would take the arm's
+whole return again, diluted over the rest of the fight. The header then says, by the
+place of the fork, how far the policy's most likely candidate stood from the best other
+one and how often another was better by more than twice its standard error
+(`candidate_diagnostics`).
 """
 
 import statistics
@@ -47,7 +53,7 @@ from main.learn.advantage import write
 from main.learn.features import NAMES
 from main.learn.groups import share, signed, uniform
 from main.learn.segments import read_waves, tree
-from main.play.fight_groups import HINDSIGHT, WAVE, arms, hindsight_summary, read_picks, wave_summary
+from main.play.fight_groups import HINDSIGHT, TOP, WAVE, arms, hindsight_summary, read_picks, wave_summary
 from main.play.fights import fight_rows
 from main.play.groups import groups_summary
 
@@ -174,7 +180,7 @@ def diagnostics(groups, facts, table):
     return found
 
 
-def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=False):
+def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=False, fork_only=False):
     """{segment id: [(macro index, value, advantage)]} of a wave of fight groups, its
     segments' returns counted from their fights' records `rows` at `prices`, and the
     statistics of how they were computed. With `drop_uniform` the uniform groups'
@@ -183,7 +189,9 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=
     groups kept. With `sqrt_scale` a group's advantages are divided by the root of its
     returns' standard deviation and the wave's by one factor, so that their total size
     stays what it was: a group split by a death speaks less loud, one apart by a few HP
-    louder. The statistics stay the unscaled advantages'."""
+    louder. The statistics stay the unscaled advantages'. With `fork_only` (hindsight
+    forks) each segment's first decision alone, the one at its fork, gets an advantage;
+    the tree is still laid over every decision."""
     records = records_of(wave_segments, rows)
     table = {segment.run_id: costs.fight_return(records[segment.run_id], prices) for segment in wave_segments}
     facts = {segment.run_id: fought(records[segment.run_id], prices) for segment in wave_segments}
@@ -204,7 +212,7 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=
         factor = 1.0 / statistics.pstdev(returns) ** 0.5 if sqrt_scale and not alike else 1.0
         for segment in members:
             entries = []
-            for decision in segment.decisions:
+            for decision in segment.decisions[:1] if fork_only else segment.decisions:
                 if alike:
                     # Nothing to compare: exactly 0, whatever the means' rounding.
                     value, advantage = table[segment.run_id], 0.0
@@ -245,7 +253,67 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=
         left = [members for name, members in groups.items() if name not in kept]
         stats["dropped"] = dict(groups=len(left), segments=sum(map(len, left)),
                                 decisions=sum(len(s.decisions) for members in left for s in members))
+    if fork_only:
+        stats["fork_only"] = dict(decisions_after_forks=sum(len(s.decisions) - 1 for members in kept.values()
+                                                            for s in members if s.decisions))
     return runs, stats
+
+
+def candidate_diagnostics(groups, facts, named):
+    """How the candidate forks came out, by the place of the fork, over the groups
+    whose arms are labelled candidates (`play.fight_groups.candidate_arms`): how many
+    groups; how many came to one cost on every arm (`uniform`); the mean over the
+    others of the cost of the policy's most likely candidate less the best of its other
+    ranked ones (`top1_minus_best_alt_cost`, positive where another was better) and
+    less the best of every other candidate; how many groups had a ranked alternative
+    better than the most likely by more than twice the standard error of their
+    difference (`alt_better`), the most likely better than every alternative by as
+    much (`top1_better`), and an explore or potion candidate better than the most
+    likely by as much (`extra_better`), with how many groups had one (`extras`)."""
+    cells = defaultdict(lambda: dict(groups=0, uniform=0, gap=[], any_gap=[], alt_better=0, top1_better=0,
+                                     extras=0, extra_better=0))
+
+    def mean_error(values):
+        mean = statistics.fmean(values)
+        error = statistics.variance(values) / len(values) if len(values) > 1 else 0.0
+        return mean, error
+
+    for members in groups.values():
+        fork = named[members[0].run_id][0]
+        by_label = defaultdict(list)
+        for s in members:
+            arm = named[s.run_id][1]
+            if arm is None or "label" not in arm:
+                by_label = None
+                break
+            by_label[arm["label"]].append(facts[s.run_id].cost)
+        if not by_label or f"{TOP}1" not in by_label:
+            continue
+        cell = cells[fork["place"]]
+        cell["groups"] += 1
+        if len({cost for costs_ in by_label.values() for cost in costs_}) == 1:
+            cell["uniform"] += 1
+            continue
+        first, first_error = mean_error(by_label[f"{TOP}1"])
+        ranked = {label: mean_error(values) for label, values in by_label.items()
+                  if label.startswith(TOP) and label != f"{TOP}1"}
+        extras = {label: mean_error(values) for label, values in by_label.items() if not label.startswith(TOP)}
+        if ranked:
+            best = min(ranked.values(), key=lambda item: item[0])
+            cell["gap"].append(first - best[0])
+            cell["alt_better"] += first - best[0] > 2 * (first_error + best[1]) ** 0.5
+            cell["top1_better"] += all(mean - first > 2 * (first_error + error) ** 0.5 for mean, error in ranked.values()) \
+                and all(mean - first > 2 * (first_error + error) ** 0.5 for mean, error in extras.values())
+        if extras:
+            cell["extras"] += 1
+            cell["extra_better"] += any(first - mean > 2 * (first_error + error) ** 0.5 for mean, error in extras.values())
+        everything = {**ranked, **extras}
+        if everything:
+            cell["any_gap"].append(first - min(mean for mean, _ in everything.values()))
+    return {place: dict(groups=cell["groups"], uniform=cell["uniform"], top1_minus_best_alt_cost=_mean(cell["gap"]),
+                        top1_minus_best_other_cost=_mean(cell["any_gap"]), alt_better=cell["alt_better"],
+                        top1_better=cell["top1_better"], extras=cell["extras"], extra_better=cell["extra_better"])
+            for place, cell in sorted(cells.items())}
 
 
 def hindsight_diagnostics(groups, facts, named):
@@ -315,16 +383,19 @@ def hindsight_diagnostics(groups, facts, named):
     return found
 
 
-def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE, sqrt_scale=False):
+def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE, sqrt_scale=False, fork_only=False):
     """Compute and write the advantages of the fight groups of the round of act groups
     in `directory`, or with `wave` `HINDSIGHT` of its hindsight forks, their returns at
     `prices` (`costs.Prices`, or anything with its `price(potion, fight)`), the uniform
-    groups left out with `drop_uniform`, each group scaled with `sqrt_scale`
-    (`wave_advantages`). Made anew every time, the
+    groups left out with `drop_uniform`, each group scaled with `sqrt_scale`, the
+    forks' decisions alone with `fork_only` (hindsight forks only; `wave_advantages`).
+    Made anew every time, the
     prices being the caller's: reading the wave's digest and records takes seconds.
     Returns the header."""
     if wave not in (WAVE, HINDSIGHT):
         raise ValueError(f"No fight wave {wave}")
+    if fork_only and wave != HINDSIGHT:
+        raise ValueError("Only the hindsight forks learn their forks' decisions alone")
     directory = Path(directory)
     summary = groups_summary(directory)
     part, finished, named = (("fight_groups", wave_summary, "fight groups") if wave == WAVE
@@ -335,7 +406,7 @@ def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE,
         raise FileNotFoundError(f"{directory / wave} holds no finished wave of {named}")
     segments = read_waves(directory, [wave], processes)[wave]
     rows = fight_rows(directory, wave)
-    runs, stats = wave_advantages(segments, rows, prices, drop_uniform, sqrt_scale)
+    runs, stats = wave_advantages(segments, rows, prices, drop_uniform, sqrt_scale, fork_only)
     if wave == HINDSIGHT:
         named = arms(read_picks(directory / wave)["forks"])
         records = records_of(segments, rows)
@@ -344,10 +415,15 @@ def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE,
         for segment in segments:
             groups[segment.group].append(segment)
         stats["hindsight"] = hindsight_diagnostics(groups, facts, named)
+        candidates = candidate_diagnostics(groups, facts, named)
+        if candidates:
+            stats["hindsight"]["candidates"] = candidates
     identity = dict(kind=KIND, wave=wave, prices=describe(prices), policy_version=summary["policy_version"],
                     written=summary[part]["written"])
     if drop_uniform:
         identity["drop_uniform_groups"] = True
     if sqrt_scale:
         identity["sqrt_scale"] = True
+    if fork_only:
+        identity["fork_only"] = True
     return write(directory / wave, dict(identity, stats=stats), runs)
