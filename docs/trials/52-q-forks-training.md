@@ -1,7 +1,7 @@
 # 决策级 Q 估计训练版：候选分叉只学分叉点、按得分推（fight-q）
 
 - **时间**：2026-10-31 22:50 – 2026-11-01 03:11，5 轮（第 1–2 轮原学习率，第 3–5 轮 ×0.5），每轮约 45 分钟；用户 11-01 定停掉这条线。
-- **来源**：`.scratch/training-plan/issues/46-q-forks-training.md`（工单 46；探针是工单 44 `issues/44-q-forks-probe.md`，记录 `runs/rl-20261023/probe/q-forks/report.md`）；代码提交 0d9aed4（候选分叉、只学分叉点、回溯一路的份额）、4f3f676（只学分叉点时臂只记分叉的宏动作）；运行 `runs/rl-20261023/train/fight-q`（评估在 `human-fights/`、`own-fights/`、`eval-a9/` 的 `iteration-0001`、`iteration-0003`），检查点 `checkpoints/rl-20261023/train/fight-q/iteration-0004`；启动脚本 `runs/rl-20261023/launch/fight-q-*.sh`、`fight-fast.sh`。
+- **来源**：`.scratch/training-plan/issues/46-q-forks-training.md`（工单 46；探针是工单 44 `issues/44-q-forks-probe.md`，记录 `runs/rl-20261023/probe/q-forks/report.md`）；代码提交 0d9aed4（候选分叉、只学分叉点、回溯一路的份额）、4f3f676（只学分叉点时臂只记分叉的宏动作）；运行 `runs/rl-20261023/train/fight-q`（评估在 `human-fights/`、`own-fights/`、`eval-a9/` 的 `iteration-0001`、`iteration-0003`；检查点、分叉标签与运行数据 11-01 已删）；启动脚本 `runs/rl-20261023/launch/fight-q-*.sh`、`fight-fast.sh`。
 - **状态**：没带来提升，第 4 轮评估变差；停掉。代码保留：`--fight-hindsight-candidates`／`-arms`／`-explore`／`-points`／`-fork-only`／`-share` 默认不开，候选分叉留作诊断工具。
 
 ## 动机
@@ -19,7 +19,7 @@
 - 规模：每轮约 2,600 个点（回合点约 2,530、危急点 33–55；精英约 890、Boss 约 1,680）、8.2 万条臂、160 万个决策，没打完的 0–8 条；分叉采样约 36 分钟（2,177 秒）、战斗组 4 分钟、更新 2–6 分钟。优势约 6.4 万个分叉决策（同一（点，候选）的 8 条臂是 8 份相同的样本），全同组 22%，优势 std 0.171（战斗组 0.226）。
 - 一遍的步数由幕组决策数定（幕组只占 2%），五轮分别 116／163／88／236／130 步，回溯一路每轮被看 0.65–1.8 遍。
 - 读数每 2 轮，都对起点 A 逐场配对：人类基准 `data/human-fights-a10`（1,762 场）、留出集 `data/fight-eval-own-a9-20261029`（1,100 场）、A9 dev 500 局 FP32 混合评估（局外 A、战斗本检查点）。开跑前定：战斗熵掉到 0.8 以下或基准变差就把学习率减半，评估变差就停。
-- 每轮清理前另存回溯分叉的 picks／fights／advantages／decisions／summary 到 `runs/rl-20261023/train/fight-q/hindsight-keep/round-N/`（各约 100 MB）。
+- 每轮清理前另存回溯分叉的 picks／fights／advantages／decisions／summary 到 `hindsight-keep/round-N/`（各约 100 MB），评审后已删。
 
 ## 结果
 
@@ -60,7 +60,7 @@
 - 用户 2026-11-01 定停掉决策级 Q 估计这条线。代码保留、默认不开：候选分叉与候选差诊断（优势头的 `hindsight.candidates`）留作诊断工具，只学分叉点与固定份额随之保留。
 - 不做"分叉单独更新阶段"与"收紧守卫去重"：它们治过冲，治不了标签的未来特异性。要让标签可学，臂要各自换未来（reseed 加洗抽牌堆，[51](51-public-q-by-draw-pile.md) 的隔离副本补丁，主仓库引擎没有），但干净标签的可得收益约 1 HP／场、每臂噪声从 11 升到 17.6 HP，同样的标准误要 2.5 倍的臂，不作主线。
 - 剩下的差距（人类每场少掉约 4 HP，求解器约 16 HP）不在前三名的单步替代里，要么要连着改多步，要么在前三名之外（[51](51-public-q-by-draw-pile.md) 的后续）。
-- 数据：三项评估留档；`hindsight-keep/`（5 轮约 500 MB）与 `iteration-0004`、`current` 检查点待用户定删。
+- 数据：三项评估与运行记录留档；`hindsight-keep/`（5 轮约 500 MB）、`groups/` 与检查点 `iteration-0004`、`current` 已于 11-01 删除。
 
 ## 教训
 
