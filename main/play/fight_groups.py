@@ -616,11 +616,12 @@ def arm_name(fork, number):
     return f"{fork['group']}-{kind}{before}"
 
 
-def hindsight_jobs(forks, score=False):
+def hindsight_jobs(forks, score=False, fork_only=False):
     """The jobs of the hindsight groups: each arm of each fork, from the entry save of
     its segment's fight to the fight's end, replaying the segment to the fork. With
     `score` a forced arm's decision at the fork is kept as an explored one too, pushed
-    by its score (`RolloutRunner.run(hindsight=)`)."""
+    by its score; with `fork_only` an arm keeps its fork's decision alone
+    (`RolloutRunner.run(hindsight=)`)."""
     found = []
     for fork in forks:
         level = {} if fork.get("ascension") is None else dict(ascension=fork["ascension"])
@@ -629,7 +630,8 @@ def hindsight_jobs(forks, score=False):
             found.append((fork["character"], dict(
                 seed=fork["seed"], run_id=arm_name(fork, number), group=fork["group"], resume=fork["path"],
                 until_fight_end=True, hindsight=dict(replay=fork["replay"], key=fork["key"], potion=arm.get("potion"),
-                                                     force=arm.get("force"), **({"score": True} if score else {})),
+                                                     force=arm.get("force"), **({"score": True} if score else {}),
+                                                     **({"fork_only": True} if fork_only else {})),
                 **level), None))
     return found
 
@@ -651,11 +653,12 @@ def hindsight_summary(directory):
 
 
 def sample_hindsight(samplers, runner, directory, count, *, key, shares=SHARES, places=PLACES, candidates=None,
-                     max_points=None, shard_samples=2000, on_run=None):
+                     max_points=None, fork_only=False, shard_samples=2000, on_run=None):
     """Fork `count` trunks of the finished fight groups of the round in `directory`
     (`pick_hindsight`, seeded by `key`, shared among the kinds by `shares`, parting at the
     kinds of decision `places`; with `candidates` as candidate forks, their forced
-    decisions pushed by their score, at most `max_points` a trunk) and play every arm of
+    decisions pushed by their score, at most `max_points` a trunk; with `fork_only` every
+    arm keeping its fork's decision alone, the one that learns) and play every arm of
     every fork by the sampling processes `samplers` with `runner` (the round's policy,
     its fights drawn), into the round's `HINDSIGHT` wave. Returns
     the round's summary, the wave's under `fight_hindsight`. A wave cut off on the
@@ -677,6 +680,8 @@ def sample_hindsight(samplers, runner, directory, count, *, key, shares=SHARES, 
         plan["candidates"] = dict(candidates, score=True)
     if max_points is not None:
         plan["max_points"] = max_points
+    if fork_only:
+        plan["fork_only"] = True
     wave = directory / HINDSIGHT
     finished = hindsight_summary(wave)
     if finished is not None and finished["plan"] == plan:
@@ -696,7 +701,7 @@ def sample_hindsight(samplers, runner, directory, count, *, key, shares=SHARES, 
         stage.write_text(json.dumps(dict(plan=plan, account=account, forks=forks), ensure_ascii=False,
                                     allow_nan=False) + "\n", encoding="utf-8")
         stage.replace(wave / PICKS)
-    played = hindsight_jobs(forks, score=candidates is not None)
+    played = hindsight_jobs(forks, score=candidates is not None, fork_only=fork_only)
     begun = time.monotonic()
     writer = WaveWriter(wave, shard_samples, resume=partial, fight_entries=True)
     pending = [job for job in played if job[1]["run_id"] not in writer.done]

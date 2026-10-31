@@ -5,6 +5,7 @@ a round's fight groups give them and the wave they make
 (`main.play.fight_groups.sample_hindsight`)."""
 
 import random
+import shutil
 from collections import Counter
 from copy import deepcopy
 
@@ -19,6 +20,7 @@ from main.learn.costs import FIXED, with_growth
 from main.learn.batches import stream_shares
 from main.learn.fight_groups import advantages, wave_advantages
 from main.learn.segments import read_waves
+from main.learn.streams import priced
 from main.play import digests
 from main.play.digests import frame_key
 from main.play.fight_groups import (CONTROLS, DRAWS, FORCED, HINDSIGHT, PLACES, WAVE, arms, branch_points,
@@ -618,6 +620,32 @@ def test_a_fork_pushed_by_its_score_is_a_forked_and_an_explored_decision():
     assert all("score" not in job[1]["hindsight"] for job in hindsight_jobs([fork]))
 
 
+def test_an_arm_learning_its_fork_alone_keeps_the_forks_decision_only_and_fights_to_the_end():
+    first = longest(played() for _ in range(4))
+    steps = drawn(first)
+    at = len(steps) // 2
+    candidate = steps[at]["frame"]["legal"]["candidates"][-1]["candidate_ref"]
+    again = runner(learner()).run(Brawl(4, 2, rooms=4), "Regent", "S", resume=entry(1), until_fight_end=True,
+                                  run_id="h-0", group="h",
+                                  hindsight=dict(fork_of(first, at, force=candidate), score=True, fork_only=True))
+    assert again["status"] == "complete" and again["outcome"] in ("win", "loss"), again.get("error")
+    assert again["hindsight"] == dict(potion=None, force=candidate, replayed=at, score=True, fork_only=True)
+    # One macro-action, the one the fork opened; the fight went on to its end, whole in its record.
+    (macro,) = again["macros"]
+    kept = drawn(again)
+    assert kept and kept[0]["candidate_ref"] == candidate and kept[0]["forked"] is True and kept[0]["explored"] is True
+    assert not any(step.get("forked") or step.get("explored") for step in kept[1:])
+    (record,) = again["fight_records"]
+    assert (record["entry_hp"], record["fight"]) == (first["fight_records"][0]["entry_hp"], 1)
+    assert record["died"] == (again["outcome"] == "loss") and record["decisions"] > at
+    # The jobs say so.
+    fork = dict(group="g-0:turns:r2", source="g-0", character="Regent", seed="S", ascension=None, path="save",
+                kind="boss", round=2, place=TURNS, replay=["c0"], key="k", arms=[{"force": "c1", "label": f"{TOP}1"}])
+    (job,) = hindsight_jobs([fork], score=True, fork_only=True)
+    assert job[1]["hindsight"] == dict(replay=["c0"], key="k", potion=None, force="c1", score=True, fork_only=True)
+    assert all("fork_only" not in job[1]["hindsight"] for job in hindsight_jobs([fork], score=True))
+
+
 def test_a_round_may_fork_candidates_and_learn_the_forks_decisions_alone(tmp_path):
     policy = learner()
     seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
@@ -626,15 +654,21 @@ def test_a_round_may_fork_candidates_and_learn_the_forks_decisions_alone(tmp_pat
     directory = tmp_path / "round"
     shares = dict(normal=0, elite=1, boss=1)
     plan = dict(top=2, arms=2, extra=1)
-    asked = dict(key="test:0", shares=shares, places=["danger", TURNS], candidates=plan, max_points=2)
+    asked = dict(key="test:0", shares=shares, places=["danger", TURNS], candidates=plan, max_points=2, fork_only=True)
+    other = tmp_path / "whole"
     with Samplers(brawls, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
         sample_groups(pool, greedy, seeds, directory, n=2, m=[1, 1], fight_entries=True)
         sample_fight_groups(pool, fights, directory, 11, cost=fight_cost, key="test:0", size=3)
         summary = sample_hindsight(pool, fights, directory, 6, **asked)
+        # The same forks with their arms played whole, for the check at the end.
+        shutil.copytree(directory, other)
+        shutil.rmtree(other / HINDSIGHT)
+        whole_summary = sample_hindsight(pool, fights, other, 6, **dict(asked, fork_only=False))
     wave = summary["fight_hindsight"]
     stored = read_picks(directory / HINDSIGHT)
     forks, account = stored["forks"], stored["account"]
     assert wave["plan"]["candidates"] == dict(plan, score=True) and wave["plan"]["max_points"] == 2
+    assert wave["plan"]["fork_only"] is True and "fork_only" not in whole_summary["fight_hindsight"]["plan"]
     assert forks and wave["failed"] == {} and wave["written"] == wave["segments"] == sum(len(f["arms"]) for f in forks)
     # At most two points a trunk; every arm forces a labelled candidate: the two most likely, two
     # arms each, and one other on one.
@@ -646,13 +680,15 @@ def test_a_round_may_fork_candidates_and_learn_the_forks_decisions_alone(tmp_pat
         assert labels[4:] in ([], ["explore"]) or all(label.startswith("potion:") for label in labels[4:])
     assert set(account["candidates"]) == {"explore", "potions"}
     assert account["candidates"]["explore"] == sum(any(arm["label"] == "explore" for arm in f["arms"]) for f in forks)
-    # Each arm's first decision is its fork's, forced and explored both; the rest draw.
+    # Each arm's one decision is its fork's, forced and explored both; the rest of its fight is
+    # in its record alone.
     first = {entry["run_id"]: entry["decisions"][0] for entry in digests.entries(directory / HINDSIGHT / digests.FILE)}
     segments = {run["run_id"]: run for window in RunShards(directory / HINDSIGHT).windows(shards=1) for run in window}
     for run_id, (fork, arm) in arms(forks).items():
         assert first[run_id][1] == fork["key"] and first[run_id][-3] is True and first[run_id][-2] is True
         assert drawn_steps(segments[run_id])[0][0] == arm["force"] and segments[run_id]["hindsight"]["score"] is True
         assert sum(bool(step.get("forked")) for step in drawn(segments[run_id])) == 1
+        assert len(segments[run_id]["macros"]) == 1 and segments[run_id]["hindsight"]["fork_only"] is True
     # Learned at the fork alone: one advantage a segment, the arms' mean by action against the fork's.
     rows = fight_rows(directory, HINDSIGHT)
     returns = {row["run_id"]: costs.fight_return(row, costs.FIXED) for row in rows}
@@ -660,7 +696,7 @@ def test_a_round_may_fork_candidates_and_learn_the_forks_decisions_alone(tmp_pat
     runs, stats = wave_advantages(read, rows, costs.FIXED, fork_only=True)
     whole, _ = wave_advantages(read, rows, costs.FIXED)
     assert all(len(entries) == 1 for entries in runs.values())
-    assert stats["fork_only"]["decisions_after_forks"] == sum(len(entries) - 1 for entries in whole.values())
+    assert stats["fork_only"]["decisions_after_forks"] == 0 and all(len(entries) == 1 for entries in whole.values())
     for fork in forks:
         members = [segment for segment in read if segment.group == fork["group"]]
         mean = sum(returns[s.run_id] for s in members) / len(members)
@@ -672,6 +708,9 @@ def test_a_round_may_fork_candidates_and_learn_the_forks_decisions_alone(tmp_pat
                 assert value == pytest.approx(mean) and advantage == pytest.approx(sum(alike) / len(alike) - mean)
     head = advantages(directory, costs.FIXED, wave=HINDSIGHT, fork_only=True)
     assert head["fork_only"] is True and head["decisions"] == wave["written"] and head["runs"] == wave["written"]
+    # Every decision the update may draw from the wave has an advantage.
+    shards, table = priced(directory / HINDSIGHT)
+    assert shards.macros == len(table) == wave["written"]
     told = head["stats"]["hindsight"]["candidates"]
     assert set(told) <= {"danger", TURNS} and sum(cell["groups"] for cell in told.values()) == len(forks)
     for cell in told.values():
@@ -680,6 +719,10 @@ def test_a_round_may_fork_candidates_and_learn_the_forks_decisions_alone(tmp_pat
         assert (cell["top1_minus_best_alt_cost"] is None) == (cell["uniform"] == cell["groups"])
     with pytest.raises(ValueError):
         advantages(directory, costs.FIXED, fork_only=True)
+    # Arms played whole hold decisions the update would draw without an advantage: refused.
+    with pytest.raises(ValueError):
+        advantages(other, costs.FIXED, wave=HINDSIGHT, fork_only=True)
+    assert advantages(other, costs.FIXED, wave=HINDSIGHT)["decisions"] > whole_summary["fight_hindsight"]["written"]
     # The same plan again stands.
     assert sample_hindsight(Idle(), fights, directory, 6, **asked)["fight_hindsight"] == wave
 

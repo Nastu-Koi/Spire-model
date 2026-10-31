@@ -206,7 +206,8 @@ class Settings:
     fight_hindsight_arms: int = 8
     fight_hindsight_explore: int = 8
     fight_hindsight_points: int | None = None
-    # Only the decision at the fork of each arm learns (`fight_groups.advantages(fork_only=)`).
+    # Every arm keeps and learns the decision at its fork alone
+    # (`fight_groups.sample_hindsight(fork_only=)`, `learn.fight_groups.advantages(fork_only=)`).
     fight_hindsight_fork_only: bool = False
     # The hindsight forks' share of the fight groups' part of the batch, in (0, 1)
     # (`batches.stream_shares(fights=)`); by decisions when None.
@@ -503,7 +504,8 @@ def play_round(samplers, runner, seeds, directory, settings, output, ascensions=
                                                    shares=settings.fight_hindsight_shares or fight_waves.SHARES,
                                                    places=settings.fight_hindsight_places,
                                                    candidates=settings.hindsight_candidates(),
-                                                   max_points=settings.fight_hindsight_points)
+                                                   max_points=settings.fight_hindsight_points,
+                                                   fork_only=settings.fight_hindsight_fork_only)
         return summary
 
 

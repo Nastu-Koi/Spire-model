@@ -164,7 +164,7 @@ python -m main --device cuda iterate --kl 0.1 --learning-rates configs/learning-
   - 更新时与幕组各波放进同一批（来源 `fight-groups`，同一裁剪目标与 KL）；这次迭代的清理步删掉它的分片、战况与优势（见 [play](docs/implementation/play.md#战斗组)）。
 - 回溯分叉：`--fight-hindsight N`（默认 0，要求 `--fight-groups`；`--fight-hindsight-shares` 改主干的三类配比，某类给 0 就不分叉它）在战斗组之后做。
   - 每轮从战斗组的段里按普通、精英、Boss 3:4:4 取 N 条主干（不论死活），按主干的动作重放到至多三个分叉点再分枝、打到战斗结束：第一个危急帧（每种能喝的药各一条强制喝、两条照常续打），第 2 回合起策略前两名动作最接近的决策（两个动作各强制两条），第 2 回合起随机一回合的第一个决策（四条照常续打）。`--fight-hindsight-places` 改分叉点类型：给 `turns` 时代替随机一回合，第 2 回合起每个回合的第一个决策各分一次（各四条照常续打）。
-  - 候选分叉：`--fight-hindsight-candidates K`（配 `--fight-hindsight-arms N`、`--fight-hindsight-explore M`、`--fight-hindsight-points P`）把每个分叉点的臂换成策略前 K 个不同动作各 N 条强制臂，加一个随机合法候选（回合点）或每种能喝的药（危急帧）各 M 条，从不取丢药；强制的分叉步按得分推。`--fight-hindsight-fork-only` 只学分叉点的决策，`--fight-hindsight-share S` 给回溯一路固定的战斗类份额。
+  - 候选分叉：`--fight-hindsight-candidates K`（配 `--fight-hindsight-arms N`、`--fight-hindsight-explore M`、`--fight-hindsight-points P`）把每个分叉点的臂换成策略前 K 个不同动作各 N 条强制臂，加一个随机合法候选（回合点）或每种能喝的药（危急帧）各 M 条，从不取丢药；强制的分叉步按得分推。`--fight-hindsight-fork-only` 只学分叉点的决策（臂只记录分叉的宏动作，战斗照打到底），`--fight-hindsight-share S` 给回溯一路固定的战斗类份额。
   - 写在轮目录的 `fight-hindsight/`，优势按战斗组的算法另算（`advantages` 记录的 `fight-hindsight`），更新时作为战斗组那一类的第二路、两路按决策数分这一类的份额，清理步同样删掉（见 [play](docs/implementation/play.md#回溯分叉)）。
 - 战斗示范（BC 阶段）：`--round-demos N`（默认 0）让每轮在优势步之后从这一轮记下的非事件战斗里挑 N 场交给求解器。
   - 挑选：按普通、精英、Boss 3:4:4 分场数，类内按自然频率（每局每幕计一次）抽，开局是选择的战斗（赌博筹码一类）先抽、最多占 `--demo-opening`（默认 0.2）。

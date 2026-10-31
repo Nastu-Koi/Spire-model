@@ -388,7 +388,8 @@ def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE,
     in `directory`, or with `wave` `HINDSIGHT` of its hindsight forks, their returns at
     `prices` (`costs.Prices`, or anything with its `price(potion, fight)`), the uniform
     groups left out with `drop_uniform`, each group scaled with `sqrt_scale`, the
-    forks' decisions alone with `fork_only` (hindsight forks only; `wave_advantages`).
+    forks' decisions alone with `fork_only` (hindsight forks played so alone, `sample_hindsight(fork_only=)`;
+    `wave_advantages`).
     Made anew every time, the
     prices being the caller's: reading the wave's digest and records takes seconds.
     Returns the header."""
@@ -402,8 +403,12 @@ def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE,
                              else ("fight_hindsight", hindsight_summary, "hindsight forks"))
     if summary is None or not summary.get(part):
         raise FileNotFoundError(f"{directory} holds no finished round with {named}")
-    if finished(directory / wave) is None:
+    played = finished(directory / wave)
+    if played is None:
         raise FileNotFoundError(f"{directory / wave} holds no finished wave of {named}")
+    if fork_only and not (played.get("plan") or {}).get("fork_only"):
+        raise ValueError("The hindsight forks learn their forks' decisions alone when played so "
+                         "(sample_hindsight(fork_only=)): the update draws every decision an arm holds")
     segments = read_waves(directory, [wave], processes)[wave]
     rows = fight_rows(directory, wave)
     runs, stats = wave_advantages(segments, rows, prices, drop_uniform, sqrt_scale, fork_only)

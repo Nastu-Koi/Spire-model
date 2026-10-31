@@ -353,7 +353,9 @@ class RolloutRunner:
         candidates by the policy, as an explored decision, or takes `force` with the
         policy's own log-probability, as a forked decision (with `score`, an explored
         one too, which the update pushes by its score); with neither it draws as it
-        would. It goes on drawing to the fight's end. A replay that does not come back
+        would. It goes on drawing to the fight's end; with `fork_only` the macro-action
+        the fork opened is the only one it keeps, the rest of the fight played for its
+        record alone. A replay that does not come back
         to its key, a potion the fork cannot drink or a candidate it does not offer is
         an error of the segment.
 
@@ -422,7 +424,8 @@ class RolloutRunner:
             trace["group"] = group
         if hindsight is not None:
             trace["hindsight"] = dict(potion=hindsight.get("potion"), force=hindsight.get("force"), replayed=0,
-                                      **({"score": True} if hindsight.get("score") else {}))
+                                      **({"score": True} if hindsight.get("score") else {}),
+                                      **({"fork_only": True} if hindsight.get("fork_only") else {}))
         if sample and self.greedy_fights:
             # Its fights' macro-actions record no temperature: they were not drawn.
             trace["greedy_fights"] = True
@@ -659,6 +662,10 @@ class RolloutRunner:
         trace["fights"] = fights.tally()
         if log is not None:
             trace["fight_records"] = log.records(trace)
+        if hindsight is not None and hindsight.get("fork_only"):
+            # The fork's decision alone is learned (`fight_groups.sample_hindsight(fork_only=)`):
+            # the macro-action it opened stays, the rest of the fight is in its record only.
+            del trace["macros"][1:]
         for macro in trace["macros"]:
             steps = macro.pop("steps")
             if macro["fight"] is not None and not combat_frames:
