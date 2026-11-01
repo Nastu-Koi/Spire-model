@@ -3,6 +3,7 @@
 - **时间**：2026-10-31 22:50 – 2026-11-01 03:11，5 轮（第 1–2 轮原学习率，第 3–5 轮 ×0.5），每轮约 45 分钟；用户 11-01 定停掉这条线。
 - **来源**：`.scratch/training-plan/issues/46-q-forks-training.md`（工单 46；探针是工单 44 `issues/44-q-forks-probe.md`，记录 `runs/rl-20261023/probe/q-forks/report.md`）；代码提交 0d9aed4（候选分叉、只学分叉点、回溯一路的份额）、4f3f676（只学分叉点时臂只记分叉的宏动作）；运行 `runs/rl-20261023/train/fight-q`（评估在 `human-fights/`、`own-fights/`、`eval-a9/` 的 `iteration-0001`、`iteration-0003`；检查点、分叉标签与运行数据 11-01 已删）；启动脚本 `runs/rl-20261023/launch/fight-q-*.sh`、`fight-fast.sh`。
 - **状态**：没带来提升，第 4 轮评估变差；停掉。代码保留：`--fight-hindsight-candidates`／`-arms`／`-explore`／`-points`／`-fork-only`／`-share` 默认不开，候选分叉留作诊断工具。
+- **更正（2026-11-01，[53](53-decision-signal-cost-transfer.md)）**：这里的"约 1 HP／场"只对同一未来的标签与 z > 2 的选点规则成立；换未来的臂、估计 > 0 就换，8 条臂约 3.2 HP／场，"差距不在单步替代里"撤回。方向读不出的结论见 53。
 
 ## 动机
 

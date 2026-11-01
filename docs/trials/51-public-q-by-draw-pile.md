@@ -3,6 +3,7 @@
 - **时间**：2026-11-01 03:12 – 04:15。
 - **来源**：`.scratch/training-plan/issues/47-public-q-by-draw-pile.md`（工单 47）；脚本 `.scratch/training-plan/scripts/public_q_probe.py`、`public_q_extra.py`，引擎补丁 `reseed-shuffle-draw.patch`（隔离副本 `Spire-model-shuffle`，主仓库引擎没动）；记录 `runs/rl-20261023/probe/public-q/`（`arms.jsonl`、`frames.jsonl.gz`、`points.json`、`report.md`）。
 - **状态**：探针，只采不更新。同一未来里量到的 Q 差约 84% 换掉看不见的未来后消失；用户"策略没学到牌堆前瞻"的假设没有得到支持，但功效有限。
+- **更正（2026-11-01，[53](53-decision-signal-cost-transfer.md)）**：这里的"约 1 HP／场"只对同一未来的标签与 z > 2 的选点规则成立；换未来的臂、估计 > 0 就换，8 条臂约 3.2 HP／场，"差距不在单步替代里"撤回。方向读不出的结论见 53。
 
 ## 动机
 
