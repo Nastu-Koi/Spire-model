@@ -154,7 +154,7 @@ greedy 战斗（`RolloutRunner.greedy_fights`，`iterate` 的幕组固定开、�
   - 涉及 161 个种子，与开发集、dev-b、最终测试集都不重叠；
   - 试点把带赌博筹码的战斗多抽了 20 场作 `extra`，这些被排除在外，所以集里带赌博筹码的只有 3 场；
   - 引擎改了公开字段或随机数消耗，存档就要重取（[env 入场存档](env.md#入场存档)）。
-- **打一遍**（`play_set`，命令 `fight-eval`）：
+- **打一遍**（`play_set`，命令 `fight-eval`；`--characters` 只打集里这些角色的战斗，`metadata.json` 记下）：
   - 每场一个段任务（`jobs`）：`resume` 是存档，`until_fight_end`，难度取存档的，段名与组名都是战斗 id；
   - `sample=False`，布局 `rollout.SEGMENTS`，留全部帧、交回分片行；引擎在采样进程里，与 `evaluate` 相同；
   - 采集进程收到一段就解开分片行，取出决策序列、战况与打法，把危急帧的帧压缩存下；整轮打完再给危急帧打分。
@@ -183,7 +183,7 @@ greedy 战斗（`RolloutRunner.greedy_fights`，`iterate` 的幕组固定开、�
 
 ## 评估报告
 
-迭代驱动里的评估用 `rollout.SUMMARY_RUNS`：每局只写去掉帧的对局文件（结果、账本、`climb`），不写流水账，报告与 `compare` 照常可用。命令行的 `evaluate` 按检查点训练时的难度对局（`--ascension` 可改）、按检查点的精度跑网络（`--precision fp32` 关掉全局层的 bf16 autocast，用来降低评估噪声，见[已知的坑](#已知的坑)；`--claim-rewards` 让奖励界面上的金币、遗物和药栏放得下的药水由控制器领取，与示范的假设相同，对局记 `reward_claim_rule`）；每局写 `<角色>-<序号>.json`（每个宏动作的帧、候选、所选动作、`old_log_prob`、阶段、奖励，整局账本、战斗胜负场数、`climb`、策略版本、数值后端、温度）和流水账；汇总时逐局读回，内存里只留一局。报告给每角色与五角色合计（`pooled`）的通关率、各幕通过率（带 Wilson 95% 区间）、`mean_score`、平均到达楼层和止步楼层。
+迭代驱动里的评估用 `rollout.SUMMARY_RUNS`：每局只写去掉帧的对局文件（结果、账本、`climb`），不写流水账，报告与 `compare` 照常可用。命令行的 `evaluate` 按检查点训练时的难度对局（`--ascension` 可改）、按检查点的精度跑网络（`--precision fp32` 关掉全局层的 bf16 autocast，用来降低评估噪声，见[已知的坑](#已知的坑)；`--claim-rewards` 让奖励界面上的金币、遗物和药栏放得下的药水由控制器领取，与示范的假设相同，对局记 `reward_claim_rule`）；每局写 `<角色>-<序号>.json`（每个宏动作的帧、候选、所选动作、`old_log_prob`、阶段、奖励，整局账本、战斗胜负场数、`climb`、策略版本、数值后端、温度）和流水账；汇总时逐局读回，内存里只留一局。报告给每角色与各角色合计（`pooled`）的通关率、各幕通过率（带 Wilson 95% 区间）、`mean_score`、平均到达楼层和止步楼层；种子文件可以只列部分角色（只训部分角色的运行，`iterate --characters`），那就只评它们，`equal_character_*` 按评到的角色平均。
 
 `compare` 读已写出的评估目录：每个目录给整体报告和每角色前 `--head`（默认 60）个种子的子表；两个目录时按（角色，seed）配对，对通关、过第一幕、过第二幕做精确符号检验（`only_first`、`only_second`、双侧 p），只有一方跑过的种子计入 `unpaired`。
 

@@ -20,7 +20,7 @@ from main.cli import main, parser
 from main.learn.history import TrainingHistory
 from main.learn.trainer import Learner
 from main.network.config import LearningRates
-from main.iterate import COMPILED_VARIANTS, Driver, Settings
+from main.iterate import COMPILED_VARIANTS, Driver, Settings, evaluation_seeds
 from main.env.seeds import canonical, round_ascensions, round_seeds, seeds_of, split_group
 from main.env.protocol import CHARACTERS, ProtocolError
 from main.play import digests
@@ -51,6 +51,26 @@ def test_a_rounds_seeds_are_its_own_and_avoid_the_seeds_kept_apart(tmp_path):
     by_character.write_text(json.dumps(dict(Ironclad=["A1"], Silent=["B2", "C3"])))
     plain.write_text(json.dumps(["D4"]))
     assert seeds_of(by_character) == {"A1", "B2", "C3"} and seeds_of(plain) == {"D4"}
+
+
+def test_a_round_and_its_evaluation_may_be_of_some_characters_alone(tmp_path):
+    seeds = round_seeds("root", 3, 4)
+    alone = round_seeds("root", 3, 4, characters=["Defect"])
+    assert list(alone) == ["Defect"] and alone["Defect"] == seeds["Defect"]
+    two = round_seeds("root", 3, 4, characters=["Silent", "Defect"])
+    assert list(two) == ["Silent", "Defect"] and two["Silent"] == seeds["Silent"] and two["Defect"] == seeds["Defect"]
+    # A run names its characters: one or more of the five, each once; its evaluation is of them.
+    listed = tmp_path / "seeds.json"
+    listed.write_text(json.dumps({c: [f"{c}{i}" for i in range(3)] for c in CHARACTERS}))
+    chosen = Settings(checkpoint="none", eval_seeds=str(listed), eval_runs_per_character=2, characters=["Defect"])
+    assert chosen.characters == ["Defect"] and evaluation_seeds(chosen) == {"Defect": ["Defect0", "Defect1"]}
+    assert Settings(checkpoint="none").characters == list(CHARACTERS)
+    for wrong in ([], ["Defect", "Defect"], ["Nobody"]):
+        with pytest.raises(ValueError, match="Characters"):
+            Settings(checkpoint="none", characters=wrong)
+    listed.write_text(json.dumps({"Ironclad": ["A"]}))
+    with pytest.raises(ValueError, match="no seeds of Defect"):
+        evaluation_seeds(chosen)
 
 
 @pytest.fixture
@@ -316,6 +336,20 @@ def test_act_group_iterations_sample_waves_price_them_update_and_clean_up(world)
     # Finished iterations are left alone.
     assert driver(world).run(2) == state
 
+
+
+def test_a_run_may_be_about_some_characters_alone(world, keep_uniform):
+    state = driver(world, characters=["Defect"], evaluate_every=1).run(1)
+    first = state["iterations"]["0"]
+    assert first["settings"]["characters"] == ["Defect"]
+    seeds = read(world.output / "seeds/iteration-0000.json")
+    assert list(seeds) == ["Defect"] and len(seeds["Defect"]) == 1
+    assert first["sample"]["groups"] == 1 and first["advantages"]["act1"]["groups"] == 1
+    # Its evaluation is of the Defect's seeds alone, and the report of the Defect alone.
+    report = read(world.output / first["evaluation"]["directory"] / "report.json")
+    assert list(report["characters"]) == ["Defect"] and report["characters"]["Defect"]["attempts"] == 2
+    assert first["evaluation"]["runs"] == 2
+    assert first["evaluation"]["win_rate"] == report["characters"]["Defect"]["win_rate"] is not None
 
 
 def test_a_window_plays_each_group_at_an_ascension_of_its_own_and_evaluates_at_the_checkpoints(world):

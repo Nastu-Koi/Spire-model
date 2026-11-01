@@ -109,6 +109,9 @@ class Settings:
     checkpoint: str  # the policy the first iteration starts from, resumed strictly
     config: str | None = None  # a profile whose sampling temperatures replace the checkpoint's
     runs_per_character: int = 200  # seeds of each character a round starts from
+    # The characters a round's seeds, its fight pools and its evaluations are of: all
+    # five by default, one or some when a run is about them alone.
+    characters: list = field(default_factory=lambda: list(CHARACTERS))
     seed_root: str = "iterate"  # what every round's seeds are derived from
     exclude_seeds: list = field(default_factory=list)  # seed files a round's seeds must avoid
     workers: int = 1  # engines of a round
@@ -251,6 +254,10 @@ class Settings:
     def __post_init__(self):
         if self.runs_per_character < 1 or self.evaluate_every < 1:
             raise ValueError("Runs per character and the evaluation interval are positive")
+        self.characters = list(self.characters)
+        if not self.characters or len(set(self.characters)) != len(self.characters) \
+                or not set(self.characters) <= set(CHARACTERS):
+            raise ValueError("Characters: one or more of the five, each once")
         self.explore_outside = outside_rates(self.explore_outside)
         self.explore_prior = outside_rates(self.explore_prior)
         if self.explore_prior and not self.prior:
@@ -494,7 +501,8 @@ def play_round(samplers, runner, seeds, directory, settings, output, ascensions=
                 pool, fights, directory, settings.fight_groups, cost=partial(fight_cost, prices=fight_prices(settings)),
                 key=f"{settings.seed_root}:{runner.iteration}", size=fight_group_sizes(settings),
                 priority=settings.fight_group_priority, shares=settings.fight_group_shares or fight_waves.SHARES,
-                pool=fight_waves.pool_rows(settings.fight_pool) if settings.fight_pool else None,
+                pool=fight_waves.pool_rows(settings.fight_pool, characters=settings.characters)
+                if settings.fight_pool else None,
                 pool_share=settings.fight_pool_share, natural=settings.fight_group_natural)
         if settings.fight_hindsight:
             # Drawn as the fight groups are, forced only at their forks.
@@ -601,9 +609,13 @@ def guarded_entropy(update):
 
 
 def evaluation_seeds(settings):
-    """The seeds of an evaluation: each character's leading `eval_runs_per_character`."""
+    """The seeds of an evaluation: the leading `eval_runs_per_character` of each of the
+    run's characters."""
     listed = json.loads(Path(settings.eval_seeds).read_text())
-    return {character: listed[character][:settings.eval_runs_per_character] for character in CHARACTERS}
+    missing = [character for character in settings.characters if character not in listed]
+    if missing:
+        raise ValueError(f"The evaluation seeds name no seeds of {', '.join(missing)}")
+    return {character: listed[character][:settings.eval_runs_per_character] for character in settings.characters}
 
 
 def play_evaluation(samplers, runner, seeds, directory, iteration, metadata, output):
@@ -773,7 +785,8 @@ class Driver:
         """The seeds of an iteration's round, written under `seeds/`."""
         settings = self.settings
         excluded = self.excluded()
-        seeds = round_seeds(settings.seed_root, iteration, settings.runs_per_character, excluded)
+        seeds = round_seeds(settings.seed_root, iteration, settings.runs_per_character, excluded,
+                            characters=settings.characters)
         if excluded & {seed for listed in seeds.values() for seed in listed}:
             raise ProtocolError("A round's seeds overlap the seeds kept apart from sampling")
         write_json(self.output / "seeds" / f"iteration-{iteration:04d}.json", seeds)
@@ -791,7 +804,7 @@ class Driver:
 
     def sample(self, iteration):
         """A round of act groups (`main.play.groups`) on seeds of the iteration's own:
-        `runs_per_character` seeds of each character, `group_n` segments from each,
+        `runs_per_character` seeds of each of the run's characters, `group_n` segments from each,
         `group_m` from each save; and its fight groups (`fight_groups`)."""
         settings, directory = self.settings, self.groups / f"round-{iteration}"
         summary = groups_summary(directory)

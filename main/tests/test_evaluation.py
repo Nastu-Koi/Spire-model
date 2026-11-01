@@ -189,6 +189,24 @@ def test_an_evaluation_seed_is_refused_however_training_recorded_it():
         validate_evaluation_seeds(queue, {})
 
 
+def test_an_evaluation_may_be_of_some_characters_alone():
+    alone = {"Defect": ["SEED0", "SEED1"]}
+    assert validate_evaluation_seeds(alone, {"training_seeds": ["OTHER"]}) is alone
+    assert validate_evaluation_seeds({"Defect": ["A"], "Silent": ["B"]}, {})
+    for wrong in ({}, {"Defect": []}, {"Nobody": ["A"]}, {"Defect": "A"}, ["A"]):
+        with pytest.raises(ValueError, match="nonempty seed list"):
+            validate_evaluation_seeds(wrong, {})
+    with pytest.raises(ValueError, match="overlaps"):
+        validate_evaluation_seeds(alone, {"training_seeds": ["seedo"]})
+    runs = [dict(character="Defect", status="complete", victory=i < 3, ascension=9) for i in range(10)]
+    report = evaluate_runs(runs)
+    # The report is of the characters played: their mean is the Defect's rate alone.
+    assert list(report["characters"]) == ["Defect"] and report["equal_character_win_rate"] == pytest.approx(0.3)
+    assert report["worst_character_win_rate"] == pytest.approx(0.3) and report["comparable"] is True
+    assert report["equal_character_act_pass_rates"] == [0.0, 0.0, pytest.approx(0.3)]
+    assert (report["pooled"]["attempts"], report["pooled"]["wins"]) == (10, 3) and report["ascensions"] == [9]
+
+
 def test_a_sampled_seed_and_its_imported_labels_share_the_held_out_side(tmp_path):
     from main.demos.independent import import_samples
     from main.tests.test_independent import samples as exported_samples

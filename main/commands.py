@@ -362,8 +362,8 @@ def run_iterate(args, runtime):
     from main.iterate import Driver, Settings
 
     settings = Settings(
-        checkpoint=args.checkpoint, runs_per_character=args.runs_per_character, seed_root=args.seed_root,
-        exclude_seeds=args.exclude_seeds, workers=args.workers, processes=args.processes,
+        checkpoint=args.checkpoint, runs_per_character=args.runs_per_character, characters=args.characters,
+        seed_root=args.seed_root, exclude_seeds=args.exclude_seeds, workers=args.workers, processes=args.processes,
         max_steps=args.max_steps, engine_root=args.engine_root, config=args.config,
         wave_shares=args.wave_shares, win_hp_bonus=args.win_hp_bonus,
         dense_rewards=args.dense_rewards,
@@ -493,6 +493,11 @@ def run_fight_eval(args, runtime):
         # A trial on part of the set: the first fights of each kind.
         fights = [fight for kind in ("normal", "elite", "boss")
                   for fight in [fight for fight in fights if fight["kind"] == kind][:args.per_kind]]
+    if args.characters:
+        # The set's fights of some characters alone (a run about them: `iterate --characters`).
+        fights = [fight for fight in fights if fight["character"] in set(args.characters)]
+        if not fights:
+            raise ValueError(f"{args.fights} has no fight of {', '.join(args.characters)}")
     precision = args.precision or learner.config.precision
     runner = RolloutRunner(learner.model, learner.vocabulary, precision=precision, version=learner.policy_version,
                            max_steps=args.max_steps, ascension=learner.config.ascension,
@@ -513,7 +518,8 @@ def run_fight_eval(args, runtime):
                                     ensure_ascii=False, allow_nan=False) + "\n")
     metadata = dict(checkpoint=str(args.checkpoint), policy_version=learner.policy_version,
                     policy_digest=runner.digest, precision=precision, fights=str(args.fights), played=len(rows),
-                    workers=args.workers, processes=args.processes, danger_temperature=temperature,
+                    characters=args.characters, workers=args.workers, processes=args.processes,
+                    danger_temperature=temperature,
                     growth_bonus=args.growth_bonus,
                     seconds=round(seconds, 1), collector=timing)
     (directory / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")

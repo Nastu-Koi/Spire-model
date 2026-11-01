@@ -93,6 +93,8 @@ class RunTally:
         report = {}
         for character, tally in self.tallies.items():
             total, n, wins = tally["attempts"], tally["complete"], tally["wins"]
+            if not total:
+                continue  # a character the evaluation's seeds did not name
             scores, floors, deaths = tally["scores"], tally["floors"], tally["deaths"]
             report[character] = {
                 "attempts": total,
@@ -113,8 +115,9 @@ class RunTally:
             }
 
         def mean(key):
+            # Over the characters played: all five, or the characters a run is about.
             values = [x[key] for x in report.values()]
-            return sum(values) / 5 if all(v is not None for v in values) else None
+            return sum(values) / len(values) if values and all(v is not None for v in values) else None
 
         rates = [x["win_rate"] for x in report.values()]
         passes = [x["act_pass_rates"] for x in report.values()]
@@ -126,17 +129,18 @@ class RunTally:
             "ascensions": sorted(self.ascensions),
             "comparable": bool(self.attempts) and not self.unfinished,
             "equal_character_win_rate": mean("win_rate"),
-            "worst_character_win_rate": min(rates) if all(r is not None for r in rates) else None,
+            "worst_character_win_rate": min(rates) if rates and all(r is not None for r in rates) else None,
             "equal_character_completed_win_rate": mean("completed_win_rate"),
             "equal_character_completion_rate": mean("completion_rate"),
             "equal_character_act_pass_rates": (
-                [sum(act) / 5 for act in zip(*passes)] if all(p is not None for p in passes) else None
+                [sum(act) / len(passes) for act in zip(*passes)] if passes and all(p is not None for p in passes)
+                else None
             ),
             "equal_character_mean_score": mean("mean_score"),
             "equal_character_mean_floor": mean("mean_floor"),
-            # All attempts of the five characters together, with the uncertainty of their
-            # rates. With equal attempts per character, as a round assigns them, the pooled
-            # rates are the equal-character rates.
+            # All attempts of the characters played together, with the uncertainty of
+            # their rates. With equal attempts per character, as a round assigns them, the
+            # pooled rates are the equal-character rates.
             "pooled": {
                 "attempts": attempts,
                 "wins": wins,

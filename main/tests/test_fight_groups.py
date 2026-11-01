@@ -153,6 +153,8 @@ def test_a_pool_of_entry_saves_gives_fights_drawn_evenly_within_each_kind(tmp_pa
     second = fight_set(tmp_path / "b", [("e0", "elite")])
     rows = pool_rows([first, second])
     assert len(rows) == 11 and {row["wave"] for row in rows} == {"pool"} and not any(row["died"] for row in rows)
+    # The fights of some characters alone (a run about them).
+    assert pool_rows([first, second], characters=["Regent"]) == rows and pool_rows([first, second], ["Defect"]) == []
     row = next(row for row in rows if row["run_id"] == "b:e0")
     assert row["path"] == str((second / "saves" / "e0.json.gz").resolve()) and row["ascension"] == 10
     picked, account = pick_pool(rows, 11, key="root:0")

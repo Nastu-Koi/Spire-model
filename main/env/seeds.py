@@ -28,11 +28,15 @@ def seed_group(run):
 
 
 def validate_evaluation_seeds(seeds, progress):
-    if set(seeds) != set(CHARACTERS) or any(
-        not isinstance(seeds[c], list) or not seeds[c] for c in CHARACTERS
+    """The seeds of an evaluation: the characters it names (all five, or only the
+    characters a run is about: `iterate --characters`), each with a nonempty list of
+    seeds, unique across characters and apart from the checkpoint's training seeds."""
+    if not isinstance(seeds, dict) or not seeds or not set(seeds) <= set(CHARACTERS) or any(
+        not isinstance(listed, list) or not listed for listed in seeds.values()
     ):
-        raise ValueError("Evaluation requires a nonempty seed list for each character")
-    values = [str(seed) for c in CHARACTERS for seed in seeds[c]]
+        raise ValueError("Evaluation requires a nonempty seed list for each character it names, "
+                         "all five or some of them")
+    values = [str(seed) for c in CHARACTERS if c in seeds for seed in seeds[c]]
     groups = set(map(split_group, values))
     if len(values) != len(groups):
         raise ValueError("Evaluation seeds must be unique across characters")
@@ -68,14 +72,15 @@ def excluded_seeds(files, training_seeds=()):
     return seeds
 
 
-def round_seeds(root, iteration, count, excluded=()):
-    """`count` seeds for each character, derived from the root and the iteration
-    number alone: the same round whenever it is asked for, a different one for every
-    iteration. A seed among `excluded` (as itself, in the game's reading, or as the
-    split group demonstrations are recorded under) is passed over."""
+def round_seeds(root, iteration, count, excluded=(), characters=CHARACTERS):
+    """`count` seeds for each of `characters` (all five by default), derived from the
+    root and the iteration number alone: the same round whenever it is asked for, a
+    different one for every iteration, a character's the same whichever characters it
+    is asked for with. A seed among `excluded` (as itself, in the game's reading, or as
+    the split group demonstrations are recorded under) is passed over."""
     excluded = set(excluded) | {canonical(seed) for seed in excluded}
     seeds, taken = {}, set()
-    for character in CHARACTERS:
+    for character in characters:
         chosen, number = [], 0
         while len(chosen) < count:
             seed = hashlib.sha256(f"{root}:{iteration}:{character}:{number}".encode()).hexdigest()[:16].upper()

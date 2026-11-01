@@ -785,9 +785,10 @@ def play(engine, runner, job, *, sample=True, policy=None, trajectory=True, jour
 def assign(seeds, directory):
     """The jobs of a round, in a directory of its own: the assignment is saved before
     any engine starts, including queues which later fail."""
-    counts = {c: len(seeds.get(c, [])) for c in CHARACTERS}
-    if len(set(counts.values())) != 1 or not all(counts.values()):
-        raise ValueError("Allocate equal nonzero run counts to all five characters")
+    # The characters named: all five, or the characters a run is about (`iterate --characters`).
+    counts = {c: len(seeds[c]) for c in CHARACTERS if c in seeds}
+    if not counts or len(set(counts.values())) != 1 or not all(counts.values()):
+        raise ValueError("Allocate equal nonzero run counts to the characters played, all five or some of them")
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     if any(directory.glob("*.json")) or (directory / "index.jsonl.gz").exists():
@@ -804,7 +805,7 @@ def assign(seeds, directory):
     return [
         (character, seed, directory / f"{character}-{i}.json")
         for character in CHARACTERS
-        for i, seed in enumerate(seeds[character])
+        for i, seed in enumerate(seeds.get(character, []))
     ]
 
 

@@ -202,14 +202,17 @@ def jobs(picked, size=SIZE):
     return found
 
 
-def pool_rows(directories):
+def pool_rows(directories, characters=None):
     """The fights of fight evaluation sets (`fight_eval`: `fights.json` and its saves)
     as rows a pick takes (`pick_pool`): each its set's fight id, character, seed,
-    ascension, kind and the absolute path of its entry save."""
+    ascension, kind and the absolute path of its entry save; the fights of `characters`
+    alone when they are given."""
     rows = []
     for directory in map(Path, directories):
         document = json.loads((directory / "fights.json").read_text(encoding="utf-8"))
         for fight in document["fights"]:
+            if characters is not None and fight["character"] not in characters:
+                continue
             rows.append(dict(run_id=f"{directory.name}:{fight['id']}", fight=0, wave="pool",
                              character=fight["character"], seed=fight["seed"], ascension=fight.get("ascension"),
                              kind=fight["kind"], path=str((directory / fight["path"]).resolve()), died=False))

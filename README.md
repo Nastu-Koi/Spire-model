@@ -97,7 +97,7 @@ python -m spire_codex_data.entry_battles export --output <目录>
 ## 采样与评估
 
 ```bash
-# seeds.json 按五个角色各列等量种子；评估种子须与训练隔离
+# seeds.json 按角色列种子：五个角色各等量，只评部分角色时只列它们；评估种子须与训练隔离
 python -m main --device cuda evaluate --checkpoint <检查点> --seeds seeds.json --output runs/eval-x \
   --precision fp32    # 不给 --precision 时按检查点的精度（bf16）
 python -m main compare runs/eval-x runs/eval-y --head 60      # 配对符号检验
@@ -126,7 +126,7 @@ python -m main fight-compare runs/fight-eval-20261023/<a> [runs/fight-eval-20261
 
 - `fight-set` 的来源是入场存档目录（每份存档一个文件，带对局的角色、种子、难度；幕组轮的 `<波>/fights/` 不带，从同波的 `fights.jsonl` 补），去掉事件战斗和 `--exclude` 的 selection 里的战斗，默认 440 场。写出 `saves/`、`fights.json`（也是 `entry_battles` 的 selection）与 `seeds.json`。现有的集是 `data/fight-eval-20261023/`，来自回血修复后的引擎写的入场存档。
 - 集的种子不能拿去采样：`iterate --exclude-seeds` 要加上 `data/fight-eval-20261023/seeds.json`。
-- `fight-eval` 默认 8 个引擎（`--workers`），`--precision` 同 `evaluate`，`--per-kind N` 只打每类前 N 场作试跑，`--solver` 指定求解器结果的目录（默认是集里的 `solver/`）。输出目录写 `fights.jsonl`（逐场的战况、代价分项与打法）、`metadata.json`、`report.json`、`report.txt`。
+- `fight-eval` 默认 8 个引擎（`--workers`），`--precision` 同 `evaluate`，`--per-kind N` 只打每类前 N 场作试跑，`--characters` 只打集里这些角色的战斗（只训部分角色的运行），`--solver` 指定求解器结果的目录（默认是集里的 `solver/`）。输出目录写 `fights.jsonl`（逐场的战况、代价分项与打法）、`metadata.json`、`report.json`、`report.txt`。
 - 报表给分种类的平均代价（药价固定为 7／9／11，最终 Boss 1／1／1）、死亡率、每场用药数与用过药的场次占比、死时持药未用的场数（不算整局最后一场）、危急帧上的用药概率；有求解器结果时再给逐场的代价差与行为差异表（每种药水、每种开局选择、每种多选两边的频率）。`fight-compare` 不重打，从逐场行重出报表；给两个目录时逐场比较两次打法。
 - `fight-eval --growth-bonus h`（`fight-compare` 同）按成长奖励出报表：分项多 `growth`，另给不含它的 `cost_without_growth`。
 - `fight-eval --prices <prices.json>` 另写一份按拟合药价算的 `report-prices.json`／`.txt`；`fight-compare --prices` 按那套价格重出报表。两者都只有策略一方，求解器的战况算不了拟合价。
@@ -147,7 +147,7 @@ python -m main --device cuda iterate --kl 0.1 --learning-rates configs/learning-
 ```
 
 - 断点续跑：重跑同一条命令即可。`--checkpoint` 与 `--seed-root` 是运行身份（记在输出目录的 `iterate.json`），不能换；其余参数可以改，从剩下的步骤生效。
-- 每次迭代：按幕开头的切点（`--boundary-acts`）分波采样幕组（`--runs-per-character` 是每角色的种子数，`--group-n`、`--group-m` 是每个起点的段数）、算各波的优势、一遍更新、按间隔评估、清理。步骤、参数、存储与资源见 [learn](docs/implementation/learn.md#迭代驱动)。
+- 每次迭代：按幕开头的切点（`--boundary-acts`）分波采样幕组（`--runs-per-character` 是每角色的种子数，`--characters` 限定角色：一轮的种子、入场池与驱动内评估都只取这些角色，默认五个，`--group-n`、`--group-m` 是每个起点的段数）、算各波的优势、一遍更新、按间隔评估、清理。步骤、参数、存储与资源见 [learn](docs/implementation/learn.md#迭代驱动)。
 - 幕组固定为 greedy 战斗：战斗内的决策取策略最可能的动作、不留帧，只有局外决策按温度抽，优势与更新只有局外决策（见 [architecture](docs/architecture.md#采样温度)）。每波另写各段每场战斗的战况（`fights.jsonl`）与非事件战斗的入场存档（`fights/`），这次迭代的清理步删除（见 [play](docs/implementation/play.md#幕组)）。组内各段回报全相等的组（全组同结果的组）固定不进更新，份额与一遍的步数按剩下的决策数算。
 - 份额：一遍默认把每一波各看一次；`--wave-shares 1 1 1` 这类相对数改各波在批里的份额，份额就是该波在梯度里的占比。`--source-shares act-groups=1 fight-groups=1`（还有 `combat-demos`）给各类来源在批里的相对份额，要列全这次更新有的来源；不给时按决策数。
 - 回报：`--win-hp-bonus 0.1`（默认 0）让通关的段回报另加 0.1 × 剩余 HP / 最大生命（剩血奖励，HP 取最后一场战斗的战况），全赢的组因此按剩血分开（见 [architecture](docs/architecture.md#幕组的回报与优势)）。`--dense-rewards fight|full`（默认不开）给幕组[稠密奖励](CONTEXT.md)：`fight` 计 HP、最大生命、精英与第一二幕 Boss，`full` 另计层数、金币与遗物；各决策按自己之后的回报（每层折扣 0.95）算优势（见 [learn](docs/implementation/learn.md#幕组的优势)）。

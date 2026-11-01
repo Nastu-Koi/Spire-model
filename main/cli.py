@@ -161,7 +161,7 @@ def parser():
     x.add_argument(
         "--seeds",
         required=True,
-        help="JSON mapping all five characters to disjoint seeds",
+        help="JSON mapping characters to disjoint seeds: all five, or only the characters to evaluate",
     )
     x.add_argument(
         "--claim-rewards",
@@ -223,6 +223,9 @@ def parser():
                         "checkpoints/ followed by the output's path under runs/")
     x.add_argument("--iterations", type=int, required=True, help="Iterations the output is brought to")
     x.add_argument("--runs-per-character", type=int, default=200, help="Seeds of each character a round starts from")
+    x.add_argument("--characters", nargs="+", choices=CHARACTERS, default=list(CHARACTERS), metavar="CHARACTER",
+                   help="The characters a round's seeds, its fight pools and its evaluations are of; all five "
+                        "by default, one or some for a run about them alone")
     x.add_argument("--seed-root", default="iterate", help="What every round's seeds are derived from")
     x.add_argument("--exclude-seeds", nargs="*", default=[],
                    help="Seed files (evaluation and test sets) no round may be played on")
@@ -380,6 +383,8 @@ def parser():
     x.add_argument("--precision", choices=sorted(PRECISIONS),
                    help="Precision of the network's global layers: bf16 (autocast) or fp32; default the checkpoint's")
     x.add_argument("--per-kind", type=int, help="Play only the first this many fights of each kind: a trial")
+    x.add_argument("--characters", nargs="+", choices=CHARACTERS, metavar="CHARACTER",
+                   help="Play only the set's fights of these characters")
     x.add_argument("--prices", help="Also report the fights at a fit's prices (prices.json): report-prices.json, "
                                     "the policy's fights alone")
     x.add_argument("--growth-bonus", type=float, default=0.0,

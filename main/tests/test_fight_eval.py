@@ -522,6 +522,17 @@ def test_the_commands_draw_a_set_play_it_and_report_it_again(tmp_path, monkeypat
                                  "--prices", str(cheap)])
     commands.COMMANDS["fight-eval"](trial, {})
     assert len(read_rows(tmp_path / "trial" / "fights.jsonl")) == 2
+    # The fights of some characters alone: the Defect's three rooms.
+    alone = parser().parse_args(["fight-eval", "--checkpoint", str(path), "--fights", str(tmp_path / "set"),
+                                 "--output", str(tmp_path / "alone"), "--workers", "1", "--characters", "Defect"])
+    commands.COMMANDS["fight-eval"](alone, {})
+    played = read_rows(tmp_path / "alone" / "fights.jsonl")
+    assert len(played) == 3 and {row["character"] for row in played} == {"Defect"}
+    assert json.loads((tmp_path / "alone" / "metadata.json").read_text())["characters"] == ["Defect"]
+    with pytest.raises(ValueError, match="no fight of"):
+        commands.COMMANDS["fight-eval"](parser().parse_args(
+            ["fight-eval", "--checkpoint", str(path), "--fights", str(tmp_path / "set"), "--output",
+             str(tmp_path / "none"), "--workers", "1", "--per-kind", "0", "--characters", "Defect"]), {})
     # Beside the report at the fixed prices, one at the prices asked for.
     again = json.loads((tmp_path / "trial" / "report-prices.json").read_text())
     assert again["prices"] == str(cheap) and again["summary"]["all"]["finished"] == 2 and "gap" not in again
