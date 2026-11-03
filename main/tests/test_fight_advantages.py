@@ -20,7 +20,7 @@ from main.play.groups import sample_groups
 from main.play.sampling import Samplers
 from main.tests.journeys import learner
 from main.tests.test_fight_groups import ACTS, ROOMS, Rooms, chain, runner
-from main.iterate import fight_cost
+from main.iterate import fight_cost, fight_groups_advantages
 
 FIRE, ROCK = "POTION.FIRE_POTION", "POTION.POTION_SHAPED_ROCK"
 
@@ -436,4 +436,6 @@ def test_a_rounds_fight_groups_are_priced_by_rewards_to_go_from_their_shards(tmp
     # tree, which the rewards to go leave as it is.
     assert head["stats"]["tree"]["decisions"] == head["decisions"]
     assert head["stats"]["reward_to_go"] == dict(decisions=0, unmatched=0)
+    assert fight_groups_advantages(head)["reward_to_go"] == head["stats"]["reward_to_go"]
+    assert "reward_to_go" not in fight_groups_advantages(plain)
     assert advantage.read([directory / WAVE]) == at_plain

@@ -589,7 +589,8 @@ def fight_groups_advantages(head):
                 branching_share=stats["tree"]["branching_share"], explored=stats["explored"], forked=stats["forked"],
                 explored_by_hp=stats.get("explored_by_hp"), kinds=stats["kinds"],
                 **({"hindsight": stats["hindsight"]} if "hindsight" in stats else {}),
-                **({"fork_only": stats["fork_only"]} if "fork_only" in stats else {}))
+                **({"fork_only": stats["fork_only"]} if "fork_only" in stats else {}),
+                **({"reward_to_go": stats["reward_to_go"]} if "reward_to_go" in stats else {}))
 
 
 # What an iteration's history keeps of every kind of source's report (`mixed.Mixed.means`).
