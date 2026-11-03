@@ -12,14 +12,14 @@ from main.env.protocol import CHARACTERS
 from main.learn import advantage, batches, costs, streams
 from main.learn.clipped import with_advantages
 from main.learn.features import NAMES
-from main.learn.fight_groups import KIND, advantages, describe, wave_advantages
+from main.learn.fight_groups import KIND, advantages, describe, wave_advantages, wave_steps
 from main.learn.segments import Decision, Segment
 from main.play.fight_groups import WAVE, sample_fight_groups
 from main.play.fights import FILE, fight_rows
 from main.play.groups import sample_groups
 from main.play.sampling import Samplers
 from main.tests.journeys import learner
-from main.tests.test_fight_groups import chain, runner
+from main.tests.test_fight_groups import ACTS, ROOMS, Rooms, chain, runner
 from main.iterate import fight_cost
 
 FIRE, ROCK = "POTION.FIRE_POTION", "POTION.POTION_SHAPED_ROCK"
@@ -334,3 +334,106 @@ def test_prices_with_a_growth_reward_say_what_they_wrap():
 
     assert describe(costs.with_growth(Fitted(), 0.5)) == dict(growth=0.5, prices=dict(kind="smoothed", digest="abc"))
     assert describe(costs.with_growth(costs.FIXED, 0.5))["prices"] == describe(costs.FIXED)
+
+
+# ---- Costs from each decision on (reward to go, ticket 56) ----
+
+def fought_at(index, key, hp, max_hp=80):
+    """A decision of a fight at `hp`, its frame `key`."""
+    return Decision(index, key, ("x",), [0.0] * len(NAMES), state=(1, 7, hp, max_hp, 0, 0))
+
+
+def to_go_group():
+    """Three segments of one elite fight entered at 50 HP, each its own from the first frame:
+    `a` loses 5 HP a round; `b` drinks a fire potion at once and loses 4; `c` drinks one in
+    its second round and dies in its fourth, the only one to reach it."""
+    members = [
+        Segment("a", "g", "Ironclad", "reached", [fought_at(0, "a0", 50), fought_at(1, "a1", 50), fought_at(2, "a2", 45),
+                                                  fought_at(3, "a3", 40)]),
+        Segment("b", "g", "Ironclad", "reached", [fought_at(0, "b0", 50), fought_at(1, "b1", 48)]),
+        Segment("c", "g", "Ironclad", "loss", [fought_at(0, "c0", 50), fought_at(1, "c1", 30), fought_at(2, "c2", 10),
+                                               fought_at(3, "c3", 5)]),
+    ]
+    rows = [record("a", "g", exit=35), record("b", "g", exit=46, potions=[FIRE]), record("c", "g", died=True, potions=[FIRE])]
+    steps = {"a": {0: (1, []), 1: (1, []), 2: (2, []), 3: (3, [])}, "b": {0: (1, [FIRE]), 1: (2, [])},
+             "c": {0: (1, []), 1: (2, [FIRE]), 2: (3, []), 3: (4, [])}}
+    return members, rows, steps
+
+
+def test_with_rewards_to_go_a_decision_answers_for_the_costs_after_it_against_the_others_in_its_round():
+    members, rows, steps = to_go_group()
+    runs, stats = wave_advantages(members, rows, costs.FIXED, to_go=steps)
+    found = by_decision(runs)
+    # Each segment's cost from its first decision of a round on: a 15, 10, 5 by round; b 11
+    # (4 HP and the potion at 7), then 2; c 150 (50 HP and the death, a death's potion free),
+    # then 130, 110 and 105 in the round it reached alone.
+    assert found["a", 0] == pytest.approx((-(11 + 150) / 200, ((11 + 150) / 2 - 15) / 100))
+    assert found["a", 1] == found["a", 0]
+    assert found["a", 2] == pytest.approx((-(2 + 130) / 200, ((2 + 130) / 2 - 10) / 100))
+    assert found["a", 3] == pytest.approx((-1.1, (110 - 5) / 100))
+    assert found["b", 0] == pytest.approx((-(15 + 150) / 200, ((15 + 150) / 2 - 11) / 100))
+    assert found["b", 1] == pytest.approx((-(10 + 130) / 200, ((10 + 130) / 2 - 2) / 100))
+    assert found["c", 2] == pytest.approx((-0.05, (5 - 110) / 100))
+    # Nobody else fought a fourth round: nothing to compare, no advantage.
+    assert found["c", 3] == pytest.approx((-1.05, 0.0))
+    assert stats["reward_to_go"] == dict(decisions=10, unmatched=1)
+    # Without it each decision takes its segment's whole return against the group's mean.
+    plain = by_decision(wave_advantages(members, rows, costs.FIXED)[0])
+    mean = -(15 + 11 + 150) / 300
+    assert plain["a", 3] == pytest.approx((mean, -0.15 - mean))
+
+
+def test_with_rewards_to_go_the_shared_prefix_keeps_its_tree():
+    members, rows, steps = to_go_group()
+    shared = [Segment(s.run_id, s.group, s.character, s.outcome, [fought_at(0, "f0", 50), *s.decisions[1:]])
+              for s in members]
+    tree_only = by_decision(wave_advantages(shared, rows, costs.FIXED)[0])
+    found = by_decision(wave_advantages(shared, rows, costs.FIXED, to_go=steps)[0])
+    # Up to where they part the segments' costs are the same: the node compares the costs after it.
+    assert all(found[run, 0] == tree_only[run, 0] for run in "abc")
+    assert found["a", 3] == pytest.approx((-1.1, 1.05))
+
+
+def test_rewards_to_go_need_the_potions_the_record_says_were_drunk():
+    members, rows, steps = to_go_group()
+    steps["b"][0] = (1, [])
+    with pytest.raises(ValueError, match="potions"):
+        wave_advantages(members, rows, costs.FIXED, to_go=steps)
+
+
+class Rounds(Rooms):
+    """`Rooms` whose player shows the fight's round: the second once its fight is played."""
+
+    def frame(self):
+        frame = super().frame()
+        frame["public"]["entities"][0]["round"] = 2 if self.stage == "combat_play" else 1
+        return frame
+
+
+def rounds():
+    return Rounds(4, 2, rooms=ROOMS, acts=ACTS)
+
+
+def test_a_rounds_fight_groups_are_priced_by_rewards_to_go_from_their_shards(tmp_path):
+    policy = learner()
+    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
+    greedy = runner(policy, greedy_fights=True)
+    directory = tmp_path / "round"
+    with Samplers(rounds, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
+        sample_groups(pool, greedy, seeds, directory, n=2, m=[1, 1], fight_entries=True)
+        sample_fight_groups(pool, greedy.variant(greedy_fights=False), directory, 11, cost=fight_cost,
+                            key="test:0", size=3)
+    found = wave_steps(directory, WAVE, processes=1)
+    assert len(found) == 21 and all(found.values())
+    assert {round_ for macros in found.values() for round_, _ in macros.values()} <= {1, 2}
+    assert wave_steps(directory, WAVE, processes=2) == found
+    plain = advantages(directory, costs.FIXED, processes=1)
+    at_plain = advantage.read([directory / WAVE])
+    head = advantages(directory, costs.FIXED, processes=1, reward_to_go=True)
+    assert head["reward_to_go"] is True and "reward_to_go" not in plain
+    assert head["decisions"] == plain["decisions"] and advantage.header(directory / WAVE) == head
+    # These rooms show the same frames whatever is played: every decision is on its group's
+    # tree, which the rewards to go leave as it is.
+    assert head["stats"]["tree"]["decisions"] == head["decisions"]
+    assert head["stats"]["reward_to_go"] == dict(decisions=0, unmatched=0)
+    assert advantage.read([directory / WAVE]) == at_plain

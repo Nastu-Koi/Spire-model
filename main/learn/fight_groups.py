@@ -14,6 +14,15 @@ save, so their mean is the baseline each is measured against, as an act group's 
   so the segments share every frame up to their first different action.
 - After the segments part, a decision's advantage is its segment's return minus the
   group's mean: no regression on the state, which within one fight hardly differs.
+  With `reward_to_go` (ticket 56) it is instead what the fight cost from that decision
+  on (`costs_to_go`: the HP lost after it, the potions drunk at it and after, the death)
+  against the same of the group's other segments still fighting in its round, from
+  their first decision of that round, each counted once and its own left out: a
+  decision of the eighth round no longer answers for the HP lost in the first seven.
+  No other segment in the round, nothing to compare: its advantage is 0. The shared
+  prefix keeps its tree: the segments of a node have paid the same up to it, so its
+  comparison is already one of the costs after it. The rounds and the potions drunk
+  are read from the wave's shards (`wave_steps`), the HP from the decisions' digest.
 
 A group whose segments all came to the same return (a uniform group) has nothing to
 compare: its advantages are 0. With `drop_uniform` its segments are left out, as an
@@ -43,18 +52,23 @@ one and how often another was better by more than twice its standard error
 (`candidate_diagnostics`).
 """
 
+import gc
+import os
 import statistics
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 from typing import NamedTuple
 
+from main.data.shards import RunShards
 from main.learn import costs
 from main.learn.advantage import write
 from main.learn.features import NAMES
 from main.learn.groups import share, signed, uniform
 from main.learn.segments import read_waves, tree
 from main.play.fight_groups import HINDSIGHT, TOP, WAVE, arms, hindsight_summary, read_picks, wave_summary
-from main.play.fights import fight_rows
+from main.play.fights import fight_rows, potion_of
 from main.play.groups import groups_summary
 
 KIND = "fight-groups"
@@ -180,7 +194,124 @@ def diagnostics(groups, facts, table):
     return found
 
 
-def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=False, fork_only=False):
+def player_round(frame):
+    """The round of the fight a frame stands in, as its player shows it; None if it shows none."""
+    for entity in frame["public"]["entities"]:
+        if entity.get("entity_type") == "player":
+            found = entity.get("round")
+            return found if type(found) is int else None
+    return None
+
+
+def run_steps(run):
+    """{macro index: (round, the potions drunk in it)} of a fight segment's macro-actions
+    that kept their frames, in the order they were played; a frame that shows no round
+    takes the macro-action's before it."""
+    found, current = {}, None
+    for index, macro in enumerate(run["macros"]):
+        steps = macro.get("steps")
+        if not steps:
+            continue
+        drunk = []
+        for step in steps:
+            frame = step["frame"]
+            chosen = next((c for c in frame["legal"]["candidates"] if c["candidate_ref"] == step["candidate_ref"]), None)
+            if chosen is not None and chosen.get("verb") == "USE_POTION":
+                drunk.append(potion_of(frame, chosen))
+        shown = player_round(steps[0]["frame"])
+        current = shown if shown is not None else current
+        found[index] = (current, drunk)
+    return found
+
+
+def _shard_steps(task):
+    shards, name = task
+    return {run["run_id"]: run_steps(run) for run in shards.runs([name])}
+
+
+def wave_steps(directory, wave, processes=None):
+    """{segment id: `run_steps`} of a wave of fight groups, from its shards: decoding
+    every frame they hold, `processes` shards abreast (half the machine's CPUs by
+    default), as `segments.read_waves` decodes a wave without its digest."""
+    shards = RunShards(Path(directory) / wave)
+    names = sorted({row["shard"] for row in shards.rows})
+    tasks = [(RunShards(shards.directories, [row for row in shards.rows if row["shard"] == name]), name)
+             for name in names]
+    if processes is None:
+        processes = max(1, (os.cpu_count() or 1) // 2)
+    found = {}
+    if min(processes, len(tasks)) <= 1:
+        for task in tasks:
+            found.update(_shard_steps(task))
+        return found
+    # What exists now is set aside first, so that the workers do not copy it (`read_waves`).
+    thawed = not gc.get_freeze_count()
+    gc.collect()
+    gc.freeze()
+    try:
+        with ProcessPoolExecutor(min(processes, len(tasks)), mp_context=get_context("fork")) as pool:
+            for part in pool.map(_shard_steps, tasks):
+                found.update(part)
+    finally:
+        if thawed:
+            gc.unfreeze()
+    return found
+
+
+def costs_to_go(segment, record, prices, steps):
+    """[(decision's macro index, its round, the fight's cost from it on)] of a segment
+    (`costs.cost`'s items less what was paid before the decision): its record's cost, less
+    the HP lost before it (by its digest's HP, at the fight's HP weight), the max HP lost
+    before it, and the potions drunk before it (none where the fight was died in: a death
+    prices no potion). The death and the growth reward are the fight's end's: every
+    decision has them after it. `steps` is the segment's `run_steps`; the potions they
+    drank must be those the record says."""
+    drunk = sorted(potion for _, potions in steps.values() for potion in potions)
+    if drunk != sorted(record["potions_used"] or ()):
+        raise ValueError(f"Fight segment {segment.run_id} drank {drunk} by its frames and {record['potions_used']} "
+                         "by its record: the potions are priced by its record")
+    total = costs.cost(record, prices).total
+    died = bool(record["died"])
+    weight = costs.HP_WEIGHTS[costs.relief(record)]
+    max_after = record.get("exit_max_hp") if record.get("exit_max_hp") is not None else record.get("last_max_hp")
+    found = []
+    for decision in segment.decisions:
+        hp, max_hp = decision.state[2], decision.state[3]
+        before = weight * (record["entry_hp"] - hp)
+        if max_after is not None:
+            before += record["entry_max_hp"] - max_hp
+        if not died:
+            before += sum(prices.price(potion, record) for index, (_, potions) in steps.items()
+                          if index < decision.index for potion in potions)
+        found.append((decision.index, steps[decision.index][0], total - before))
+    return found
+
+
+def rewards_to_go(members, records, prices, steps):
+    """{(segment id, macro index): (value, advantage)} of a group by its costs to go
+    (`costs_to_go`): a decision's baseline is the mean, over the group's other segments
+    still fighting in its round, of their cost from their first decision of that round
+    on; with none, the decision has nothing to compare and its advantage is 0. In return
+    units (−cost / `costs.SCALE`); and the decisions that had nothing to compare."""
+    to_go = {s.run_id: costs_to_go(s, records[s.run_id], prices, steps[s.run_id]) for s in members}
+    opening = {run: {} for run in to_go}
+    for run, entries in to_go.items():
+        for _, round_, cost in entries:
+            opening[run].setdefault(round_, cost)
+    found, nothing = {}, set()
+    for run, entries in to_go.items():
+        for index, round_, cost in entries:
+            others = [opening[other][round_] for other in to_go if other != run and round_ in opening[other]]
+            if others:
+                baseline = statistics.fmean(others)
+                found[run, index] = (-baseline / costs.SCALE, (baseline - cost) / costs.SCALE)
+            else:
+                found[run, index] = (-cost / costs.SCALE, 0.0)
+                nothing.add((run, index))
+    return found, nothing
+
+
+def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=False, fork_only=False, to_go=None):
     """{segment id: [(macro index, value, advantage)]} of a wave of fight groups, its
     segments' returns counted from their fights' records `rows` at `prices`, and the
     statistics of how they were computed. With `drop_uniform` the uniform groups'
@@ -191,7 +322,9 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=
     stays what it was: a group split by a death speaks less loud, one apart by a few HP
     louder. The statistics stay the unscaled advantages'. With `fork_only` (hindsight
     forks) each segment's first decision alone, the one at its fork, gets an advantage;
-    the tree is still laid over every decision."""
+    the tree is still laid over every decision. With `to_go` ({segment id: `run_steps`},
+    `wave_steps`) the decisions off the tree are priced by their rewards to go
+    (`rewards_to_go`)."""
     records = records_of(wave_segments, rows)
     table = {segment.run_id: costs.fight_return(records[segment.run_id], prices) for segment in wave_segments}
     facts = {segment.run_id: fought(records[segment.run_id], prices) for segment in wave_segments}
@@ -203,11 +336,14 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=
     counts, runs, explored, forked = Counter(), {}, [], []
     explored_by_hp = {name: [] for name, _ in HP_BANDS}
     plain_size = scaled_size = 0.0
+    to_go_counts = Counter()
     for members in kept.values():
         found, node_counts = tree(members, table)
+
         counts.update(node_counts)
         returns = [table[s.run_id] for s in members]
         alike = uniform(members, table)
+        later, nothing = rewards_to_go(members, records, prices, to_go) if to_go is not None and not alike else ({}, set())
         mean = statistics.fmean(returns)
         factor = 1.0 / statistics.pstdev(returns) ** 0.5 if sqrt_scale and not alike else 1.0
         for segment in members:
@@ -218,6 +354,10 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=
                     value, advantage = table[segment.run_id], 0.0
                 elif (segment.run_id, decision.index) in found:
                     value, advantage = found[segment.run_id, decision.index]
+                elif later:
+                    value, advantage = later[segment.run_id, decision.index]
+                    to_go_counts["decisions"] += 1
+                    to_go_counts["unmatched"] += (segment.run_id, decision.index) in nothing
                 else:
                     value, advantage = mean, table[segment.run_id] - mean
                 entries.append((decision.index, value, advantage * factor))
@@ -256,6 +396,8 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False, sqrt_scale=
     if fork_only:
         stats["fork_only"] = dict(decisions_after_forks=sum(len(s.decisions) - 1 for members in kept.values()
                                                             for s in members if s.decisions))
+    if to_go is not None:
+        stats["reward_to_go"] = dict(decisions=to_go_counts["decisions"], unmatched=to_go_counts["unmatched"])
     return runs, stats
 
 
@@ -383,13 +525,15 @@ def hindsight_diagnostics(groups, facts, named):
     return found
 
 
-def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE, sqrt_scale=False, fork_only=False):
+def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE, sqrt_scale=False, fork_only=False,
+               reward_to_go=False):
     """Compute and write the advantages of the fight groups of the round of act groups
     in `directory`, or with `wave` `HINDSIGHT` of its hindsight forks, their returns at
     `prices` (`costs.Prices`, or anything with its `price(potion, fight)`), the uniform
     groups left out with `drop_uniform`, each group scaled with `sqrt_scale`, the
     forks' decisions alone with `fork_only` (hindsight forks played so alone, `sample_hindsight(fork_only=)`;
-    `wave_advantages`).
+    `wave_advantages`), the decisions off the tree by their rewards to go with
+    `reward_to_go` (their rounds and potions decoded from the wave's shards, `wave_steps`).
     Made anew every time, the
     prices being the caller's: reading the wave's digest and records takes seconds.
     Returns the header."""
@@ -411,7 +555,8 @@ def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE,
                          "(sample_hindsight(fork_only=)): the update draws every decision an arm holds")
     segments = read_waves(directory, [wave], processes)[wave]
     rows = fight_rows(directory, wave)
-    runs, stats = wave_advantages(segments, rows, prices, drop_uniform, sqrt_scale, fork_only)
+    steps = wave_steps(directory, wave, processes) if reward_to_go else None
+    runs, stats = wave_advantages(segments, rows, prices, drop_uniform, sqrt_scale, fork_only, steps)
     if wave == HINDSIGHT:
         named = arms(read_picks(directory / wave)["forks"])
         records = records_of(segments, rows)
@@ -431,4 +576,6 @@ def advantages(directory, prices, drop_uniform=False, processes=None, wave=WAVE,
         identity["sqrt_scale"] = True
     if fork_only:
         identity["fork_only"] = True
+    if reward_to_go:
+        identity["reward_to_go"] = True
     return write(directory / wave, dict(identity, stats=stats), runs)

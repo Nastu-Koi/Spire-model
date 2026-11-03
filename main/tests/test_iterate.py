@@ -410,7 +410,7 @@ def test_act_group_settings_resolve_their_defaults_and_refuse_what_cannot_be_run
                   dict(wave_shares=[1, 1]), dict(wave_shares=[1, 0, 1]), dict(wave_shares=[1, 1, -1]),
                   dict(fight_group_shares=dict(normal=1, elite=1)), dict(fight_hindsight_shares=dict(normal=0, elite=0, boss=0)),
                   dict(fight_group_kind_size=dict(boss=1)), dict(fight_pool=["p"], fight_pool_share=0.0),
-                  dict(fight_pool_share=0.5)):
+                  dict(fight_pool_share=0.5), dict(fight_reward_to_go=True), dict(fight_reward_to_go=1)):
         with pytest.raises(ValueError):
             settings(world, **wrong)
     arguments = parser().parse_args([
@@ -422,6 +422,8 @@ def test_act_group_settings_resolve_their_defaults_and_refuse_what_cannot_be_run
         "elite=4", "boss=5", "--fight-group-kind-size", "boss=16", "--fight-pool", "a", "b", "--fight-pool-share", "0.5",
         "--fight-hindsight-shares", "normal=0", "elite=1", "boss=1"])
     assert fights.fight_group_shares == [("normal", 2.0), ("elite", 4.0), ("boss", 5.0)]
+    assert not fights.fight_reward_to_go and parser().parse_args([
+        "iterate", "--checkpoint", "c", "--output", "o", "--iterations", "1", "--fight-reward-to-go"]).fight_reward_to_go
     assert (fights.fight_group_kind_size, fights.fight_pool, fights.fight_pool_share) == ([("boss", 16.0)], ["a", "b"], 0.5)
     with pytest.raises(SystemExit):
         parser().parse_args(["iterate", "--checkpoint", "c", "--output", "o", "--fight-group-shares", "champion=1"])

@@ -330,6 +330,10 @@ def parser():
     x.add_argument("--fight-sqrt-scale", action="store_true",
                    help="Divide each fight group's advantages by the root of its returns' standard deviation, "
                         "keeping their total size")
+    x.add_argument("--fight-reward-to-go", action="store_true",
+                   help="Price each fight decision off its group's tree by the fight's cost from it on, against the "
+                        "group's other segments still fighting in its round (their rounds and potions read from the "
+                        "wave's shards)")
     x.add_argument("--learning-rates",
                    help="JSON file of the rates this run trains at (muon, backbone, embedding, head); "
                         "the checkpoint's without it")

@@ -161,6 +161,9 @@ class Settings:
     # Each fight group's advantages over the root of its returns' spread, their total size
     # kept (`fight_groups.wave_advantages(sqrt_scale=)`, ticket 39).
     fight_sqrt_scale: bool = False
+    # Each fight decision off its group's tree priced by the fight's cost from it on against the
+    # group's others still fighting in its round (`fight_groups.wave_advantages(to_go=)`, ticket 56).
+    fight_reward_to_go: bool = False
     # The probability, by phase, that a sampled decision outside fights of the act groups
     # takes a candidate other than the policy's most likely (`RolloutRunner.explore_outside`,
     # `rollout.outside_rates`): a number for every phase or a mapping by phase.
@@ -336,6 +339,8 @@ class Settings:
             raise ValueError("Freezing the outside is on or off")
         if type(self.fight_sqrt_scale) is not bool or (self.fight_sqrt_scale and not self.fight_groups):
             raise ValueError("Scaling the fight groups' advantages is on or off, and needs fight groups")
+        if type(self.fight_reward_to_go) is not bool or (self.fight_reward_to_go and not self.fight_groups):
+            raise ValueError("Rewards to go of the fight groups are on or off, and need fight groups")
         if self.batch is not None and (type(self.batch) is not int or self.batch < 1):
             raise ValueError("An optimizer step's batch is a positive number of macro-actions")
         if self.eval_precision is not None and self.eval_precision not in PRECISIONS:
@@ -848,13 +853,13 @@ class Driver:
             if picked is not None and picked != potion_prices.digest(prices):
                 raise ValueError(f"Iteration {iteration}'s fight groups were picked at other prices: finish it with "
                                  "the potion prices and growth reward it was sampled with")
-            scaled = self.settings.fight_sqrt_scale
+            scaled, to_go = self.settings.fight_sqrt_scale, self.settings.fight_reward_to_go
             found[fight_waves.WAVE] = fight_groups_advantages(fight_advantages(directory, prices, drop_uniform=DROP_UNIFORM,
-                                                                               sqrt_scale=scaled))
+                                                                               sqrt_scale=scaled, reward_to_go=to_go))
             if groups_summary(directory).get("fight_hindsight"):
                 found[fight_waves.HINDSIGHT] = fight_groups_advantages(fight_advantages(
                     directory, prices, drop_uniform=DROP_UNIFORM, wave=fight_waves.HINDSIGHT, sqrt_scale=scaled,
-                    fork_only=self.settings.fight_hindsight_fork_only))
+                    fork_only=self.settings.fight_hindsight_fork_only, reward_to_go=to_go))
         return found
 
     @staticmethod
