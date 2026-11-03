@@ -397,11 +397,45 @@ def test_two_plays_of_the_set_are_set_against_each_other_fight_by_fight():
               played("e1", "elite", died=True, actions="also"), played("b1", "boss", exit=40)]
     found = paired_plays(first, second)
     assert found["normal"] == dict(fights=2, other_actions=1, other_records=0, other_deaths=0, difference=0.0,
-                                   difference_error=0.0)
+                                   difference_error=0.0, hp_lost_difference=0.0, hp_lost_difference_error=0.0,
+                                   potions_difference=0.0, potions_difference_error=0.0)
     assert found["elite"]["other_records"] == 1 and found["elite"]["other_deaths"] == 1
     assert found["elite"]["difference"] == 160.0 - 20.0
     assert found["all"]["fights"] == 3 and found["differing"] == ["n2", "e1"]
     assert found["unpaired"] == dict(first=1, second=1)
+
+
+def test_the_summary_counts_the_hp_taken_and_sets_the_last_acts_second_boss_apart():
+    second = played("b2", "boss", act=3, entry=70, exit=20, second_boss=True, ascension=10)
+    # The run's last fight, won: no HP after it, the HP at its last decision instead.
+    second["record"].update(exit_hp=None, last_hp=20)
+    rows = [played("n1", exit=50), played("e1", "elite", died=True),
+            played("b1", "boss", act=3, exit=45, ascension=10), second]
+    found = summary(rows)
+    assert found["all"]["hp_lost"] == pytest.approx((10 + 60 + 15 + 50) / 4)
+    assert found["elite"]["hp_lost"] == 60.0 and found["boss"]["hp_lost"] == pytest.approx(32.5)
+    assert found["all_but_second_boss"]["finished"] == 3
+    assert found["all_but_second_boss"]["hp_lost"] == pytest.approx(85 / 3, abs=1e-3)
+    assert found["second_boss"]["finished"] == 1 and found["second_boss"]["hp_lost"] == 50.0
+    assert found["second_boss"]["hp_lost_error"] is None
+    assert "| all_but_second_boss | 3 |" in text(dict(summary=found))
+
+
+def test_paired_plays_set_the_hp_taken_and_the_potions_used_beside_the_cost():
+    first = [played("n1", exit=50), played("e1", "elite", exit=40, potions=["POTION.FIRE_POTION"]),
+             played("b2", "boss", act=3, exit=30, second_boss=True, ascension=10)]
+    second = [played("n1", exit=45), played("e1", "elite", exit=30),
+              played("b2", "boss", act=3, exit=10, second_boss=True, ascension=10)]
+    found = paired_plays(first, second)
+    # The elite fight kept its potion for 10 HP: it costs 3 more, though 10 HP more were taken.
+    assert found["elite"]["difference"] == 3.0 and found["elite"]["hp_lost_difference"] == 10.0
+    assert found["elite"]["potions_difference"] == -1.0
+    assert found["all_but_second_boss"]["fights"] == 2
+    assert found["all_but_second_boss"]["hp_lost_difference"] == 7.5
+    assert found["all_but_second_boss"]["potions_difference"] == -0.5
+    assert found["second_boss"]["fights"] == 1 and found["second_boss"]["hp_lost_difference"] == 20.0
+    assert found["all"]["fights"] == 3
+    assert "| second_boss | 1 |" in text(dict(summary=summary(first), paired=found))
 
 
 # ---- Danger: the policy's probability of using a potion ----
@@ -546,7 +580,9 @@ def test_the_commands_draw_a_set_play_it_and_report_it_again(tmp_path, monkeypat
     assert compared["solver_dir"] == str(tmp_path / "set" / "solver")
     assert compared["gap"]["all"]["fights"] == 2 and compared["gap"]["unpaired"]["solver_unfinished"] == 1
     assert compared["paired"]["all"] == dict(fights=15, other_actions=0, other_records=0, other_deaths=0,
-                                             difference=0.0, difference_error=0.0)
+                                             difference=0.0, difference_error=0.0, hp_lost_difference=0.0,
+                                             hp_lost_difference_error=0.0, potions_difference=0.0,
+                                             potions_difference_error=0.0)
     assert compared["second"]["all"]["finished"] == 15
     # At other prices, the policy's fights alone: no potion was used, so they cost the same.
     commands.COMMANDS["fight-compare"](parser().parse_args(["fight-compare", str(first), str(second),

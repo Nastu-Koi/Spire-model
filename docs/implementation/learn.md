@@ -21,7 +21,7 @@
 | `costs.py` | 战斗代价：由一场战斗的战况按求解器的记账算代价（`cost`）与回报（`fight_return`）；战斗的 HP 去向（`relief`：幕末回血、整局最后一场或都不是）；可替换的价格对象（`Prices`，固定价 `FIXED`） |
 | `potion_prices.py` | 药价模型：入场状态的特征（`features`），线性价（`LinearPrices`）与平滑限幅（`Smoothed`），价格文件的读写（`load`、`save`）；配对续打的标签与拟合（`pairs`、`labels`、`fit`：按来源对局分折的岭回归、逐幕倒推、与只用基准价的对照），确定性（`determinism`） |
 | `fight_groups.py` | 战斗组的优势：段的回报按传入的价格由战况现算，组内均值作基线，共享前缀上用分叉树给动作级优势；可选剔掉全组同结果的组；头里按战斗种类记组内诊断 |
-| `fight_report.py` | 战斗评估的报表：由战斗评估集的逐场行按价格现算代价，分种类的平均代价与死亡率、用药、危急帧（`summary`），与求解器逐场的差距（`gap`），行为差异表（`behavior`），同一个集的两次打法逐场比较（`paired_plays`） |
+| `fight_report.py` | 战斗评估的报表：由战斗评估集的逐场行按价格现算代价，分种类（另加除第二个 Boss 外与第二个 Boss）的平均代价、净掉血与死亡率、用药、危急帧（`summary`），与求解器逐场的差距（`gap`），行为差异表（`behavior`），同一个集的两次打法逐场比较（`paired_plays`） |
 | `history.py` | 逐更新遥测（`updates.jsonl`）、逐轮汇总（`history.jsonl`）、状态（`status.json`） |
 | `../iterate.py` | 迭代驱动：采样 → 优势 → 更新 → 评估 → 清理，可断点续跑 |
 
@@ -179,8 +179,9 @@ L = −min(r·A, clip(r, 1 − ε, 1 + ε)·A) + κ·KL
 `fight_report.py`：由[战斗评估集](play.md#战斗评估集)的逐场行给报表。命令 `fight-eval` 打完即出，`fight-compare` 从写下的逐场行重出。代价按传入的价格现算（命令用 `costs.FIXED`），换价格不用重打。`fight-eval --prices <prices.json>` 另写一份按那套价格算的 `report-prices.json`／`.txt`，`fight-compare --prices` 按那套价格重出报表。这两处都只算策略一方：求解器的战况没有入场状态，拟合的价格算不了。
 
 - **口径**（`record`）：行的战况加上种类、幕、楼层、第二 Boss、难度，交给 `costs.cost`。整局最后一场打赢的，对局随之结束，战后 HP 一律取这场最后一个决策的：策略一方本来就只有这个，求解器报告里的终局 HP 不用，两边同一口径。
-- **`summary`**：分普通、精英、Boss 与全部（`all`），给：
+- **`summary`**：分普通、精英、Boss 与全部（`all`），另加两组（`by_group`）：除最后一幕第二个 Boss 外的全部（`all_but_second_boss`）与第二个 Boss 单列（`second_boss`）。只训 A9 的网络没打过第二个 Boss（A10 才有），在人类 A10 基准上读主行要看前一组。每组给：
   - 场数、打完的场数、死亡数与死亡率；
+  - 净掉血（`hp_lost`，`hp_lost`／`hp_lost_error`）：入场 HP 减战后 HP，没有战后 HP 的（整局最后一场打赢）取最后一个决策的 HP，死了是入场 HP；
   - 平均代价与标准误，分项（`hp`、`max_hp`、`potions`、`death`、`growth`）的平均，以及不含成长奖励的平均代价（`cost_without_growth`，与没有这一项的轮次可比）；
   - 每场用药数、用过药的场数及其占比；
   - 死时持药未用（`held_at_death`）：不算整局最后一场（那里药价固定为 1，不拟合），死亡场次中入场时腰带里有能喝的药、整场一瓶没用的场数与占比。瓶中精灵不算：它只会自己触发，引擎只给 AnyTime、CombatOnly 两种药水 USE_POTION 候选。药水价值拟合要等这一项和精英战的用药占比过了门槛再做（门槛见 `.scratch/training-plan` 工单 10）；
@@ -191,7 +192,7 @@ L = −min(r·A, clip(r, 1 − ε, 1 + ε)·A) + κ·KL
   - `setup`：开局选择，按来源遗物分（形状对不上的记 `other <来源区>/<操作> <下限>-<上限>`）；内容在能选多张时是选了几张（赌博筹码就是弃了几张），只能选一张时是选的牌；
   - `selection`：其余多选，按 trigger、操作与上下限分，内容是选了几张；
   - 每行给两边各自的次数、分母（这个键在这一边出现的次数）与比例。两边打法不同时，同一个键的分母可以不同。
-- **`paired_plays`**：同一个集的两次打法逐场比较，分种类给：动作序列不同的场数、战况（`OUTCOME`：战后与最后一个决策的 HP 与最大生命、用药、死亡、决策数）不同的场数、死活不同的场数、代价差（第二次 − 第一次）的均值与标准误；另列动作不同的战斗 id。
+- **`paired_plays`**：同一个集的两次打法逐场比较，分组同 `summary`，给：动作序列不同的场数、战况（`OUTCOME`：战后与最后一个决策的 HP 与最大生命、用药、死亡、决策数）不同的场数、死活不同的场数，以及三项差（第二次 − 第一次）的均值与标准误：代价（`difference`）、净掉血（`hp_lost_difference`）、每场用药（`potions_difference`）；另列动作不同的战斗 id。三项要一起读：拿血换药时代价降、净掉血升，只看一项会把它读成战斗变好或变差（工单 56）。
 - **`text`**：报表的几张表，依次是策略、求解器、差距、行为差异与两次打法。
 - **输出**（`fight-eval --output`，放在 `runs/<名字>/` 下，只是运行记录）：`fights.jsonl`（逐场行，打完的带 `cost`：`FIXED` 下的分项与合计）、`metadata.json`（检查点、策略版本与权重摘要、精度、集、引擎数、危急帧打分的温度、秒数、采集进程计时）、`report.json`、`report.txt`。
 

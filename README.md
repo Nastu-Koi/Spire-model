@@ -127,7 +127,7 @@ python -m main fight-compare runs/fight-eval-20261023/<a> [runs/fight-eval-20261
 - `fight-set` 的来源是入场存档目录（每份存档一个文件，带对局的角色、种子、难度；幕组轮的 `<波>/fights/` 不带，从同波的 `fights.jsonl` 补），去掉事件战斗和 `--exclude` 的 selection 里的战斗，默认 440 场。写出 `saves/`、`fights.json`（也是 `entry_battles` 的 selection）与 `seeds.json`。现有的集是 `data/fight-eval-20261023/`，来自回血修复后的引擎写的入场存档。
 - 集的种子不能拿去采样：`iterate --exclude-seeds` 要加上 `data/fight-eval-20261023/seeds.json`。
 - `fight-eval` 默认 8 个引擎（`--workers`），`--precision` 同 `evaluate`，`--per-kind N` 只打每类前 N 场作试跑，`--characters` 只打集里这些角色的战斗（只训部分角色的运行），`--solver` 指定求解器结果的目录（默认是集里的 `solver/`）。输出目录写 `fights.jsonl`（逐场的战况、代价分项与打法）、`metadata.json`、`report.json`、`report.txt`。
-- 报表给分种类的平均代价（药价固定为 7／9／11，最终 Boss 1／1／1）、死亡率、每场用药数与用过药的场次占比、死时持药未用的场数（不算整局最后一场）、危急帧上的用药概率；有求解器结果时再给逐场的代价差与行为差异表（每种药水、每种开局选择、每种多选两边的频率）。`fight-compare` 不重打，从逐场行重出报表；给两个目录时逐场比较两次打法。
+- 报表给分种类的平均代价（药价固定为 7／9／11，最终 Boss 1／1／1）、净掉血、死亡率、每场用药数与用过药的场次占比、死时持药未用的场数（不算整局最后一场）、危急帧上的用药概率；有求解器结果时再给逐场的代价差与行为差异表（每种药水、每种开局选择、每种多选两边的频率）。`fight-compare` 不重打，从逐场行重出报表；给两个目录时逐场比较两次打法，给代价、净掉血、每场用药三项差，除最后一幕第二个 Boss 外的与第二个 Boss 另列两组。
 - `fight-eval --growth-bonus h`（`fight-compare` 同）按成长奖励出报表：分项多 `growth`，另给不含它的 `cost_without_growth`。
 - `fight-eval --prices <prices.json>` 另写一份按拟合药价算的 `report-prices.json`／`.txt`；`fight-compare --prices` 按那套价格重出报表。两者都只有策略一方，求解器的战况算不了拟合价。
 - 格式与口径见 [play](docs/implementation/play.md#战斗评估集) 与 [learn](docs/implementation/learn.md#战斗评估报表)。

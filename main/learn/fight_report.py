@@ -3,7 +3,9 @@
 Each fight is priced from its record (`costs.cost`) at the prices given, so that other
 prices report the same fights again without playing them again. The report:
 
-- `summary`: by kind of fight (and all together) the mean cost and its items, the
+- `summary`: by kind of fight (and all together; and all but the second boss of the
+  last act, and that boss alone: a network trained where there is none, A9, has never
+  fought it) the mean cost and its items, the mean HP the fights took (`hp_lost`), the
   death rate, the potions used per fight and the share of fights that used one, the
   deaths outside the run's last fight with a potion to drink left unused
   (`held_at_death`), and the danger decisions (below 30% of max
@@ -17,8 +19,10 @@ prices report the same fights again without playing them again. The report:
   cards Gambling Chip discarded, which card Toasty Mittens exhausted or Toolbox took)
   and each other selection (by what opened it: how many cards it picked);
 - `paired`: two plays of the same set fight by fight (`paired_plays`): the fights
-  played with other actions or come to another record, and the mean difference of
-  their costs.
+  played with other actions or come to another record, and the mean differences of
+  their costs, of the HP they took and of the potions they used. A cost alone reads
+  HP spent to keep potions as fighting better, the HP alone as fighting worse: the
+  three are read together.
 
 A fight the run ended with, won, has no decision after it: its HP after is the HP at
 its last decision, for the solver's fights as for the policy's (`record`).
@@ -30,6 +34,8 @@ from collections import Counter, defaultdict
 from main.learn.costs import FIXED, KINDS, RUN_ENDING, cost, relief
 
 ALL = "all"
+# The groups beside the kinds: every fight but the second boss of the last act, and that boss.
+ALL_BUT_SECOND, SECOND = "all_but_second_boss", "second_boss"
 # What a row's record is compared on between two plays of a fight.
 OUTCOME = ("exit_hp", "exit_max_hp", "last_hp", "last_max_hp", "potions_used", "died", "decisions")
 # Potions that act by themselves and are never drunk: the engine offers USE_POTION only
@@ -86,6 +92,22 @@ def by_kind(rows):
     return groups
 
 
+def by_group(rows):
+    """`by_kind`, then every fight but the last act's second boss and that boss alone."""
+    groups = by_kind(rows)
+    groups[ALL_BUT_SECOND] = [row for row in rows if not row["second_boss"]]
+    groups[SECOND] = [row for row in rows if row["second_boss"]]
+    return groups
+
+
+def hp_lost(row):
+    """The HP a finished fight took: its entry HP less the HP after it, the HP at its last
+    decision where there is none after (`record`), 0 where it died."""
+    found = record(row)
+    after = found["exit_hp"] if found["exit_hp"] is not None else found["last_hp"]
+    return found["entry_hp"] - after
+
+
 def held_at_death(rows):
     """Of the deaths in `rows` (finished) where a potion is priced, those not in the run's
     last fight: how many there were, and in how many the belt held a potion that could be
@@ -103,6 +125,7 @@ def tally(rows, prices=FIXED):
     done = finished(rows)
     costs = [priced(row, prices)["cost"] for row in done]
     center, error = mean_error(cost["total"] for cost in costs)
+    lost, lost_error = mean_error(map(hp_lost, done))
     # Without the growth reward (`costs.Growing`), as the rounds before it were priced.
     plain = mean(cost["total"] - cost["growth"] for cost in costs)
     deaths = sum(bool(row["record"]["died"]) for row in done)
@@ -118,7 +141,7 @@ def tally(rows, prices=FIXED):
                for item in ("hp", "max_hp", "potions", "death", "growth")},
         potions_per_fight=_round(mean(used)), fights_with_potion=with_potion,
         fights_with_potion_share=_round(with_potion / len(done) if done else None),
-        held_at_death=held_at_death(done),
+        held_at_death=held_at_death(done), hp_lost=_round(lost), hp_lost_error=_round(lost_error),
         danger=dict(decisions=len(danger), fights=sum(bool((row.get("behavior") or {}).get("danger")) for row in done),
                     used=sum(entry["used"] for entry in danger),
                     use_rate=_round(mean(entry["used"] for entry in danger), 4),
@@ -127,8 +150,8 @@ def tally(rows, prices=FIXED):
 
 
 def summary(rows, prices=FIXED):
-    """`tally` by kind of fight and of all of them."""
-    return {kind: tally(group, prices) for kind, group in by_kind(rows).items()}
+    """`tally` by kind of fight, of all of them, of all but the second boss and of it (`by_group`)."""
+    return {name: tally(group, prices) for name, group in by_group(rows).items()}
 
 
 def pairs(first, second):
@@ -227,21 +250,27 @@ def behavior(policy, solver):
 
 def paired_plays(first, second, prices=FIXED):
     """Two plays of the same fights, fight by fight over those both played to their
-    end: by kind, the fights played with other actions (`actions`), the fights whose
-    record differs (`OUTCOME`), and the mean difference of the costs (second − first)
-    with its standard error; and the ids of the fights that differ."""
+    end: by group (`by_group`), the fights played with other actions (`actions`), the
+    fights whose record differs (`OUTCOME`), and the mean differences (second − first)
+    of the costs, of the HP taken (`hp_lost`) and of the potions used, each with its
+    standard error; and the ids of the fights that differ."""
     matched = pairs(first, second)
     found = {}
-    for kind, group in by_kind([a for a, _ in matched]).items():
+    for kind, group in by_group([a for a, _ in matched]).items():
         ids = {row["id"] for row in group}
         chosen = [(a, b) for a, b in matched if a["id"] in ids]
         center, error = mean_error(priced(b, prices)["cost"]["total"] - priced(a, prices)["cost"]["total"]
                                    for a, b in chosen)
+        lost, lost_error = mean_error(hp_lost(b) - hp_lost(a) for a, b in chosen)
+        drunk, drunk_error = mean_error(len(b["record"]["potions_used"] or ()) - len(a["record"]["potions_used"] or ())
+                                        for a, b in chosen)
         found[kind] = dict(
             fights=len(chosen), other_actions=sum(a["actions"] != b["actions"] for a, b in chosen),
             other_records=sum(any(a["record"][key] != b["record"][key] for key in OUTCOME) for a, b in chosen),
             other_deaths=sum(bool(a["record"]["died"]) != bool(b["record"]["died"]) for a, b in chosen),
-            difference=_round(center), difference_error=_round(error))
+            difference=_round(center), difference_error=_round(error),
+            hp_lost_difference=_round(lost), hp_lost_difference_error=_round(lost_error),
+            potions_difference=_round(drunk), potions_difference_error=_round(drunk_error))
     found["differing"] = [a["id"] for a, b in matched if a["actions"] != b["actions"]]
     found["unpaired"] = dict(first=len(first) - len(matched), second=len(second) - len(matched))
     return found
@@ -266,14 +295,15 @@ def text(found):
     lines = ["## policy", "",
              _cells(("kind", "fights", "deaths", "death rate", "cost", "±", "hp", "max hp", "potions", "death",
                      "growth", "potions/fight", "with potion", "died holding", "danger", "danger used", "P(use) T=1",
-                     "P(use) T")),
-             _cells(("---",) * 18)]
+                     "P(use) T", "hp lost", "±")),
+             _cells(("---",) * 20)]
     for kind, entry in found["summary"].items():
         danger, held = entry["danger"], entry["held_at_death"]
         lines.append(_cells((kind, entry["finished"], entry["deaths"], entry["death_rate"], entry["cost"],
                              entry["cost_error"], *entry["items"].values(), entry["potions_per_fight"],
                              entry["fights_with_potion_share"], f"{held['holding']}/{held['deaths']}",
-                             danger["decisions"], danger["used"], danger["probability"], danger["tempered"])))
+                             danger["decisions"], danger["used"], danger["probability"], danger["tempered"],
+                             entry["hp_lost"], entry["hp_lost_error"])))
     if "gap" in found:
         lines += ["", "## solver", "",
                   _cells(("kind", "fights", "deaths", "death rate", "cost", "±", "potions/fight", "danger",
@@ -299,10 +329,13 @@ def text(found):
                                  row["solver"]["share"])))
     if "paired" in found:
         lines += ["", "## paired plays", "",
-                  _cells(("kind", "fights", "other actions", "other records", "other deaths", "difference", "±")),
-                  _cells(("---",) * 7)]
-        for kind in (*KINDS, ALL):
+                  _cells(("kind", "fights", "other actions", "other records", "other deaths", "difference", "±",
+                          "hp lost difference", "±", "potions difference", "±")),
+                  _cells(("---",) * 11)]
+        for kind in (*KINDS, ALL, ALL_BUT_SECOND, SECOND):
             entry = found["paired"][kind]
             lines.append(_cells((kind, entry["fights"], entry["other_actions"], entry["other_records"],
-                                 entry["other_deaths"], entry["difference"], entry["difference_error"])))
+                                 entry["other_deaths"], entry["difference"], entry["difference_error"],
+                                 entry["hp_lost_difference"], entry["hp_lost_difference_error"],
+                                 entry["potions_difference"], entry["potions_difference_error"])))
     return "\n".join(lines) + "\n"
