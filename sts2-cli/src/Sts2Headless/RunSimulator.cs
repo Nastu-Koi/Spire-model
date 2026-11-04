@@ -28,6 +28,7 @@ using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Unlocks;
+using MegaCrit.Sts2.Core.Random;
 
 namespace Sts2Headless;
 
@@ -312,8 +313,24 @@ public partial class RunSimulator
         }
     }
 
+    // The acts the game deals a seed (StartRunLobby.BeginRunLocally with the first act left
+    // random) to a profile that has unlocked and seen every act: each act drawn among its
+    // unlocked versions by the seed's act_selection stream. The profile's discovered acts,
+    // which the game would deal first, do not apply to such a profile.
+    private static ActModel[] GameActs(string seed)
+    {
+        var rng = new Rng(StringHelper.GetDeterministicHashCode(seed), "act_selection");
+        return ModelDb.ActsByIndex
+            .Select((versions, index) => rng.NextItem(versions.Where(act => act.IsUnlocked(UnlockState.all)).ToList())
+                ?? throw new InvalidOperationException($"No unlocked act for index {index}"))
+            .ToArray();
+    }
+
+    /// <summary>Begin a run. Its acts are `actIds` when given; else, with
+    /// `gameActSelection`, those the game would deal its seed (`GameActs`); else every
+    /// act's first version.</summary>
     public Dictionary<string, object?> StartRun(string character, int ascension = 0, string? seed = null, string lang = "en",
-        bool decisionProtocol = false, IReadOnlyList<string>? actIds = null)
+        bool decisionProtocol = false, IReadOnlyList<string>? actIds = null, bool gameActSelection = false)
     {
         HasBegun = true;
         ResetDecisionProtocol(ascension);
@@ -333,7 +350,8 @@ public partial class RunSimulator
             // Use CreateForTest which properly handles mutable copies internally
             _runState = RunState.CreateForTest(
                 players: new[] { player },
-                acts: actIds?.Select(id => ModelDb.GetById<ActModel>(new ModelId("ACT", id.StartsWith("ACT.") ? id[4..] : id))).ToArray(),
+                acts: actIds?.Select(id => ModelDb.GetById<ActModel>(new ModelId("ACT", id.StartsWith("ACT.") ? id[4..] : id))).ToArray()
+                    ?? (gameActSelection ? GameActs(seedStr) : null),
                 ascensionLevel: ascension,
                 seed: seedStr
             );

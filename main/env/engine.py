@@ -25,13 +25,19 @@ RUNTIME_SETTINGS = {"DOTNET_TieredPGO": "0", "DOTNET_gcConcurrent": "0"}
 
 
 class CliEngine:
-    def __init__(self, command=None, *, root=None, timeout=30.0):
+    """A headless engine process. A run it begins is dealt its acts as the game deals them
+    (`act_selection` "game": each act drawn among its versions by the seed, for a profile
+    that has unlocked and seen them all); with `act_selection` None, every act's first
+    version, as the runs recorded before 2026-11-04 were dealt."""
+
+    def __init__(self, command=None, *, root=None, timeout=30.0, act_selection="game"):
         self.root = Path(
             root or Path(__file__).resolve().parents[2] / "sts2-cli"
         ).resolve()
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         self.timeout = timeout
+        self.act_selection = act_selection
         if command is None:
             dll = self.root / "src/Sts2Headless/bin/Debug/net9.0/Sts2Headless.dll"
             if not dll.exists():
@@ -115,6 +121,8 @@ class CliEngine:
             "lang": "en",
             "decision_protocol": True,
         }
+        if self.act_selection is not None:
+            command["act_selection"] = self.act_selection
         if self.closed or self.proc.poll() is not None or self.runs >= RUNS_PER_PROCESS:
             self.close()
             self._start()

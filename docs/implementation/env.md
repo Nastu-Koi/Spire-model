@@ -72,6 +72,8 @@
 
 `CliEngine` 启动 `sts2-cli` 的无头引擎；工作目录是 `sts2-cli/`，传给引擎的文件路径必须是绝对路径。引擎在原进程里开下一局（先按游戏返回主菜单的方式结束上一局）；结束不了（停在战斗里、出过错）时换新进程；打满 `RUNS_PER_PROCESS` 局后换新，避免内存缓慢上涨。
 
+`CliEngine` 开局（`reset`）默认带 `act_selection: "game"`，引擎照真实游戏发幕（`RunSimulator.GameActs`）：以 `StringHelper.GetDeterministicHashCode(seed)` 和流名 `act_selection` 新建 `Rng`，每一幕在 `UnlockState.all` 下已解锁的版本里抽一个，与游戏 `StartRunLobby.BeginRunLocally` 在第一幕选随机、档案已解锁并见过全部幕时相同。第一幕约一半是 Underdocks，第二、三幕目前各只有一版。不带这个字段时引擎每一幕取第一个版本（`RunState.CreateForTest` 的 `ActModel.GetDefaultList`，第一幕永远是 Overgrowth）：2026-11-04 以前的局都是这样开的，按种子从头重放这些局要用 `CliEngine(act_selection=None)`；`SolverEngine` 为重放原生夹具也这样开局。从存档续打不受影响，存档里记着幕。
+
 引擎进程默认关掉 .NET 运行时按剖析重新编译与后台垃圾回收（`engine.RUNTIME_SETTINGS`：`DOTNET_TieredPGO=0`、`DOTNET_gcConcurrent=0`）。一轮的引擎占满整机核心时，运行时自己的这部分工作也在和对局抢 CPU；关掉后每步引擎 CPU 少约五分之一，同一存档、同一串选择下到达的公开状态逐帧相同。进程环境里显式设的值优先。
 
 `CliEngine.reseed(seed)`（引擎命令 `reseed`，`RunSimulator.Reseed.cs`）在当前决策上[重新播种](../../CONTEXT.md)：局的 12 个随机流与每个玩家的 3 个，各换成以 `seed` 与流名新建的 `Rng` 的状态，就地载入（游戏自己持有的生成器引用不变），计数与种子字符串不变；公开状态与正在作答的帧不变。各幕预先排好的遭遇与事件、Boss、地图、共享遗物袋，以及遗物自己持有的生成器不动。同一种子播两次之后逐帧相同；不播种时引擎行为与没有这条命令时相同。原先只有局外对照的多未来用它，局外对照删除后（[trials 43](../trials/43-prune-iterate-options.md)）训练代码不再调用，引擎命令与 `CliEngine.reseed` 保留。

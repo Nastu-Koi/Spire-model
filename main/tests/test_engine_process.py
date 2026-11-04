@@ -29,3 +29,28 @@ def test_the_engine_runs_without_the_runtimes_extra_work_unless_told_otherwise(t
         assert engine.send({"cmd": "settings"}) == dict(RUNTIME_SETTINGS, DOTNET_TieredPGO="1")
     finally:
         engine.close()
+
+
+# Says it is ready, then answers every command with itself, as a decision frame.
+ECHO = """
+import json, sys
+print(json.dumps({"type": "ready"}), flush=True)
+for line in sys.stdin:
+    print(json.dumps({"type": "decision_frame", "command": json.loads(line)}), flush=True)
+"""
+
+
+def test_a_run_is_dealt_its_acts_as_the_game_deals_them_unless_told_otherwise(tmp_path):
+    engine = CliEngine([sys.executable, "-c", ECHO], root=tmp_path)
+    try:
+        assert engine.reset("Defect", "S", 9)["command"] == {
+            "cmd": "start_run", "character": "Defect", "seed": "S", "ascension": 9, "lang": "en",
+            "decision_protocol": True, "act_selection": "game"}
+    finally:
+        engine.close()
+    # The default acts, every act's first version, as runs recorded before were dealt.
+    engine = CliEngine([sys.executable, "-c", ECHO], root=tmp_path, act_selection=None)
+    try:
+        assert "act_selection" not in engine.reset("Defect", "S", 9)["command"]
+    finally:
+        engine.close()

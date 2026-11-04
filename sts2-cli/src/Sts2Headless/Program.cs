@@ -150,7 +150,8 @@ class Program
                     cmd.TryGetProperty("seed", out var s) ? s.GetString() : null,
                     cmd.TryGetProperty("lang", out var lang) ? lang.GetString() ?? "en" : "en",
                     cmd.TryGetProperty("decision_protocol", out var protocol) && protocol.ValueKind == JsonValueKind.True,
-                    cmd.TryGetProperty("acts", out var acts) ? acts.EnumerateArray().Select(x => x.GetString()!).ToArray() : null
+                    cmd.TryGetProperty("acts", out var acts) ? acts.EnumerateArray().Select(x => x.GetString()!).ToArray() : null,
+                    cmd.TryGetProperty("act_selection", out var selection) && selection.GetString() == "game"
                 );
 
             case "action":

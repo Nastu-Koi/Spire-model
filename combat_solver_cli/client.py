@@ -62,10 +62,12 @@ class SolverEngine(CliEngine):
         if not launcher.is_file():
             raise InfrastructureError(f"Worker launcher disappeared: {launcher}")
         try:
+            # The replay fixtures were recorded with every act's first version.
             super().__init__(
                 [sys.executable, str(launcher), str(config)],
                 root=ROOT / "sts2-cli",
                 timeout=timeout,
+                act_selection=None,
             )
         except (OSError, ProtocolError, TimeoutError) as exc:
             raise InfrastructureError(f"Worker could not start: {exc}") from exc

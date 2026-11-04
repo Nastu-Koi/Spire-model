@@ -81,6 +81,8 @@ dotnet run --project src/Sts2Headless/Sts2Headless.csproj
 
 Each command returns a JSON decision point (`map_select` / `combat_play` / `card_reward` / `rest_site` / `event_choice` / `shop` / `game_over`). All names are in English.
 
+`start_run` deals every act its first version (Overgrowth, Hive, Glory) unless told otherwise: `"acts": ["UNDERDOCKS", "HIVE", "GLORY"]` gives the acts, and `"act_selection": "game"` deals them as the game deals a seed to a profile that has unlocked and seen every act (each act drawn among its versions by the seed's `act_selection` stream, as `StartRunLobby.BeginRunLocally` does with the first act left random).
+
 ## Game Logs
 
 Every run is automatically logged to `logs/` as a JSONL file (one JSON per line), recording each game state and action with timestamps. Logs older than 7 days are cleaned up automatically.
@@ -202,6 +204,8 @@ dotnet run --project src/Sts2Headless/Sts2Headless.csproj
 ```
 
 每个命令返回一个 JSON decision point（`map_select` / `combat_play` / `card_reward` / `rest_site` / `event_choice` / `shop` / `game_over`），所有名称为英文。
+
+`start_run` 默认每一幕取第一个版本（Overgrowth、Hive、Glory）：给 `"acts": ["UNDERDOCKS", "HIVE", "GLORY"]` 就用给的幕；给 `"act_selection": "game"` 就照游戏给一个已解锁并见过全部幕的档案发这个种子的幕（每一幕由种子的 `act_selection` 随机流在各版本里抽，同 `StartRunLobby.BeginRunLocally` 第一幕选随机时）。
 
 ## 游戏日志
 
