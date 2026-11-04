@@ -106,8 +106,9 @@ class FightTracker:
                     self.results[self.current] = "win"
 
     def finish(self, victory):
-        """The run ended: a defeat inside a fight is that fight's loss. A time limit or
-        an engine fault is not a defeat, and never comes here."""
+        """The run ended: a defeat inside a fight is that fight's loss, and so is a fight
+        the step limit cut off (`RolloutRunner.run`). A wait timeout, the step limit outside
+        a fight or an engine fault is not a defeat, and never comes here."""
         if self.current is not None and not self.won and not victory:
             self.results[self.current] = "loss"
 

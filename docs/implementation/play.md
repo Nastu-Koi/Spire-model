@@ -58,7 +58,7 @@ greedy 战斗（`RolloutRunner.greedy_fights`，`iterate` 的幕组固定开、�
 
 对局（`source: "rollout"`）记每个策略宏动作的帧、完整候选、所选动作、`temperature`、`old_log_prob`、`base_log_prob`、阶段、奖励，采样时每个有选择的步另记 `log_probs`（采样分布：帧里每个合法候选在这一步温度下的对数概率，按候选顺序、6 位小数；探索步与分叉步也是策略自己的整个分布，`Choice.log_probs`）；段保留全部帧，战斗在内（greedy 战斗的轮除外）。`combat_frames=False` 时，内存里战斗中的宏动作只留 `phase`、`fight`（第几场）、`temperature`、`branches`、`decisions`、`old_log_prob`、`base_log_prob` 与 `reward`，不留帧；用它的是 `SUMMARY_RUNS`（写文件时连宏动作也不写，见[评估报告](#评估报告)）与 greedy 战斗的幕组（战斗的宏动作照这样写进分片，见[幕组](#幕组)）。每局另记 `status`、`victory`、`ledger`、`climb`、seed、角色、难度、策略版本与摘要（`policy_version`、`policy_digest`）、`vocabulary_hash`、`numeric_backend`、`precision`、`sampling`、温度、`explore_outside`、`explore_prior`（只在开时）、`greedy_fights`（只在开时）、`iteration`、`fights`（胜、负、没打完的场数）。
 
-一局没打完时 `status` 留 `unresolved`：引擎停在 `waiting` 边界超过 `RolloutRunner.timeout`（30 秒）记 `unresolved_wait_timeout`，步数到 `max_steps`（`--max-steps`，默认 10000）记 `unresolved_step_limit`；协议或进程错误时 `status` 为 `error`。
+一局没打完时 `status` 留 `unresolved`：引擎停在 `waiting` 边界超过 `RolloutRunner.timeout`（30 秒）记 `unresolved_wait_timeout`，步数到 `max_steps`（`--max-steps`，默认 10000）时停在战斗外记 `unresolved_step_limit`；协议或进程错误时 `status` 为 `error`。步数到上限时停在一场没赢的战斗里，按这场战斗输、整局输记：账本付输局的 −1（记在最后一个宏动作上），这场记 `loss`，战斗记录记 `died`（死亡照常计价），`status` 为 `complete`、`victory` 为 false、段的 `outcome` 为 `loss`，另记 `fight_cut: true`。原因：这样的战斗是敌我谁都结束不了的僵持（例如攻击牌全被自己消耗掉、敌人又打不穿防御），游戏没有回合上限；丢掉不记，策略造成僵持就不受惩罚（工单 60）。
 
 采样进程一局内只保留压缩后的帧，一局结束把对局压成一行交给采集进程追加写出；采集进程不持有对局。不写对局文件的布局收尾时不再把帧解回对象：`rollout.packed_line` 把各帧压缩前的 JSON 文本逐个拼进分片行，读回与 `member(run)` 相同。帧的文本由 orjson 写出、读回（`rollout._pack`／`_unpack`）：与标准库的文本在浮点写法、非 ASCII 是否转义上不同，读出的值相同；读取进程读分片也用 orjson。原因：采样进程会一直占着它打过的最大一段的内存峰值，把帧解回对象会让这个峰值大很多。
 

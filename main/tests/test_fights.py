@@ -232,6 +232,42 @@ def test_a_run_keeps_its_fights_records_and_plays_as_it_does_without():
         play(Journey(4, 2), played, ("Regent", "seed", Path("x.json")), fight_entries=True)
 
 
+class Endless(Journey):
+    """The last room's fight never ends: its selection made, it begins again, as a fight
+    neither side can win goes on (ticket 60 of .scratch/training-plan)."""
+
+    def send(self, command):
+        reply = super().send(command)
+        if self.stage == "combat_play" and self.room == self.rooms - 1:
+            self.selected, self.stage, self.events = [], "selection", []
+            return self.frame()
+        return reply
+
+
+def test_a_fight_the_step_limit_cuts_off_is_lost_and_so_is_the_run():
+    policy = learner()
+    played = RolloutRunner(policy.model, policy.vocabulary, version=policy.policy_version, precision="no",
+                           ascension=0, temperatures=TEMPERATURES, iteration=0, max_steps=40)
+    run = played.run(Endless(4, 2, rooms=3), "Regent", "seed", fight_entries=True)
+    assert (run["status"], run["victory"], run["fight_cut"]) == ("complete", False, True) and "error" not in run
+    assert run["fights"] == dict(wins=2, losses=1, unfinished=0)
+    # Priced as a death in the fight: its record died there, and the run's defeat is paid once.
+    assert [record["died"] for record in run["fight_records"]] == [False, False, True]
+    assert run["fight_records"][-1]["exit_hp"] == 0
+    assert run["ledger"]["defeat_paid"] and run["ledger"]["components"]["defeat"] == -1.0
+    assert run["macros"][-1]["reward"] == pytest.approx(-1.0)
+    assert run["initial_reward"] + sum(macro["reward"] for macro in run["macros"]) == pytest.approx(-1.0)
+    # A segment cut off in a fight is a lost one.
+    segment = played.run(Endless(4, 2, rooms=3), "Regent", "seed", until_act=4)
+    assert (segment["status"], segment["outcome"], segment["fight_cut"]) == ("complete", "loss", True)
+    # Cut off outside a fight, a run is unresolved, as before: no play of the policy's kept it going.
+    outside = RolloutRunner(policy.model, policy.vocabulary, version=policy.policy_version, precision="no",
+                            ascension=0, temperatures=TEMPERATURES, iteration=0, max_steps=3)
+    cut = outside.run(Journey(4, 2, rooms=3), "Regent", "seed")
+    assert (cut["status"], cut["error"]) == ("unresolved", "unresolved_step_limit") and "fight_cut" not in cut
+    assert cut["fights"] == dict(wins=1, losses=0, unfinished=0) and not cut["ledger"]["defeat_paid"]
+
+
 def chain():
     return Evented(4, 2, rooms=ROOMS, acts=ACTS)
 

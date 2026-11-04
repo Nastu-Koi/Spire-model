@@ -533,7 +533,23 @@ class RolloutRunner:
                         continue
                     waiting_since = None
                     if steps >= self.max_steps:
-                        trace["error"] = "unresolved_step_limit"
+                        if fights.current is None or fights.won:
+                            trace["error"] = "unresolved_step_limit"
+                            break
+                        # Cut off inside a fight: one neither side ends (a deck with no damage
+                        # left, an enemy that cannot get through) is lost, and the run with it,
+                        # as a death there (ticket 60 of .scratch/training-plan).
+                        defeat = ledger.finish(False)
+                        if trace["macros"]:
+                            trace["macros"][-1]["reward"] += defeat
+                        else:
+                            trace["initial_reward"] += defeat
+                        fights.finish(False)
+                        if log is not None:
+                            log.ended(frame, False)
+                        trace.update(status="complete", victory=False, fight_cut=True)
+                        if "segment" in trace:
+                            trace["outcome"] = "loss"
                         break
                     with timed("cleaning"):
                         frame = clean_frame(frame)
