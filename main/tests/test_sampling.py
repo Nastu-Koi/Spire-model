@@ -562,6 +562,23 @@ def test_the_shard_line_of_a_run_goes_to_on_run_and_is_not_kept(tmp_path):
     assert all(run["status"] == "complete" and "member" not in run for run in played)
 
 
+def test_a_sampling_pass_whose_graph_would_hold_a_large_bias_copy_stays_eager():
+    """A graph keeps its own copy of every global layer's bias at the bucketed shape,
+    ~192 bytes × rows × width² for the 20M model and never released: one pass of 200
+    rows with a 600-token state would leave ~29 GB behind (ticket 59's OOM). Such a
+    pass runs eager at its own shape; the small ones the graphs are for still bucket."""
+    from main.network.model import GRAPH_PAIRS, graph_shape
+
+    assert graph_shape(3, 70) == (8, 96)
+    assert graph_shape(256, 256) == (256, 256)
+    assert graph_shape(200, 600) is None  # (256, 768): 1.5e8 pairs
+    assert graph_shape(8, 1500) is None  # (8, 1536): 1.9e7 pairs
+    assert graph_shape(300, 10) is None  # past the row buckets
+    assert graph_shape(8, 5000) is None  # past the width buckets
+    assert all(rows * pad ** 2 <= GRAPH_PAIRS for rows, pad in
+               filter(None, (graph_shape(r, p) for r in range(1, 257, 7) for p in range(1, 4097, 61))))
+
+
 def test_the_graphed_global_layers_choose_as_the_eager_ones_do():
     """On the GPU the global layers of a sampling pass replay as CUDA graphs on a
     padded batch; the greedy choices are the eager pass's and the log-probabilities

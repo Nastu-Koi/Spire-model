@@ -250,9 +250,25 @@ ROW_BUCKETS = (8, 16, 32, 64, 128, 256)
 PAD_BUCKETS = (64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)
 
 
+# The most rows × width² a graphed pass may have. A graph keeps its own copy of every
+# global layer's bias at its shape, never released (~192 bytes × rows × width² for the
+# 20M model: ~3 GB at this bound); a wider pass is bound by the GPU, not the host, so
+# eager costs it nothing a graph would save.
+GRAPH_PAIRS = 1 << 24
+
+
 def bucket(count, buckets):
     """The smallest of `buckets` that holds `count`, or None beyond them."""
     return next((size for size in buckets if size >= count), None)
+
+
+def graph_shape(rows, pad):
+    """The bucketed (rows, pad) a sampling pass replays as a CUDA graph, or None: past
+    the buckets, or past `GRAPH_PAIRS`."""
+    padded_rows, padded_pad = bucket(rows, ROW_BUCKETS), bucket(pad, PAD_BUCKETS)
+    if padded_rows is None or padded_pad is None or padded_rows * padded_pad ** 2 > GRAPH_PAIRS:
+        return None
+    return padded_rows, padded_pad
 
 
 class GraphedStack:
@@ -404,11 +420,10 @@ class PolicyNetwork(nn.Module):
         lengths = batch.lengths
         # A graphed pass pads the batch to a bucketed shape: the rows added hold one
         # valid token each, so that their attention stays finite; they are dropped after.
-        graphed = self._graphing(tokens)
+        shape = graph_shape(rows, pad) if self._graphing(tokens) else None
+        graphed = shape is not None
         if graphed:
-            padded_rows, padded_pad = bucket(rows, ROW_BUCKETS), bucket(pad, PAD_BUCKETS)
-            graphed = padded_rows is not None and padded_pad is not None
-        if graphed:
+            padded_rows, padded_pad = shape
             lengths = F.pad(lengths, (0, padded_rows - rows), value=1)
             rows_, pad_ = padded_rows, padded_pad
         else:
