@@ -69,11 +69,17 @@ PROGRAM_RELATIONS = (
 )
 
 
+def merges_cards(config):
+    """Whether a network of this `ModelConfig` reads frames with the cards that read
+    alike merged: structure version 4 does (ADR 0006)."""
+    return config.architecture_version >= 4
+
+
 class Vocabulary:
     """Frozen, checkpointed tables: field symbols, field names and relation roles."""
 
     def __init__(self, symbols=None, capacity=16384, *, fields=(), relations=(),
-                 field_capacity=512, relation_capacity=128, ordered=False):
+                 field_capacity=512, relation_capacity=128, ordered=False, merge_cards=False):
         self.symbols = tuple(symbols) if ordered else tuple(
             ["<pad>", "<unknown>"] + sorted(set(symbols or []) - {"<pad>", "<unknown>"}))
         if self.symbols[:2] != ("<pad>", "<unknown>") or len(set(self.symbols)) != len(self.symbols):
@@ -88,29 +94,34 @@ class Vocabulary:
         self.relations = Table(relations, relation_capacity)
         self._reported = set()
         self._unknown_symbols = set()
+        # Frames are read with the cards that read alike merged (structure version 4,
+        # `observation`); a vocabulary that reads them so is told apart by its digest.
+        self.merge_cards = merge_cards
         self._digest = fingerprint(
             [self.symbols, self.fields.names, field_capacity, self.relations.names, relation_capacity]
+            + (["merge_cards"] if merge_cards else [])
         )
 
     @classmethod
     def from_frames(cls, frames, config):
-        symbols, fields, relations = names_from_frames(frames)
+        symbols, fields, relations = names_from_frames(frames, merge_cards=merges_cards(config))
         return cls(symbols, config.vocabulary_size, fields=fields, relations=relations,
-                   field_capacity=config.field_size, relation_capacity=config.relation_size)
+                   field_capacity=config.field_size, relation_capacity=config.relation_size,
+                   merge_cards=merges_cards(config))
 
     @classmethod
     def from_state(cls, state, config):
         return cls(state["symbols"], config.vocabulary_size, fields=state["fields"],
                    relations=state["relations"], field_capacity=config.field_size,
-                   relation_capacity=config.relation_size, ordered=True)
+                   relation_capacity=config.relation_size, ordered=True, merge_cards=merges_cards(config))
 
     def expanded(self):
         """Add current public schema symbols in spare rows, preserving every old ID."""
-        required, _, _ = names_from_frames(())
+        required, _, _ = names_from_frames((), merge_cards=self.merge_cards)
         return Vocabulary(list(self.symbols) + sorted(required - self.lookup.keys()), self.capacity,
                           fields=self.fields.names, relations=self.relations.names,
                           field_capacity=self.fields.capacity, relation_capacity=self.relations.capacity,
-                          ordered=True)
+                          ordered=True, merge_cards=self.merge_cards)
 
     def state(self):
         return {"symbols": list(self.symbols), "fields": list(self.fields.names),
@@ -138,7 +149,7 @@ class Vocabulary:
         return self._digest
 
 
-def names_from_frames(frames):
+def names_from_frames(frames, *, merge_cards=False):
     """Field symbols, field names and relation roles to freeze into a vocabulary."""
     # Schema categories are public constants. Initializing from only a Neow
     # snapshot must not collapse combat/map/shop phases to the same unknown ID.
@@ -202,6 +213,11 @@ def names_from_frames(frames):
     # screen's text table names them.
     symbols.update("content_id=" + name for name in rules.reward_alternatives())
     fields = set(ENTITY_FIELDS) | CONTAINERS | {"empty", "selected", "selected_order"}
+    if merge_cards:
+        # The cards a merged token stands for (structure version 4); registered only
+        # where frames are read so, leaving every other table as it was.
+        fields.add("copies")
+        symbols.add("copies=<number>")
     fields.update(rules.TEXT_FIELDS)
     # Every public field may be a number or a flag, whichever frames were seen.
     for name in ENTITY_FIELDS:

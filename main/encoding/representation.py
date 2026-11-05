@@ -95,10 +95,58 @@ def _writable(public):
                 memory=[entity(item) for item in public.get("memory", [])])
 
 
-def observation(frame, *, cleaned=False):
+def _merge_cards(entities, effects, edges, action_start):
+    """Merge the cards that read alike (structure version 4, ADR 0006): the cards of one
+    zone whose fields, program and relations to every entity but the candidates are the
+    same become one token with a `copies` field. A hand card carries its position, so
+    the hand never merges; a selected card is marked, so it leaves its group. The
+    candidates stay one per engine candidate: one that names a merged copy names its
+    token, and those of the copies score alike, as they already did, the encoding
+    having no positions. Returns (entities, effects, edges, moved), `moved` the new
+    index of every old one; a merged copy moves onto the first of its group."""
+    rows = [entity_fields(item) for item in entities]
+    neighbours = [[] for _ in entities]
+    for query, key, role in edges:
+        if query < action_start and key < action_start:
+            neighbours[query].append((0, role, entities[key].get("ref") or key))
+            neighbours[key].append((1, role, entities[query].get("ref") or query))
+    groups, first = {}, {}
+    for index in range(action_start):
+        if entities[index].get("entity_type") != "card":
+            continue
+        effect = effects[index]
+        key = (tuple((f.name, f.symbol, tuple(f.number)) for f in rows[index]), id(effect),
+               tuple(effect.bindings), tuple(sorted(map(repr, neighbours[index]))))
+        groups.setdefault(key, []).append(index)
+    representative = list(range(len(entities)))
+    counts = {}
+    for members in groups.values():
+        if len(members) > 1:
+            counts[members[0]] = len(members)
+            for index in members[1:]:
+                representative[index] = members[0]
+    if not counts:
+        return entities, effects, edges, list(range(len(entities)))
+    kept = [index for index in range(len(entities)) if representative[index] == index]
+    place = {old: new for new, old in enumerate(kept)}
+    moved = [place[representative[index]] for index in range(len(representative))]
+    entities = [dict(entities[i], copies=counts[i]) if i in counts else entities[i] for i in kept]
+    effects = [effects[i] for i in kept]
+    # The copies' edges are their representative's: each pair keeps one edge of a role.
+    merged, seen = [], set()
+    for query, key, role in edges:
+        edge = (moved[query], moved[key], role)
+        if edge not in seen:
+            seen.add(edge)
+            merged.append(edge)
+    return entities, effects, merged, moved
+
+
+def observation(frame, *, cleaned=False, merge_cards=False):
     """The observation of a frame. A frame that `clean_frame` returned (`cleaned`) is
     not cleaned again: cleaning changes nothing of it (it is idempotent), and a
-    sampling process would clean every frame twice."""
+    sampling process would clean every frame twice. `merge_cards` merges the cards
+    that read alike (`_merge_cards`), as structure version 4 reads frames."""
     public = _writable(frame["public"]) if cleaned else clean_public(frame["public"])
     from main.env.public_history import HISTORY_KINDS, unknown_memory
 
@@ -165,6 +213,11 @@ def observation(frame, *, cleaned=False):
             (source, target, edge["role"]),
             (target, source, "reverse_" + edge["role"]),
         ]
+    if merge_cards:
+        entities, effects, edges, moved = _merge_cards(entities, effects, edges, action_start)
+        # Every copy's reference names its group's token.
+        refs = {ref: moved[index] for ref, index in refs.items()}
+        action_start = len(entities) - len(bank)
     return Observation(
         [entity_fields(x) for x in entities],
         effects,

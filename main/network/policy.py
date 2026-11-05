@@ -7,6 +7,7 @@ encoding of an unchanged frame and enforce fresh state versions.
 
 import math
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
@@ -139,7 +140,7 @@ def choose_batch(policies, frames, *, teachers=None, sample=True, top_k=0, pad_t
         if policy.precision is not None and policy.precision != precision:
             raise ProtocolError("Cannot change numerical backend during a session")
         policy.precision = precision
-        obs = observation(frame)
+        obs = observation(frame, merge_cards=vocabulary.merge_cards)
         cache_key = (segment, obs.digest, policy.version, vocabulary.digest, precision)
         if policy.cache_key != cache_key:
             pending.append(batch_index)
@@ -233,7 +234,12 @@ class Decisions(Packed):
             self.rank = torch.full((len(self.masks),), -1, dtype=torch.long)
 
 
-def prepare_decisions(vocabulary, frames, restrict=None, rank=None, *, observe=observation, tensors=True):
+def observer(vocabulary):
+    """The parse of a frame as a network of `vocabulary` reads it (`observation`)."""
+    return partial(observation, merge_cards=vocabulary.merge_cards) if vocabulary.merge_cards else observation
+
+
+def prepare_decisions(vocabulary, frames, restrict=None, rank=None, *, observe=None, tensors=True):
     """Pack one decision of each frame; returns their observations beside the pack.
     Every frame must offer a choice: a forced action has nothing to score. `restrict`,
     one entry per frame, names the candidates an exploring decision is drawn among
@@ -241,6 +247,7 @@ def prepare_decisions(vocabulary, frames, restrict=None, rank=None, *, observe=o
     one entry per frame, the place of the candidate a forking decision takes.
     `observe` parses a frame, as `prepare_replay`'s does. Without `tensors` the batch's
     fields are left as rows (`collate`) for a sampling process's `wire.pack`."""
+    observe = observe or observer(vocabulary)
     restrict = [None] * len(frames) if restrict is None else list(restrict)
     rank = [None] * len(frames) if rank is None else list(rank)
     observations, masks, explore = [], [], []
@@ -280,10 +287,11 @@ class Replay(Packed):
     reference: torch.Tensor | None = None
 
 
-def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=observation):
+def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
     """Pack policy decisions; forced and controller steps carry no label.
     `observe` parses a frame: a caller that has parsed the frames passes its results.
     Where every decision kept the distribution it was drawn from, it is packed too."""
+    observe = observe or observer(vocabulary)
     owners, observations, masks, labels, first, drawn = [], [], [], [], [], []
     for macro, steps in enumerate(list_of_steps):
         segment = None

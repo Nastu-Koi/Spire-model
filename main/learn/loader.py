@@ -61,7 +61,7 @@ def pack(logical, start, vocabulary, config):
     def observe(frame):
         # Lengths and tensors come from the same parse of a frame.
         if id(frame) not in seen:
-            seen[id(frame)] = observation(frame)
+            seen[id(frame)] = observation(frame, merge_cards=vocabulary.merge_cards)
         return seen[id(frame)]
 
     position = {id(item): start + index for index, item in enumerate(logical)}

@@ -54,7 +54,7 @@ Spire Codex 摘要 ─ spire_codex_data（锚点 + 求解器）─ demos 导入 
 
 `decision_frame` 由 `contract`、`routing`、`public`、`legal.candidates` 组成。模型只用行动前公开信息；seed、内部随机数、隐藏牌序、候选编号和对象地址不作特征，引用只用来建立实体关系、把动作映射回游戏操作。
 
-- 公开实体和完整动作库各成为 token（地图除外，见“地图压缩”）。没有公开顺序的牌堆保留完整多重集合，同名牌不合并，打包下标不加位置编码；效果执行顺序、公开槽位等有意义的顺序另行表达。
+- 公开实体和完整动作库各成为 token（地图除外，见“地图压缩”）。没有公开顺序的牌堆保留完整多重集合，打包下标不加位置编码；结构版本 3 里同名牌不合并，版本 4 把同一区域里读起来完全一样的牌合成一个带张数的 token（候选不合并，见 [encoding](implementation/encoding.md#同牌合并结构版本-4)）；效果执行顺序、公开槽位等有意义的顺序另行表达。
 - 字段编码：每个字段的身份是符号 embedding 加字段名 embedding；数值由以字段身份为输入的 MLP 编码后与身份相加（数值必须与字段绑定，否则 `hp=12, block=40` 与 `hp=40, block=12` 相同）。数值特征为 `value/100`、带符号 `log1p`、`known`、`applicable`、`is_numeric` 和 8 组周期 4 到 2048 的正余弦。字段求和后按字段数平方根归一化，未知值不等于零。
 - 全局标记（第 0 个 token）带阶段与多选进度；已选实体带 `selected`，顺序有意义时带 `selected_order`。
 - 正在结算的牌在[出牌区](../CONTEXT.md)（zone `play`）里公开，出牌引出的选牌因此能读到触发牌的规则文本；出牌区为空时不发布。
@@ -75,7 +75,7 @@ Spire Codex 摘要 ─ spire_codex_data（锚点 + 求解器）─ demos 导入 
 
 全局层全部是双向 Full Attention，SwiGLU FFN。实体之间的类型化关系是加性注意力偏置：每种关系对每个头一个可学习标量，每层一张表（各层可以沿不同关系聚合）。没有偏置时，两个字段相同、只有一个带易伤的敌人，“打 A”和“打 B”在输入端相同；有了偏置，动作沿 `target` 找到目标，目标沿反向 `owner` 找到能力。
 
-结构版本 3（`architecture_version`）：query/key 归一化、残差输出投影按 1/√(2L) 缩小、字段间注意力、决策头的 query/key 归一化、线性层无偏置、RMSNorm。20M 与 200M 是它的两个尺寸（宽 256 与 768、24 层）。结构版本 4（[ADR 0006](adr/0006-structure-v4-450m.md)，450M：32 层、宽 1024）与版本 3 张量相同、并存，检查点按记下的版本载入：训练时全局层的关系偏置保持稀疏（flex attention），实体编码器按行分块重算（见 [network](implementation/network.md#结构版本-4)）；同一区域里完全相同的牌合并成一个带张数的 token（未实现）。其它结构版本的检查点按版本拒绝载入。
+结构版本 3（`architecture_version`）：query/key 归一化、残差输出投影按 1/√(2L) 缩小、字段间注意力、决策头的 query/key 归一化、线性层无偏置、RMSNorm。20M 与 200M 是它的两个尺寸（宽 256 与 768、24 层）。结构版本 4（[ADR 0006](adr/0006-structure-v4-450m.md)，450M：32 层、宽 1024）与版本 3 张量相同、并存，检查点按记下的版本载入：训练时全局层的关系偏置保持稀疏（flex attention），实体编码器按行分块重算（见 [network](implementation/network.md#结构版本-4)）；同一区域里完全相同的牌合并成一个带张数的 token（[encoding](implementation/encoding.md#同牌合并结构版本-4)）。其它结构版本的检查点按版本拒绝载入。
 
 ## 冻结的名称表
 

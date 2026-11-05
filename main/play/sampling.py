@@ -25,6 +25,7 @@ for the wave's shards (`main/play/groups.py`) as it ends; nothing of a round sta
 memory for whatever learns from it.
 """
 
+from functools import partial
 import gc
 import multiprocessing
 import os
@@ -61,6 +62,7 @@ class _Waiting:
     def __init__(self, connection, send, vocabulary, runner, sent, prior_sent=None):
         self.connection, self.send = connection, send
         self.vocabulary, self.runner = vocabulary, runner
+        self._observe = partial(_observe, merge_cards=vocabulary.merge_cards)
         # What this process has sent the collecting process's encoder tables this round:
         # the policy's and, with `explore_prior`, the prior's, a channel of its own.
         self.sent = {POLICY: sent, PRIOR: prior_sent}
@@ -119,7 +121,7 @@ class _Waiting:
         for job, frame, temperature, restrict, rank, _, _, channel in waiting:
             # Fields become tensors in `pack`, of what it sends alone.
             (obs,), decisions = prepare_decisions(self.vocabulary, [frame], restrict=[restrict], rank=[rank],
-                                                  observe=_observe, tensors=False)
+                                                  observe=self._observe, tensors=False)
             laps("preparing")
             observations.append(obs)
             messages.append((job, pack(decisions, [obs], self.sent[channel]), temperature, channel))
@@ -154,10 +156,10 @@ class _Waiting:
         laps("answering")
 
 
-def _observe(frame):
+def _observe(frame, merge_cards=False):
     # The frames a policy is asked about are `clean_frame`'s (`RolloutRunner.run`).
     with clock.timed("observation"):
-        return observation(frame, cleaned=True)
+        return observation(frame, cleaned=True, merge_cards=merge_cards)
 
 
 def _without_frames(run):
