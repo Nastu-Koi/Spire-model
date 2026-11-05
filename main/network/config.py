@@ -10,6 +10,11 @@ from pathlib import Path
 # lets the fields of an entity attend to each other, and uses RMSNorm and Linear
 # layers without biases throughout.
 ARCHITECTURE_VERSION = 3
+# Version 4 has the same tensors as version 3 and computes the same function: what it
+# changes is how training runs (the global layers' relation bias as flex attention, the
+# entity encoder recomputed in blocks of rows) and, with it, the encoding (ADR 0006).
+# Both are accepted, each checkpoint by the version it records.
+ARCHITECTURE_VERSIONS = (3, 4)
 
 
 @dataclass
@@ -31,7 +36,7 @@ class ModelConfig:
     compile_blocks: bool = False
 
     def __post_init__(self):
-        if self.architecture_version != ARCHITECTURE_VERSION:
+        if self.architecture_version not in ARCHITECTURE_VERSIONS:
             raise ValueError("Unsupported architecture version")
         if self.encoder_precision not in {"inherit", "fp32"}:
             raise ValueError("Unknown encoder precision")
@@ -63,10 +68,10 @@ class ModelConfig:
     def from_dict(cls, values):
         """A configuration as a checkpoint saved it. One of another architecture version
         is refused by name: its tensors are not this network's."""
-        if values.get("architecture_version") != ARCHITECTURE_VERSION:
+        if values.get("architecture_version") not in ARCHITECTURE_VERSIONS:
             raise ValueError(
                 f"Checkpoint has architecture version {values.get('architecture_version')!r}; this "
-                f"network is version {ARCHITECTURE_VERSION}. Start a new one with init")
+                f"network is version {' or '.join(map(str, ARCHITECTURE_VERSIONS))}. Start a new one with init")
         return cls(**values)
 
     @classmethod

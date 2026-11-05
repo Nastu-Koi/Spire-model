@@ -9,7 +9,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from main.env.clock import Laps
-from main.network.attention import Attention, relation_bias, relation_biases
+from main.network.attention import Attention, flex_relation_biases, relation_bias, relation_biases
 from main.encoding.batch import Fields, TableBatch, collate
 from main.network.config import ModelConfig
 from main.encoding.representation import Observation
@@ -79,6 +79,18 @@ class Block(nn.Module):
         return (x + self.ffn(self.norm2(x))) * valid.unsqueeze(-1)
 
 
+# Field slots (entity rows x fields) a block of the entity encoder's recomputation holds:
+# the fields of a training microbatch at the token budget are a few million slots, whose
+# activations in FP32 are tens of gigabytes (ticket 66).
+RECOMPUTE_FIELD_SLOTS = 1 << 16
+
+
+def recomputing(module, config):
+    """Whether a pass recomputes in the backward (layer checkpointing): a training pass
+    that keeps a gradient, with `checkpoint_layers`."""
+    return config.checkpoint_layers and module.training and torch.is_grad_enabled()
+
+
 class SharedEncoder(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -140,6 +152,21 @@ class SharedEncoder(nn.Module):
             / mask.sum(1).clamp_min(1).sqrt().unsqueeze(-1)
         )
 
+    def _fields(self, packed):
+        """`fields`, in structure version 4 recomputed in the backward in blocks of entity
+        rows: the rows are independent, so a block keeps only its inputs and its output,
+        and the backward rebuilds one block's activations at a time."""
+        if self.config.architecture_version < 4 or not recomputing(self, self.config):
+            return self.fields(packed)
+        rows, width = packed.mask.shape
+        step = max(1, RECOMPUTE_FIELD_SLOTS // max(width, 1))
+        parts = []
+        for start in range(0, rows, step):
+            part = type(packed)(*(tensor[start:start + step] for tensor in
+                                  (packed.ids, packed.kinds, packed.numbers, packed.mask)))
+            parts.append(checkpoint(self.fields, part, use_reentrant=False))
+        return torch.cat(parts) if len(parts) > 1 else parts[0]
+
     def _program(self, group, nodes, entities):
         """The vectors of one group's programs, from the field encodings of their real
         nodes; a bound node adds the encoding of its entity, a row of `entities`."""
@@ -168,8 +195,12 @@ class SharedEncoder(nn.Module):
         encoded compact and scattered into the padded layout, where the padding rows
         stay the zeros the field block would have left."""
         result = base.new_zeros((batch.program_count, base.shape[-1]))
+        recompute = self.config.architecture_version >= 4 and recomputing(self, self.config)
         for group in batch.programs:
-            result = result.index_copy(0, group.slots, self._program(group, self.fields(group.fields), base))
+            nodes = self._fields(group.fields)
+            programs = (checkpoint(self._program, group, nodes, base, use_reentrant=False) if recompute
+                        else self._program(group, nodes, base))
+            result = result.index_copy(0, group.slots, programs)
         return result
 
     def _referenced(self, base, batch):
@@ -184,7 +215,7 @@ class SharedEncoder(nn.Module):
 
     def forward(self, batch):
         """Encode every token of a packed batch; returns [tokens, hidden]."""
-        base = self.fields(batch.tokens)
+        base = self._fields(batch.tokens)
         programs = self.programs(batch, base).index_select(0, batch.token_programs)
         return self.projection(self.local_norm(self._referenced(base, batch) + programs))
 
@@ -380,7 +411,12 @@ class PolicyNetwork(nn.Module):
 
     def _relation_biases(self, edges, valid):
         """Every global layer's relation bias, from as few scatters as the batch's
-        pairs allow (`relation_biases`), in the attention dtype."""
+        pairs allow (`relation_biases`), in the attention dtype. Structure version 4
+        keeps it sparse (`flex_relation_biases`) where a pass is differentiated on the
+        GPU; elsewhere, sampling's CUDA graphs among them, it is the dense bias of equal
+        value."""
+        if self.config.architecture_version >= 4 and valid.is_cuda and self.training and torch.is_grad_enabled():
+            return flex_relation_biases(list(self.relation), edges, valid)
         device = valid.device.type
         dtype = torch.get_autocast_dtype(device) if torch.is_autocast_enabled(device) else None
         return relation_biases(list(self.relation), edges, valid, dtype=dtype)

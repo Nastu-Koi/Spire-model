@@ -5,6 +5,7 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 
 def relation_bias(table, edges, valid):
@@ -70,6 +71,69 @@ def relation_biases(tables, edges, valid, *, dtype=None, elements=BIAS_ELEMENTS)
     return biases
 
 
+class FlexBias:
+    """One global layer's relation bias kept sparse (structure version 4): the relation of
+    every (sequence, query, key) pair, 0 where there is none, the layer's table, and the
+    mask of padded keys. Its value is that of `relation_bias` with the same table."""
+
+    def __init__(self, relations, table, block_mask):
+        self.relations, self.table, self.block_mask = relations, table, block_mask
+
+
+def flex_relation_biases(tables, edges, valid):
+    """`relation_biases` kept sparse: one `FlexBias` per table, all sharing the pairs'
+    relations and the key mask. A pair holds at most one relation, which the dense sum
+    does not need; a batch with more is refused (one wait for the device per pass: a
+    device-side assert would leave the device unusable)."""
+    sequences, tokens = valid.shape
+    relations = torch.zeros(sequences * tokens * tokens, dtype=torch.int32, device=valid.device)
+    if edges.numel():
+        sequence, query, key, role = edges.unbind(-1)
+        cells = (sequence * tokens + query) * tokens + key
+        counts = torch.zeros_like(relations).index_add_(0, cells, torch.ones_like(cells, dtype=torch.int32))
+        if int(counts.max()) > 1:
+            raise ValueError("A pair of tokens holds more than one relation")
+        del counts
+        relations[cells] = role.to(torch.int32)
+    relations = relations.view(sequences, tokens, tokens)
+    lengths = valid.sum(1)
+
+    def key_valid(b, h, q_idx, kv_idx):
+        return kv_idx < lengths[b]
+
+    block_mask = create_block_mask(key_valid, sequences, None, tokens, tokens, device=valid.device)
+    return [FlexBias(relations, table, block_mask) for table in tables]
+
+
+_compiled_flex = None
+
+
+def _flex(*args, **kwargs):
+    """flex attention compiled once, on first use: uncompiled it materializes the scores."""
+    global _compiled_flex
+    if _compiled_flex is None:
+        _compiled_flex = torch.compile(flex_attention, dynamic=False)
+    return _compiled_flex(*args, **kwargs)
+
+
+def _flex_attention(q, k, v, bias):
+    rows, heads = q.shape[0], q.shape[1]
+    weight = bias.table.weight
+    # Row 0 (no relation) is a constant zero, as `padding_idx` keeps it on the dense path:
+    # read from the weight, it would take the gradient of every unrelated pair.
+    # A copy per sequence, in FP32: the backward adds each score's gradient into the
+    # table atomically, and one shared copy of a few hundred cells makes it hundreds of
+    # times slower (trial 29); a BF16 copy would sum those gradients in BF16.
+    table = torch.cat([weight.new_zeros(1, weight.shape[1]), weight[1:]]).float()
+    spread = table.unsqueeze(0).expand(rows, -1, -1).contiguous()
+    relations = bias.relations
+
+    def score_mod(score, b, h, q_idx, kv_idx):
+        return score + spread[b, relations[b, q_idx, kv_idx], h]
+
+    return _flex(q, k, v, score_mod=score_mod, block_mask=bias.block_mask)
+
+
 class Attention(nn.Module):
     def __init__(self, width, heads, *, backend="sdpa"):
         super().__init__()
@@ -95,7 +159,9 @@ class Attention(nn.Module):
         )
         # Under autocast the norm may return float32; SDPA wants q, k and v alike.
         q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
-        if self.backend == "reference":
+        if isinstance(bias, FlexBias):
+            out = _flex_attention(q, k, v, bias)
+        elif self.backend == "reference":
             exact = torch.promote_types(q.dtype, torch.float32)
             with torch.autocast(device_type=x.device.type, enabled=False):
                 scores = (

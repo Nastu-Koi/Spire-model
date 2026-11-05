@@ -75,7 +75,7 @@ Spire Codex 摘要 ─ spire_codex_data（锚点 + 求解器）─ demos 导入 
 
 全局层全部是双向 Full Attention，SwiGLU FFN。实体之间的类型化关系是加性注意力偏置：每种关系对每个头一个可学习标量，每层一张表（各层可以沿不同关系聚合）。没有偏置时，两个字段相同、只有一个带易伤的敌人，“打 A”和“打 B”在输入端相同；有了偏置，动作沿 `target` 找到目标，目标沿反向 `owner` 找到能力。
 
-结构只有一种（`architecture_version` 3）：query/key 归一化、残差输出投影按 1/√(2L) 缩小、字段间注意力、决策头的 query/key 归一化、线性层无偏置、RMSNorm。20M 与 200M 是同一结构的两个尺寸（宽 256 与 768、24 层）；其它结构版本的检查点按版本拒绝载入。结构版本 4（[ADR 0006](adr/0006-structure-v4-450m.md)，未实现）与版本 3 并存：训练用稀疏关系偏置（flex attention），局部编码器做重算，同一区域里完全相同的牌合并成一个带张数的 token。
+结构版本 3（`architecture_version`）：query/key 归一化、残差输出投影按 1/√(2L) 缩小、字段间注意力、决策头的 query/key 归一化、线性层无偏置、RMSNorm。20M 与 200M 是它的两个尺寸（宽 256 与 768、24 层）。结构版本 4（[ADR 0006](adr/0006-structure-v4-450m.md)，450M：32 层、宽 1024）与版本 3 张量相同、并存，检查点按记下的版本载入：训练时全局层的关系偏置保持稀疏（flex attention），实体编码器按行分块重算（见 [network](implementation/network.md#结构版本-4)）；同一区域里完全相同的牌合并成一个带张数的 token（未实现）。其它结构版本的检查点按版本拒绝载入。
 
 ## 冻结的名称表
 
