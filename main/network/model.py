@@ -216,6 +216,8 @@ class SharedEncoder(nn.Module):
     def forward(self, batch):
         """Encode every token of a packed batch; returns [tokens, hidden]."""
         base = self._fields(batch.tokens)
+        if batch.token_index is not None:
+            base = base.index_select(0, batch.token_index)
         programs = self.programs(batch, base).index_select(0, batch.token_programs)
         return self.projection(self.local_norm(self._referenced(base, batch) + programs))
 

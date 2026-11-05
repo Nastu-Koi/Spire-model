@@ -4,12 +4,12 @@ Packing needs the vocabulary but no weights, so it can run in data-loading
 worker processes while the GPU is busy with the previous batch.
 """
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field as dataclass_field, fields
 
 import torch
 from torch.nn import functional as F
 
-from main.encoding.fields import field_tensors
+from main.encoding.fields import field_tensors, row_digest
 from main.encoding.vocabulary import REFERENCE_ROLES
 
 
@@ -114,6 +114,9 @@ class Batch(Packed):
     relations: torch.Tensor  # [edges, 4]: observation, query token, key token, relation
     actions: torch.Tensor  # [observations, max actions] token index, 0 where padded
     unregistered: list[str]  # names met here which the vocabulary never registered
+    # Where `tokens` holds each distinct row once (`collate(distinct=True)`): the row of
+    # every token. None: one row per token.
+    token_index: torch.Tensor | None = dataclass_field(default=None, kw_only=True)
 
 
 @dataclass
@@ -161,9 +164,16 @@ def program_items(observations):
     return items, token_programs
 
 
-def collate(observations, vocabulary, pad_to=None, *, tensors=True):
+def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=False):
     """The batch of `observations`. Without `tensors`, the token and program fields are
-    `Rows`, left for `main.play.wire.pack` to make tensors of what it sends."""
+    `Rows`, left for `main.play.wire.pack` to make tensors of what it sends.
+
+    With `distinct`, `tokens` holds each distinct field row once, by content
+    (`row_digest`), and `token_index` the row of every token: the entities of a
+    training microbatch repeat across its decisions (a fight's deck, relics and
+    player, ten to twenty-four times over, ticket 66), and the entity encoder is the
+    larger part of a pass. The encoder's output is the same function of the rows; a
+    sampling pass has its own tables for this (`TableBatch`)."""
     field, relation = vocabulary.fields.encode, vocabulary.relations.encode
     tabled = (lambda rows: Fields.pack(rows, vocabulary)) if tensors else (lambda rows: Rows.of(rows, vocabulary))
     before = set(vocabulary.unregistered())
@@ -223,6 +233,16 @@ def collate(observations, vocabulary, pad_to=None, *, tensors=True):
         obs.action_indices + [0] * (width - len(obs.action_indices))
         for obs in observations
     ]
+    token_index = None
+    if distinct and tensors:
+        place = {}
+        index = [place.setdefault(row_digest(row), len(place)) for row in token_rows]
+        if len(place) < len(token_rows):
+            unique = [None] * len(place)
+            for row, slot in zip(token_rows, index):
+                if unique[slot] is None:
+                    unique[slot] = row
+            token_rows, token_index = unique, _long(index)
     return Batch(
         tabled(token_rows),
         _long([len(obs.tokens) for obs in observations]),
@@ -236,4 +256,5 @@ def collate(observations, vocabulary, pad_to=None, *, tensors=True):
         _long(relations, 4),
         _long(actions, width),
         sorted(set(vocabulary.unregistered()) - before),
+        token_index=token_index,
     )

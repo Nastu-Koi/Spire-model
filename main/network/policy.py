@@ -329,7 +329,7 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
             raise ProtocolError("Macros without policy decisions are not training samples")
     width = max(map(len, masks))
     return Replay(
-        collate(observations, vocabulary, pad_to),
+        collate(observations, vocabulary, pad_to, distinct=True),
         torch.tensor([mask + [False] * (width - len(mask)) for mask in masks]),
         torch.tensor(labels),
         torch.tensor(owners),
