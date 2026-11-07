@@ -297,13 +297,13 @@ class RunShards:
                             raise ProtocolError("Shard does not hold its runs in the order of the index")
                         validate_run(run)
                         if Counter(m["phase"] for m in policy_macros(run)) != row["phases"]:
-                            raise ProtocolError("Policy index counts disagree with the shard; rebuild the index")
+                            raise ProtocolError("Policy index counts disagree with the shard: the round is damaged; play it again")
                         if sample_source(run) != row_source(row):
-                            raise ProtocolError("Policy index source disagrees with the shard; rebuild the index")
+                            raise ProtocolError("Policy index source disagrees with the shard: the round is damaged; play it again")
                         found += 1
                         yield run
             if found != len(wanted[key]):
-                raise ProtocolError("Shard is missing indexed runs; rebuild the index")
+                raise ProtocolError("Shard is missing indexed runs: the round is damaged; play it again")
 
     def windows(self, shards=8, shuffle=False):
         """Lists of validated runs, each from `shards` shard files."""

@@ -1,6 +1,6 @@
 # solver：CombatSolver worker
 
-`combat_solver_cli/` 在无头引擎中加载第三方 CombatSolver 0.44.0，为示范生成提供战斗决策（[demos](demos.md)）；它看得见隐藏状态，只用于示范生成，不进入正式对局，也不给采样对局出标签。另做轨迹的独立原生重放验证。
+`combat_solver_cli/` 在无头引擎中加载第三方 CombatSolver 0.44.0，为示范生成提供战斗决策（[demos](demos.md)）；它看得见隐藏状态，只用于示范生成与诊断（战斗评估集上的对照），不进入正式对局，也不给采样对局出标签。训练与 `main` 都不调用它。另做轨迹的独立原生重放验证。
 
 ## 配置
 

@@ -1,11 +1,11 @@
 """The subpackages of `main` depend on each other in one direction only.
 
-    env <- encoding <- data, network <- play <- learn <- iterate <- commands <- cli
-                                  demos <- steam <- commands
+    env <- encoding <- data, network <- play <- learn <- iterate, distill <- commands <- cli
+                                                  steam <- commands
 
 A subpackage imports from those of lower rank and from itself; `data` and `network`
 stand side by side and import neither each other. The modules at the top (`iterate`,
-`steam`, `commands`) may import anything below them; `cli` is the entry and
+`distill`, `steam`, `commands`) may import anything below them; `cli` is the entry and
 imports `commands`, and nothing imports `cli`.
 """
 
@@ -13,7 +13,7 @@ import ast
 from pathlib import Path
 
 MAIN = Path(__file__).resolve().parents[1]
-RANK = dict(env=0, encoding=1, data=2, network=2, play=3, demos=3, learn=4)
+RANK = dict(env=0, encoding=1, data=2, network=2, play=3, learn=4)
 TOP = 9
 
 

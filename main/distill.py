@@ -76,8 +76,7 @@ class DistillSamplers(sampling.Samplers):
         if not sample:
             raise ValueError("A distillation round is sampled")
         tagged = [entry for _, entries in asked for entry in entries]
-        if any(entry[3] != sampling.POLICY for entry in tagged):
-            raise ProtocolError("A distillation round has no prior")
+        self.channels[sampling.POLICY] += len(tagged)
         messages = [entry[1] for entry in tagged]
         temperature = torch.tensor([entry[2] for entry in tagged], dtype=torch.float32)
         inside = (temperature - self.inside).abs() < 1e-6

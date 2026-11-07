@@ -209,7 +209,7 @@ class TrainConfig:
             raise ValueError(
                 "Strict resume can change " + ("sampling and learning-rate" if rates else "sampling")
                 + " settings only; the profile also differs from the checkpoint in "
-                + ", ".join(differing) + "; use --weights-only")
+                + ", ".join(differing) + "; load it with weights_only=True to start a new run from its weights")
         return replace(self, **{name: getattr(profile, name) for name in SAMPLING_SETTINGS})
 
     def __post_init__(self):

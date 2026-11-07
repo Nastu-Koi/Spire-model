@@ -1,11 +1,11 @@
-# demos：示范数据（摘要锚点与导入）
+# demos：示范生成（spire_codex_data）
 
-示范只用于 BC 起步（[architecture](../architecture.md#示范数据)）。`spire_codex_data/` 生成独立监督样本，来源有两种：
+`spire_codex_data/` 是独立的示范生成管线，生成独立监督样本（导出成 `independent-training.jsonl.gz`）。它引用 `main` 的环境代码（控制分工、协议、公开历史、存档、种子分组），用 `combat_solver_cli` 求解战斗；`main` 不引用它，训练也不读它的产出（[architecture](../architecture.md#外部工具示范生成与求解器)）。主线里用到的只有一处：战斗评估集上求解器打的结果（`entry_battles run` 的输出），`fight-eval` 读它作对照。来源有两种：
 
 - **摘要锚点**：从 Spire Codex 公开的 `v0.111.0 / 单人 / 标准 / 胜利` 对局里，只用对局摘要（`.run`）逐节点重建状态，每个决策在原生引擎里从对应的节点边界单独开始。操作回放只用来审计来源和核对结果，不参与生成。本文除最后一节外都讲这一种。
-- **入场存档的战斗**：求解器重打策略在幕组采样里打过的战斗，从这场战斗的入场存档进入（见[下文](#入场存档的战斗)）。
+- **入场存档的战斗**：求解器重打策略打过的战斗，从这场战斗的入场存档进入（见[下文](#入场存档的战斗)）。
 
-流程：`fetch` 下载 → `sources` 筛选来源 → `anchor run` 生成 → `anchor export` 导出 → `python -m main import-independent` 导入（`main/demos/independent.py`）；`anchor_audit` 和 `map_ambiguity` 用回放核对。
+流程：`fetch` 下载 → `sources` 筛选来源 → `anchor run` 生成 → `anchor export` 导出；`anchor_audit` 和 `map_ambiguity` 用回放核对。
 
 | 模块（`spire_codex_data/`） | 内容 |
 | --- | --- |
@@ -28,7 +28,6 @@
 | 战斗、领奖、拿牌、用药生成 | `summary-battle-refresh-v1`、`summary-claim-v1`、`summary-pick-v1`、`summary-potion-v1` |
 | 持久状态规则 | `anchor-state-v1` |
 | 入场存档的战斗、进入契约 | `entry-battle-v1`、`fight-resume-v1` |
-| 摘要锚点导入 | `independent-import-v6` |
 
 局外规则和战斗数据分别使用缓存版本，并绑定原生程序集摘要。已有战斗可用 `anchor run --kinds battle --reuse-battles <旧锚点目录>` 刷新：先要求摘要校验和、求解预算及初始化快照一致，再执行已保存动作。除显式公开历史字段外，逐步观察和完整候选必须完全一致，胜负和结束 HP 也须匹配；当前格式的完整帧再由另一进程独立重放。不兼容或缺失的战斗重新求解，恢复方式写入 `recovery`。旧目录作为只读输入，新样本写入独立输出目录。
 
@@ -92,12 +91,9 @@ python3 -m spire_codex_data.anchor run --manifest data/spire-codex/sources/manif
 python3 -m spire_codex_data.anchor run --manifest data/spire-codex/sources/manifest.json \
   --output data/anchors --kinds potion
 python3 -m spire_codex_data.anchor export --manifest data/spire-codex/sources/manifest.json --output data/anchors      # independent-training.jsonl.gz
-python -m main import-independent data/anchors/independent-training.jsonl.gz --output data/bootstrap
 ```
 
 `run` 按对局和类型续跑：`runs/<hash>.<类型>.json` 记录锚点状态、失败原因和耗时，`samples/<hash>.<类型>.jsonl.gz` 保存样本行，`summary.json` 汇总，`last-run.json` 是这次命令的汇总与失败的对局（有失败时命令以 1 退出）。`--max-runs N` 只处理名单前 N 局；`--solver-config` 指定求解器配置（默认 `combat_solver_cli/lib/config.json`）。只有对局摘要校验和、该类型的生成版本、原生程序集摘要及战斗预算都一致时，才复用已完成报告；局外规则版本与战斗版本分开维护。重编后若程序集内容改变，旧报告不会被静默跳过。复用旧战斗动作的方式见本文开头的 `--reuse-battles`，无需删除原始证据。
-
-导入后的格式、索引与复用见 [data](data.md)，BC 的命令见 [README](../../README.md)。
 
 战斗默认预算为普通和精英各 5000ms、Boss 20000ms（`--budget-ms`、`--elite-budget-ms`、`--boss-budget-ms`），指每次新搜索的上限，同一回合内复用已有方案。预算直接决定标签质量，并进入续跑身份：对按别的预算求出的锚点目录用默认值重跑 `--kinds battle` 会把全部战斗重新求解，要沿用就显式给出原预算。`--potion-costs 基础 较高 最高` 让求解器自己的药水策略按这三档价格（HP）搜索，不给就是它自己的 9 14 18；价格同样进入续跑身份；求解进程须认识 `potion_costs`（不认识的旧 worker 会不声不响地按原价搜索，所以每次搜索都核对回报的价格）。`--final-boss-potion-costs 基础 较高 最高` 只用于整局最后一场战斗，并让那一场按完整 HP 比较（见 [solver](solver.md)），不给时那一场只为赢才用药；回报的 `final_boss_priced` 说明这次搜索按哪组价格，核对按它选，worker 不认识这个字段就拒绝。`--no-beam-portfolio` 让无药搜索每个束宽只跑一次，给用药搜索留出预算。两者同样进入续跑身份。求解器按毫秒预算搜索，**生成战斗时应单独运行并固定并发数**。局外类型不搜索，不受机器负载影响。
 
@@ -109,9 +105,9 @@ python -m main import-independent data/anchors/independent-training.jsonl.gz --o
 
 `export` 用 `--workers` 个进程（默认 16）读各份报告的样本，按报告文件名的顺序写出：样本文件是各份报告的 gzip 段依次相接，读起来是一条流。求解器打输的战斗不导出。
 
-局外生成版本为 `summary-anchor-samples-v3`，战斗为 `summary-battle-refresh-v1`。只重新导出不能补上缺失的公开内容或原生复验，生成规则变了要重跑受影响的类型。商店和宝箱的 `metadata.recovery` 保存库存／金币约束、顺序依据和独立复验方式，导入后保留在 `provenance.recovery`，不进入模型观察。
+局外生成版本为 `summary-anchor-samples-v3`，战斗为 `summary-battle-refresh-v1`。只重新导出不能补上缺失的公开内容或原生复验，生成规则变了要重跑受影响的类型。商店和宝箱的 `metadata.recovery` 保存库存／金币约束、顺序依据和独立复验方式，不是观察的一部分。
 
-控制分工（宝箱固定流程、单选事件）只改变训练过滤，现有完整候选足以判定，不要求重新生成锚点。`export` 跳过完全由控制器或单一合法动作构成的样本组，计入导出摘要的 `rows_without_decision`；组内有真正后续选择时，连同环境操作证据保留。导入时控制器步骤进 `environment_actions`；控制规则变了，对已导入的分片执行 `reindex` 更新计数（见 [env](env.md#控制分工)）。
+控制分工（宝箱固定流程、单选事件，见 [env](env.md#控制分工)）只决定哪些步骤算策略决策，样本保存了完整候选，规则变了不要求重新生成锚点。`export` 跳过完全由控制器或单一合法动作构成的样本组，计入导出摘要的 `rows_without_decision`；组内有真正后续选择时，连同环境操作证据保留。
 
 ## 必须用药的战斗
 
@@ -212,23 +208,15 @@ python3 -m spire_codex_data.map_ambiguity data/spire-codex --output data/anchors
 ## 测试
 
 ```bash
-python -m pytest main/tests/test_independent.py -q
 python3 -m pytest spire_codex_data/tests -q
 SPIRE_CODEX_DATA_NATIVE_TESTS=1 python3 -m pytest spire_codex_data/tests -q   # 需要已配置的引擎和求解器
 ```
 
 覆盖下载（分片与列表上限、失败记录、重试、续传、文档与列表行的一致性）、来源审计（mod、控制台、续局、非原版内容）、账本与状态规则、锚点规划与标签的歧义拒绝、商店的随机流位置、格位与顺序搜索、事件变量的核对、记录的选牌目标、留在奖励界面上的奖励、导出过滤、回放核对的取证方式、路线唯一性判定，以及原生锚点入口的契约（含商店库存的重抽、解锁状态的反推、事件的再生成和奖励界面）。
 
-## 导入
-
-`python -m main import-independent <independent-training.jsonl.gz> --output <目录>`（`main/demos/independent.py`）把一个样本组（一局的局外决策，或一场求解器战斗）转成一条监督“对局”，写成分片加索引（[data](data.md)）。控制器步骤移入 `environment_actions`；只含环境操作的组不参与训练。`--shard-samples` 控制分片大小（默认每片 2000 个决策步），`--workers` 是转换样本组的进程数（默认逻辑核数的一半）。导入没有任何样本时返回 2。
-
-导入后做 BC 起步的两段（命令见 [README](../../README.md#bc-起步)）：第一段拟合全部难度；第二段 `--ascension 10 --combat-from <按更大预算另求的 A10 战斗目录>`，局外样本仍是第一段数据里 A10 的那部分。
-
-
 ## 入场存档的战斗
 
-`entry_battles.py` 让求解器重打策略自己打过的战斗（[ADR 0001](../adr/0001-separate-combat-training.md) 的战斗示范）。来源是幕组采样记下的[入场存档](env.md#入场存档)（`iterate --fight-entries`，格式见 [play](play.md#幕组)）；打哪些战斗由一份 `selection.json` 给出：`fights` 每项带 `id`、入场存档的 `path`（相对于 selection 所在目录或它的某一级上级目录）、`character`、`seed`、`ascension`、`kind`、`act`、`floor`；`extra` 同样格式，只打、只汇总、不导出。幕组写的入场存档只有 `at`、`save`、`fight`，所属对局（角色、种子、难度）取 selection 这一行的。
+`entry_battles.py` 让求解器重打策略自己打过的战斗：作战斗示范，或作战斗评估集上的对照（`fight-eval` 读它的输出，见 [play](play.md#战斗评估集)）。来源是训练的整局轮记下的[入场存档](env.md#入场存档)（格式见 [play](play.md#整局轮)），或战斗评估集的 `saves/`；打哪些战斗由一份 `selection.json` 给出（战斗评估集的 `fights.json` 就是这个格式）：`fights` 每项带 `id`、入场存档的 `path`（相对于 selection 所在目录或它的某一级上级目录）、`character`、`seed`、`ascension`、`kind`、`act`、`floor`；`extra` 同样格式，只打、只汇总、不导出。整局轮写的入场存档只有 `at`、`save`、`fight`，所属对局（角色、种子、难度）取 selection 这一行的。
 
 - **进入**：两个原生进程都用 `resume_fight` 按存档进入（契约 `initialization=fight-resume-v1`），卡组、遗物与计数按存档原样恢复，不像锚点那样从字段重建。入场存档记的是进这个房间时的状态，重进时开战效果只发生一次，敌人的随机 HP 与开局手牌也与原战斗相同，求解器打的就是策略打过的那一场（见 [env](env.md#入场存档)）。引擎有 `RoomEntrySave` 之前写的入场存档记的是战斗第一个决策时的状态：重进会把开战对整局状态的效果再叠加一次（Blood Vial 多回血，Royal Poison 多扣 4 HP，Maw Bank、Seal of Gold 多改金币，Petrified Toad 多一瓶药，计数遗物多走一步），敌人的随机 HP 与开局手牌重抽；这类存档要用现在的引擎重新采集。
 - **求解与复验**：同 `battle` 锚点（`anchor.play_battle`）：一个进程里求解器打，另一个逐步重放。同一局（角色、种子）的几场战斗按幕、层顺序共用这两个进程，`--workers` 局同时进行（默认 16）。
@@ -239,15 +227,6 @@ SPIRE_CODEX_DATA_NATIVE_TESTS=1 python3 -m pytest spire_codex_data/tests -q   # 
 ```bash
 python -m spire_codex_data.entry_battles run --selection <selection.json> --output <目录>
 python -m spire_codex_data.entry_battles export --output <目录>     # independent-training.jsonl.gz
-python -m main import-independent <目录>/independent-training.jsonl.gz --output <数据目录>
 ```
 
 求解器按毫秒预算搜索，与 `anchor run` 一样要单独运行、固定并发数，不与采样或训练同时跑。
-
-### 逐轮的战斗示范
-
-BC 阶段每轮从这一轮幕组打过的战斗里挑一批交给求解器（[ADR 0001](../adr/0001-separate-combat-training.md)）。挑选在 `main/play/demo_picks.py`（[play](play.md#战斗示范的挑选)），求解与导入在 `main/demos/rounds.py`：
-
-- `solve_round(<轮目录>/demos)`：读挑选写下的 `selection.json`，以子进程跑 `entry_battles run`（`--workers`，默认 16）与 `export`，再用 `import_samples` 把导出导入成 `demos/imported/`，更新从这里读这一轮的战斗示范。求解器的报告、样本与导出在 `demos/solved/`。
-- 续跑：`imported/summary.json` 已在就直接沿用，不再求解；否则重跑两条命令（`entry_battles` 沿用已求完的局）。没导完的 `imported/` 删掉重导。
-- 返回数据目录、求解器的 `summary.json`，以及导入的组数、决策步数、宏动作数和隔离数。

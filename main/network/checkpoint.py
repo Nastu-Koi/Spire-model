@@ -143,7 +143,7 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False):
         raise ValueError("Unsupported checkpoint format")
     require_history_version(manifest.get("public_history_version"))
     if manifest.get("encoding_version") != ENCODING_VERSION and not allow_legacy_encoding:
-        raise ValueError("Checkpoint input encoding changed; use bootstrap --weights-only to start a new run")
+        raise ValueError("Checkpoint input encoding changed; load it with weights_only=True to start a new run from its weights")
     if manifest.get("rules") != rules.digest():
         raise ValueError("Checkpoint was trained with different rule text")
     if "ascension" not in manifest.get("training", {}):
@@ -177,13 +177,13 @@ def restore_training(path, optimizer, scheduler=None):
     if manifest.get("format") != 1 or "optimizer" not in manifest:
         raise ValueError("Checkpoint has no optimizer state")
     if manifest.get("training_version") != TRAINING_VERSION:
-        raise ValueError("Checkpoint optimizer/loss version changed; start with --weights-only")
+        raise ValueError("Checkpoint optimizer/loss version changed; load it with weights_only=True to start a new run from its weights")
     if manifest.get("encoding_version") != ENCODING_VERSION:
-        raise ValueError("Checkpoint input encoding changed; start with --weights-only")
+        raise ValueError("Checkpoint input encoding changed; load it with weights_only=True to start a new run from its weights")
     require_history_version(manifest.get("public_history_version"))
     runtime = torch.load(path / "runtime.pt", map_location="cpu", weights_only=True)
     if runtime.get("training") != manifest["training"]:
-        raise ValueError("Checkpoint training configuration conflicts with saved runtime; use --weights-only")
+        raise ValueError("Checkpoint training configuration conflicts with saved runtime; load it with weights_only=True to start a new run from its weights")
     restored = torch.load(path / manifest["optimizer"], map_location="cpu", weights_only=True)
     current = optimizer.param_groups
     hybrid = set(restored) == {"adamw", "muon"}
@@ -197,12 +197,12 @@ def restore_training(path, optimizer, scheduler=None):
         len(old["params"]) != len(new["params"]) or any(old.get(k) != new.get(k) for k in keys)
         for old, new in zip(groups, current)
     ):
-        raise ValueError("Optimizer configuration differs from checkpoint; use --weights-only")
+        raise ValueError("Optimizer configuration differs from checkpoint; load it with weights_only=True to start a new run from its weights")
     schedule = None
     if scheduler:
         # Validate the schedule before changing any optimizer or RNG state.
         if runtime["scheduler"] is None:
-            raise ValueError("Checkpoint has no schedule state; use --weights-only")
+            raise ValueError("Checkpoint has no schedule state; load it with weights_only=True to start a new run from its weights")
         schedule = dict(runtime["scheduler"])
         scheduler.check(schedule)
     # Delegate dtype/device restoration to the actual optimizer, including Muon.

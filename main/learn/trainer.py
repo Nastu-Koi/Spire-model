@@ -161,7 +161,7 @@ class Learner:
             learner.updates = progress.get("updates", 0)
         else:
             if "optimizer" not in manifest:
-                raise ValueError("Checkpoint has no optimizer state; use --weights-only")
+                raise ValueError("Checkpoint has no optimizer state; load it with weights_only=True to start a new run from its weights")
             progress = restore_training(checkpoint, learner.optimizer, learner.scheduler)
             learner.updates = progress.get("updates", 0)
         learner.checkpoint_metadata = {

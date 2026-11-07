@@ -6,9 +6,9 @@
 | --- | --- |
 | `model.py`、`attention.py` | `PolicyNetwork`：实体编码器、字段间注意力、局部程序编码器、带关系偏置的全局层、决策头；`GraphedStack` 把采样时的全局层按桶补齐后作 CUDA graph 重放；`EncoderTables` 与 `SharedEncoder.from_tables` 是采样时按内容存表的实体编码 |
 | `config.py` | profile 的 `model` 与 `training` 节（`ModelConfig`、`TrainConfig`），采样温度，一次运行的学习率（`LearningRates`）；`ModelConfig.backend` 是注意力实现（`sdpa` 默认，`reference` 供 `tiny()` 的 CPU 正确性检查），`TrainConfig.optimizer` 是 `muon_adamw`（默认）或全用 AdamW 的 `adamw` |
-| `optim.py` | Muon／AdamW 分组（`HybridOptimizer` 把两者合成一个优化器，`BatchedMuon`）、BC 学习率日程（预热、查找表衰减、收尾衰减） |
+| `optim.py` | Muon／AdamW 分组（`HybridOptimizer` 把两者合成一个优化器，`BatchedMuon`）、学习率日程（`BootstrapSchedule`：预热、查找表衰减、收尾衰减） |
 | `checkpoint.py` | 检查点保存、载入、版本检查、归档（`archive_checkpoint` 用硬链接发布不可变的快照）；`checkpoints_for`：由输出目录定检查点目录 |
-| `policy.py` | `SessionPolicy`（一个会话的策略与编码缓存）、`choose_batch`（多会话一批选择）、`Decisions`／`prepare_decisions`（采样进程把决策打包，带探索掩码 `explore` 与分叉名次 `rank`）、`replay_batch`／`prepare_replay`（把宏动作的决策步合成一批算对数概率） |
+| `policy.py` | `SessionPolicy`（一个会话的策略与编码缓存）、`choose_batch`（多会话一批选择，`Choice` 带所选候选、对数概率与采样分布 `log_probs`）、`Decisions`／`prepare_decisions`（采样进程把决策打包：批与合法槽位掩码）、`replay_batch`／`prepare_replay`（把宏动作的决策步合成一批算对数概率，带记下的采样分布作 KL 的参考） |
 
 ## 配置
 
@@ -45,9 +45,9 @@
 | 其余骨干参数 | AdamW | `1e-5`（两档相同） |
 | 头部 | AdamW | 20M `3e-5`，200M `1e-5`（fan-in 增至三倍） |
 
-- 日程：前 200 次更新线性预热（200M 为 1000），之后恒定；梯度裁剪 1.0；逻辑批 512 个宏动作，超出显存预算时拆成微批、梯度累加后更新一次。
-- 收尾衰减：`--decay-updates N` 从 `current` 严格续训，所有参数组在 N 次更新内线性降到 0 后停止（N 取已完成更新数的 10%–20%）。衰减长度记入调度状态，中断后只能以同一长度续接；衰减完的检查点不能再续训。
-- 一次运行的学习率可以单独给（`--learning-rates <json>`，`bootstrap` 与 `iterate` 都收；`network.config.LearningRates`）：四组 `muon`、`backbone`、`embedding`、`head` 的峰值，`embedding` 是查找表衰减结束后的值，有衰减时起点按原比例一起改，衰减的长度与比例不变。严格续训时优化器状态、更新计数与日程进度照旧恢复，只换学习率；保存的检查点 `training` 里写实际用的值，下次不给文件就沿用。带 `--config` 严格续训时，给了文件则 profile 里的学习率不参与一致性比较（用文件的），不给文件则 profile 的学习率必须与检查点一致；查找表衰减长度不算学习率，照旧要一致。`configs/learning-rates-grpo.json` 是幕组小步更新用的一组（BC 的十分之一）。不给文件时续训沿用衰减后的查找表 `1e-3` 和其余各组的 BC 学习率。
+- 日程：前 `bootstrap_warmup_updates` 次更新线性预热（20M 为 200，200M 与 450M 为 1000），之后恒定；梯度裁剪 1.0；逻辑批 512 个宏动作，超出显存预算时拆成微批、梯度累加后更新一次。续训接着检查点的日程进度，已过预热就不再预热。
+- 收尾衰减：日程可以让所有参数组在 N 次更新内线性降到 0，之后停止（`distill` 在留出 KL 不再下降时用它，N 取已做更新数的 `--decay-fraction`）。衰减长度记入调度状态，中断后只能以同一长度续接；衰减完的检查点不能再续训，只能载来打。
+- 一次运行的学习率可以单独给（`iterate --learning-rates <json>`；`network.config.LearningRates`）：四组 `muon`、`backbone`、`embedding`、`head` 的峰值，`embedding` 是查找表衰减结束后的值，有衰减时起点按原比例一起改，衰减的长度与比例不变。严格续训时优化器状态、更新计数与日程进度照旧恢复，只换学习率；保存的检查点 `training` 里写实际用的值，下次不给文件就沿用。带 `--config` 严格续训时，给了文件则 profile 里的学习率不参与一致性比较（用文件的），不给文件则 profile 的学习率必须与检查点一致；查找表衰减长度不算学习率，照旧要一致。`configs/learning-rates-grpo.json` 是迭代用的一组小学习率（20M profile 各组的十分之一），`learning-rates-grpo-x2.json` 是它的两倍。不给文件时沿用检查点的学习率。
 - 日志记各组实际学习率、裁剪前梯度范数分布与裁剪比例，每 100 次更新抽样各参数组的绝对与相对 L2 变化（embedding 的相对变化按整组范数，含本批未触及的行）。
 - Muon 用 `optim.BatchedMuon`：同形状矩阵的 Newton–Schulz 迭代堆成一次批量矩阵乘（PyTorch 的实现逐矩阵做，逐矩阵的核函数发射比 GPU 执行慢），动量与更新量逐矩阵与 `torch.optim.Muon` 相同、只差批量核函数的舍入，状态格式相同，两者的检查点互相可续。
 - Muon 在 PyTorch 实现里按矩阵形状调整更新量，最优值仍可能随宽度漂移，200M 的 Muon 学习率要单独确认。
@@ -56,22 +56,24 @@
 
 默认 BF16 autocast；实体编码器与决策头（query、key）在所有路径上用 FP32，对数概率与加权损失 FP32。原因：同一个决策的概率在采样时几个会话一批、不填充，训练时填充到桶；全局层在 BF16 下对相同输入逐位一致，但实体编码器的批小且大小不定，FP32 矩阵核在小批上末位不同、散射求和不保证累加顺序，这些差异进入 BF16 后被逐层放大。`encoder_precision=fp32` 可让整个编码不用 autocast。裁剪目标的比值用采样时记下的 `old_log_prob`，采样与重放之间的这种数值差异会进入比值。采样时实体与程序的编码取自编码表（[play](play.md#采样进程分工)），是在更早的另一批里算的，同属这类 FP32 跨批差异：v30 第三幕的离线对照里，表上取的与本批现算的编码差均值 1.4e-7，同一批决策的 greedy 一致率与对数概率差（99.2–99.9%、均值 1e-3）和把同一批拆成两半的差别相当。
 
-精度有两套写法：`bootstrap --precision` 取 `no`／`bf16`，是训练的混合精度；`evaluate --precision` 与 `iterate --eval-precision` 取 `bf16`／`fp32`，`fp32` 关掉全局层的 autocast，用于降低评估噪声（[play 已知的坑](play.md#已知的坑)）。
+精度有两套写法：profile 的 `precision` 取 `no`／`bf16`，是训练的混合精度，采样也按它；`evaluate` 与 `fight-eval` 的 `--precision` 取 `bf16`／`fp32`，`fp32` 关掉全局层的 autocast，用于降低评估噪声（[play 已知的坑](play.md#已知的坑)）。
 
 ## 检查点
 
-每轮在检查点目录里保存 `epoch-NNNNNN/` 并更新 `current/`（`--checkpoints`，默认 `checkpoints/` 加 `--output` 在 `runs/` 下的相对路径，输出不在 `runs/` 下时必须给出，也不能放进 `runs/`；`--output` 只有 `history.jsonl`、`updates.jsonl`、`status.json`）：`weights.pt`、`optimizer.pt`、`runtime.pt`（随机状态）、`manifest.json`（结构与训练配置、词表、规则文本摘要、编码／历史版本、`progress`：轮次、更新数、训练过的种子 `training_seeds`、留出计数、BC 的难度与 `--combat-from` 记录、迭代记录）。只存 `state_dict`，包结构变化不影响载入。
+一个检查点是一个目录：`weights.pt`、`optimizer.pt`、`runtime.pt`（随机状态、调度状态与训练配置）、`manifest.json`（格式、编码与公开历史版本、训练版本、结构与训练配置、词表、规则文本摘要、`progress`：策略版本、更新数、训练过的种子 `training_seeds`，以及写它的命令另记的东西：`iterate` 的轮号与这次更新的记录、`distill` 的轮号）。只存 `state_dict`，包结构变化不影响载入。保存先写进暂存目录再原子发布：已存在的目录不覆盖，只有 `current/` 原地交换（Linux 的 `renameat2`），读的一方总看到完整的一份；归档用硬链接（`archive_checkpoint`）。训练命令的检查点目录见 [learn 训练驱动](learn.md#训练驱动)与[蒸馏](learn.md#蒸馏)；输出目录只有运行记录。
 
-| 启动方式 | 行为 |
+载入（`load_model`）核对格式、公开历史版本、编码版本、规则文本摘要、训练配置里有 `ascension` 与结构版本，不符即拒绝；严格续训（`restore_training`）另核对训练版本（`bc-decay-v5`，覆盖损失尺度、优化器分组、控制步骤过滤和衰减）、`runtime.pt` 与 manifest 的训练配置一致、优化器分组与调度状态，一致才恢复。
+
+| 用法 | 行为 |
 | --- | --- |
-| `--checkpoint <检查点> --weights-only` | 只取兼容权重，用当前配置与全新优化器、随机状态和预热计数；新输出目录 |
-| `--checkpoint <检查点目录>/current` | 严格续训：恢复优化器、随机状态和调度进度，配置与训练版本必须一致 |
-| `--checkpoint <任意轮次检查点> --output <新目录>` | 从该轮严格续训到新目录（已有输出目录才要求从它自己检查点目录的 `current` 续；输出目录里还有旧布局的 `current/`、`epoch-*` 时报错，提示搬到哪里） |
-| `--checkpoint … --config <profile>` | 严格续训，只把采样温度换成 profile 里的；同时给 `--learning-rates` 时 profile 的学习率不比较 |
-| `--checkpoint …/current --decay-updates N --output <新目录>` | 收尾衰减 |
-| 任一方式加 `--max-updates N` | 做满 N 次更新就保存并停止（可停在一轮中途），用于按固定更新数比较设置 |
+| `iterate --checkpoint <检查点>` | 第一轮从该检查点严格续训（恢复优化器、随机状态和调度进度）；之后从这次运行自己的 `current/` 续 |
+| 加 `--config <profile>` | 只把采样温度换成 profile 里的，其余训练设置必须与检查点一致 |
+| 加 `--learning-rates <json>` | 换学习率，profile 的学习率不参与比较 |
+| `evaluate`、`fight-eval`、`distill` 的源 | 只载来打（`Learner.load(inference=True)`），不恢复训练状态；衰减完的检查点也能用 |
+| `play-steam` | 只载模型与词表（`load_model`） |
+| `distill` 的学生 | 检查点目录里最新的 `round-NNNN/` 严格续训，没有时按 profile 新建 |
 
-训练版本 `bc-decay-v5` 覆盖损失尺度、优化器分组、控制步骤过滤和衰减。检查点记结构版本，其它版本按版本报错；新训练从 `init` 开始。Ctrl+C 保留最后一个完整 epoch；只编辑 manifest 不能改已保存优化器的学习率（manifest 与 `runtime.pt` 不一致即拒绝），换学习率用 `--learning-rates`。
+检查点记结构版本，其它版本按版本报错。只编辑 manifest 不能改已保存优化器的学习率（manifest 与 `runtime.pt` 不一致即拒绝），换学习率用 `--learning-rates`。
 
 ## 已知的坑
 

@@ -8,7 +8,7 @@
 | `control.py`、`treasure_rule.py`、`crystal_rule.py` | 策略与控制器的分工、宝箱流程、水晶球规划器 |
 | `rewards.py` | 奖励账本：只在终局支付 ±1 |
 | `saves.py` | 续局存档（`continue_save`）、战斗重进命令、战斗边界与各场战斗的结局（`FightTracker`） |
-| `seeds.py` | `split_group`、`seed_group` 与留出划分的身份，评估种子的隔离检查；采样轮的种子与难度分配（由种子根与轮号派生：`round_seeds`、`round_ascensions`）与要避开的种子（`excluded_seeds`） |
+| `seeds.py` | 种子的分组键（`split_group`、`seed_group`），评估种子的隔离检查（`validate_evaluation_seeds`）；采样轮的种子与难度分配（由种子根与轮号派生：`round_seeds`、`round_ascensions`）与要避开的种子（`excluded_seeds`） |
 | `public_history.py` | 公开历史契约的版本与 unknown 记忆 |
 | `engine.py`、`dotnet_runtime.py` | 无头引擎进程（`CliEngine`）与 .NET 运行时选择 |
 | `runtime.py`、`processes.py` | 资源设置与可复现性清单；随父进程结束的子进程、结束进程组、归还空闲堆内存 |
@@ -24,21 +24,20 @@
 | 策略／控制器分工及索引 | `public-control-v1` |
 | 奖励 | `outcome-v1` |
 | 对局记录 | `spire-trajectory-v1`（`main/env/protocol.py`） |
-| 控制器规则 | 宝箱 `treasure-open-take-leave-v1`、水晶球 `crystal-public-geometry-v3`、单选事件 `single-event-without-usable-potion-v1`、领奖 `claim-free-rewards-v1` |
+| 控制器规则 | 宝箱 `treasure-open-take-leave-v1`、水晶球 `crystal-public-geometry-v3`、单选事件 `single-event-without-usable-potion-v1` |
 
 缺失旧历史时输入为 unknown，不补初始概率。旧版本采样的对局不能只改版本号后使用。
 
 ## 控制分工
 
-`control.py` 为运行、导入、索引和训练提供同一套判断：
+`control.py` 为运行、索引、训练和 `spire_codex_data` 的锚点生成提供同一套判断：
 
 - 普通宝箱（宝箱节点与问号房间里的）进入 `treasure` 阶段，统一执行 `treasure-open-take-leave-v1`：开箱 → 领取遗物 → 离开；出现多个可选遗物时报错，不擅自选第一个。遗物触发的选牌仍交给策略。
 - 事件仅有一个可用 `CHOOSE_EVENT_OPTION`、其余合法动作仅为 `DISCARD_POTION`（或没有药水动作）时自动执行该选项；有可用药水、第二个事件选项或其他实质动作时交给模型，锁定选项不算可用。
 - 水晶球：主模型选支付方案，规划器（`crystal-public-geometry-v3`）接管格子。第一次点击固定用 Big 工具点正中间 (5, 5)：开局没有任何碎片信息，搜索只会在空先验上打分；“第一次”由公开状态判定，即已揭示格子全部位于原生开局就已揭示的四角区域（每角 6 格），因为每次点击的中心必是未揭示格。之后每帧按已揭示格子、剩余点击和公开几何规则生成相容的矩形布局假设，按剩余预算做束搜索选格子和 Small／Big 工具；它不读真实布局或游戏随机数，近似搜索用独立随机源。开局候选缺失或棋盘预揭示更多格子时直接走搜索。支付和领奖照常训练，不加规划器评分奖励。
-- 商店仅离开＋丢药、战斗仅结束回合＋丢药仍是策略决策。
-- 领奖控制器（`free_reward`，规则 `claim-free-rewards-v1`）不属于上面的共用分工，只在 `evaluate --claim-rewards` 时启用：奖励界面上的金币、遗物和药水栏放得下的药水按这个顺序先领，选牌、删牌、成组奖励、放不下的药水和离开仍交给策略。示范按“这些奖励已在选牌前领取”重建，打开它让策略遇到的奖励界面与示范一致。
+- 商店仅离开＋丢药、战斗仅结束回合＋丢药仍是策略决策；领奖全部交给策略。
 
-控制器步骤不产生策略损失，作为 `environment_actions` 保留原始帧、动作与 actor。采样与训练只接受 `control_version=public-control-v1` 且宏动作里没有控制器步骤的轨迹。控制规则变了，示范不必重新生成：分片保存了完整候选，对旧分片执行 `reindex`（见 [data](data.md)）。
+控制器步骤不产生策略损失，作为 `environment_actions` 保留原始帧、动作与 actor。采样与训练只接受 `control_version=public-control-v1` 且宏动作里没有控制器步骤的轨迹。控制规则变了，旧的波的索引读不出，要用当前规则重采（见 [data](data.md)）。
 
 非战斗阶段的可取消选择不发布 `CANCEL`（`selection_cancel = "combat-or-dead-end-v1"`）；没有任何可选牌、无法完成时仍提供，避免死局。战斗中保持原生取消语义，因为 CombatSolver 在“计划不选任何牌”时依赖它。Steam 端用同一规则（`main.steam.cancel_offered`）。
 
@@ -48,19 +47,21 @@
 
 ## 入场存档
 
-记战况的段（`iterate` 的幕组都是）在每场不是事件引发的战斗的第一个决策（`events` 带 `encounter_started`）让引擎 `write_continue_save` 到临时文件再读回（`saves.continue_save`），见 [play](play.md#幕组) 的战况与入场存档。在房间里时引擎存的是进房前的状态（节点从已访问坐标里退回、房间清空；战斗中的存档见下段）；`anchor_state` 序列化的是已进房的状态，不能用。续打用一条命令 `resume_fight`（`saves.fight_resume_command(row)`：存档、遭遇、楼层、节点类型、是否第二 Boss），引擎加载后把节点记为已访问、标训练可用（契约 `initialization=fight-resume-v1`）并进入遭遇，回复就是战斗的第一个决策帧（`CliEngine.resume_fight`）。重进的战斗与原战斗开局相同：HP、最大 HP、金币、幕、楼层、卡组、遗物及其计数、药水、敌人和它们的随机 HP、开局手牌都一样，动作相同就逐帧相同，是重放；只有公开历史里“上一个节点有没有商店”在加载的对局里是未知。
+记战况的段（训练里每个循环最后一个局外轮的整局）在每场不是事件引发的战斗的第一个决策（`events` 带 `encounter_started`）让引擎 `write_continue_save` 到临时文件再读回（`saves.continue_save`），见 [play](play.md#整局轮) 的战况与入场存档。在房间里时引擎存的是进房前的状态（节点从已访问坐标里退回、房间清空；战斗中的存档见下段）；`anchor_state` 序列化的是已进房的状态，不能用。续打用一条命令 `resume_fight`（`saves.fight_resume_command(row)`：存档、遭遇、楼层、节点类型、是否第二 Boss），引擎加载后把节点记为已访问、标训练可用（契约 `initialization=fight-resume-v1`）并进入遭遇，回复就是战斗的第一个决策帧（`CliEngine.resume_fight`）。重进的战斗与原战斗开局相同：HP、最大 HP、金币、幕、楼层、卡组、遗物及其计数、药水、敌人和它们的随机 HP、开局手牌都一样，动作相同就逐帧相同，是重放；只有公开历史里“上一个节点有没有商店”在加载的对局里是未知。
 
 战斗进行中写的存档是进这个房间时的整局状态：`RoomEntrySave` 在 `RunManager.EnterRoom` 进战斗房间之前把整局序列化一份（游戏自己选图进房时也在进房之前存档，无头引擎不存），`write_continue_save` 在战斗进行中写这一份，再把节点退回。开战时对整局的改动（Blood Vial 与 Fake Blood Vial 第一回合回血、Royal Poison 扣血、Maw Bank 进房加金币、Petrified Toad 给药水、Ember Tea 与 Happy Flower 计数）和敌人 HP、洗牌所用的随机数都不在存档里，重进时各发生一次。加格挡、加能量、抽牌（Anchor、Lantern、Bag of Preparation 等）只作用于本场战斗，存档里本来就没有，每次进入各生效一次。战斗结束之后（奖励、战后选图）、其它房间、以及不经过 `EnterRoom` 的事件引发的战斗里，写的仍是当时的状态。序列化不消耗随机数、不改状态，每场战斗不到 1 ms。
 
-幕开头存档写在第 0 层的选图决策，用 `resume_save` 续打（`CliEngine.resume`），见 [play](play.md#幕组)。
+第 0 层的选图决策上写的续局存档用 `resume_save` 续打（`CliEngine.resume`，`RolloutRunner.run(until_act=)` 在那里停下并交回存档）：引擎在地图房间直接序列化，`resume_save` 在 `load_save` 之上同步玩家状态、标训练可用（契约 `initialization=act-resume-v1`）、不加节点。主线不用它。房间之后的选图处写的存档，续出来是回到上一个地图节点、要重进刚打完的房间，不能拿来续打。
 
-`FightTracker` 按引擎随帧发来的 `encounter_started`／`encounter_completed` 划出战斗：一场战斗从开始事件起，到胜利事件之后的第一个决策或对局结束为止。它同时记每场的种类（普通、精英、Boss）和对策略而言的结局：胜、负（对局在战斗中以失败结束），或未完（被超时、引擎错误截断或段停在切点）；`tally` 是对局记录与评估报告里的 `fights`。
+`FightTracker` 按引擎随帧发来的 `encounter_started`／`encounter_completed` 划出战斗：一场战斗从开始事件起，到胜利事件之后的第一个决策或对局结束为止。它同时记每场的种类（普通、精英、Boss）和对策略而言的结局：胜、负（对局在战斗中以失败结束，含单场决策上限截断的战斗），或未完（被超时、引擎错误截断或段在战斗中停下）；`tally` 是对局记录与评估报告里的 `fights`。
 
 ## 种子与划分
 
-`split_group(seed)`：原始 seed 去首尾空格、转大写、O/I 归一为 0/1 后取 SHA-256。`seed_group(run)` 是统一分组键：索引行带 `split_group` 时直接用；独立监督样本的 `seed` 已是这个摘要，不再哈希；其余对局按原始 seed 计算。划分版本 `seed-group-v1`。
+`split_group(seed)`：原始 seed 去首尾空格、转大写、O/I 归一为 0/1 后取 SHA-256。`seed_group(run)` 是统一分组键：索引行带 `split_group` 时直接用；独立监督样本的 `seed` 已是这个摘要，不再哈希；其余对局按原始 seed 计算。
 
-`validate_evaluation_seeds` 要求五个角色各有一组不重复的评估种子，并与检查点的训练种子不相交：采样对局按原始 seed 记、独立监督样本按分组摘要记，所以训练种子按原样和取 `split_group` 之后两种形式都比对。
+`validate_evaluation_seeds` 要求评估列出的角色（五个，或只训部分角色时的那几个）各有一组种子，跨角色不重复，并与检查点的训练种子不相交：采样对局按原始 seed 记、旧检查点里独立监督样本按分组摘要记，所以训练种子按原样和取 `split_group` 之后两种形式都比对。
+
+`round_seeds(根, 轮, 每角色数, 避开的种子, characters)`：每个种子是 `<根>:<轮>:<角色>:<序号>` 的 SHA-256 前 16 位十六进制（大写），按原样、按游戏读法（`canonical`：O 作 0、I 作 1）和按 `split_group` 避开 `excluded_seeds` 给出的种子（种子文件里的与检查点记下的训练种子）。同一个根与轮号总是给出同一组，一个角色的种子与同时要了哪些角色无关。`round_ascensions` 让每个角色的种子从一个按（根，轮，角色）定的起点轮流取 [最低, 最高] 里的各级难度（训练驱动给的最低与最高相同）。
 
 ## 资源设置
 
@@ -76,7 +77,7 @@
 
 引擎进程默认关掉 .NET 运行时按剖析重新编译与后台垃圾回收（`engine.RUNTIME_SETTINGS`：`DOTNET_TieredPGO=0`、`DOTNET_gcConcurrent=0`）。一轮的引擎占满整机核心时，运行时自己的这部分工作也在和对局抢 CPU；关掉后每步引擎 CPU 少约五分之一，同一存档、同一串选择下到达的公开状态逐帧相同。进程环境里显式设的值优先。
 
-`CliEngine.reseed(seed)`（引擎命令 `reseed`，`RunSimulator.Reseed.cs`）在当前决策上[重新播种](../../CONTEXT.md)：局的 12 个随机流与每个玩家的 3 个，各换成以 `seed` 与流名新建的 `Rng` 的状态，就地载入（游戏自己持有的生成器引用不变），计数与种子字符串不变；公开状态与正在作答的帧不变。各幕预先排好的遭遇与事件、Boss、地图、共享遗物袋，以及遗物自己持有的生成器不动。同一种子播两次之后逐帧相同；不播种时引擎行为与没有这条命令时相同。原先只有局外对照的多未来用它，局外对照删除后（[trials 43](../trials/43-prune-iterate-options.md)）训练代码不再调用，引擎命令与 `CliEngine.reseed` 保留。
+`CliEngine.reseed(seed)`（引擎命令 `reseed`，`RunSimulator.Reseed.cs`）在当前决策上[重新播种](../../CONTEXT.md)：局的 12 个随机流与每个玩家的 3 个，各换成以 `seed` 与流名新建的 `Rng` 的状态，就地载入（游戏自己持有的生成器引用不变），计数与种子字符串不变；公开状态与正在作答的帧不变。各幕预先排好的遭遇与事件、Boss、地图、共享遗物袋，以及遗物自己持有的生成器不动。同一种子播两次之后逐帧相同；不播种时引擎行为与没有这条命令时相同。训练代码不调用它，引擎命令与 `CliEngine.reseed` 保留作探针用（用过它的做法见 [trials 43](../trials/43-prune-iterate-options.md)）。
 
 引擎的回复（每帧几十 KB）与发给它的命令用 orjson 解析、写出：引擎（System.Text.Json）写的数都在 64 位有符号或无符号整数以内（存档里有接近 2^64 的无符号数），也不写 NaN，orjson 读出的值与标准库相同。
 
@@ -88,7 +89,7 @@
 - 牌位只从公开的置顶／置底操作维护；随机插入和洗牌使位置失效；原生插入的 index 从不作为知识来源。`AsyncLocal` 携带原生 Add／Shuffle 调用的公开位置语义，随异步续延流动。已知牌位通过 memory 的卡牌引用及 `known_draw_before` 关系表达。
 - 药水在原生 Roll 生成奖励时更新累计值；强制掉落不改累计，跨幕不重置。问号房间跨幕重置，按 0.111.0 的累计顺序与相关遗物、事件规则计算。商店 blacklist 取决于上一地图点，输入分别提供允许／禁止商店的条件分布。
 - `Capture` 只输出公开历史及当前对象的引用；Steam Mod 快照里的实例 ID 由 Python 控制端映射成当前帧的实体引用。读旧摘要不读取存档 odds。
-- 快照（`NativeHistory.Snapshot`／`Restore`，`OddsHistory.Snapshot`／`Restore`）：`write_continue_save` 的回复带 `public_history`，记掉药累计值、问号房间各项累计值与所在幕、新手局计数、上一个点是否商店，未知的为 null。`main/env/saves.py` 把它放进存档的 `spire_public_history` 键，随存档走（幕边界存档、战斗入场存档、药价取点及其分支）；`resume_save`、`resume_fight` 前由 `resume_fields` 取出、作为命令的 `public_history` 交回，引擎在加载之后装上，代替 unknown。装回的是写存档那一局观察到的公开历史，不是存档里的 odds；幕不一致或版本不符时报错。战斗内的历史（上一回合意图、已知牌位）不进快照：入场存档在进房之前，开战时它们本来就是空的。
+- 快照（`NativeHistory.Snapshot`／`Restore`，`OddsHistory.Snapshot`／`Restore`）：`write_continue_save` 的回复带 `public_history`，记掉药累计值、问号房间各项累计值与所在幕、新手局计数、上一个点是否商店，未知的为 null。`main/env/saves.py` 把它放进存档的 `spire_public_history` 键，随存档走（第 0 层选图处的存档、战斗入场存档）；`resume_save`、`resume_fight` 前由 `resume_fields` 取出、作为命令的 `public_history` 交回，引擎在加载之后装上，代替 unknown。装回的是写存档那一局观察到的公开历史，不是存档里的 odds；幕不一致或版本不符时报错。战斗内的历史（上一回合意图、已知牌位）不进快照：入场存档在进房之前，开战时它们本来就是空的。
 
 测试：
 

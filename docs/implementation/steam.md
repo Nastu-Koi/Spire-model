@@ -1,6 +1,6 @@
 # steam：接管 Mod 与实机接管
 
-`steam_takeover/` 是让模型接管 Steam 游戏的 Mod（游戏内 Mod ID `SpireTakeover`，显示名“模型接管 / Spire Takeover”），`main/steam/` 是 Python 控制端（`__init__.py` 控制循环与拼帧，`snapshot.py` 把 Mod 的快照转成模型看到的公开状态）。Mod 适配 Slay the Spire 2 **0.111.0、单人对局**，接管不限难度（训练仍是 A0–A10）。设置与桥接写在 `user://spire_takeover`。
+`steam_takeover/` 是让模型接管 Steam 游戏的 Mod（游戏内 Mod ID `SpireTakeover`，显示名“模型接管 / Spire Takeover”），`main/steam/` 是 Python 控制端（`__init__.py` 控制循环与拼帧，`snapshot.py` 把 Mod 的快照转成模型看到的公开状态）。Mod 适配 Slay the Spire 2 **0.111.0、单人对局**，接管不限难度（训练按 `iterate --ascension`，主线 A9）。设置与桥接写在 `user://spire_takeover`。
 
 | 文件（`steam_takeover/SpireTakeover/`） | 内容 |
 | --- | --- |
