@@ -406,6 +406,8 @@ def human_table(humans, rows):
         act, kind = named(key)
         alive = [x for x in g if not x["died"]]
         d = [x["model"] - x["human"] for x in alive]
-        out.append(f"| {act} | {HUMAN_NAMES.get(kind, kind)} | {100 * mean(x['died'] for x in g):.0f}% | {len(alive)} | "
-                   f"{mean(x['human'] for x in alive):.1f} | {mean(x['model'] for x in alive):.1f} | {mean(d):+.1f} ± {se(d):.1f} |")
+        died = f"| {act} | {HUMAN_NAMES.get(kind, kind)} | {100 * mean(x['died'] for x in g):.0f}% | {len(alive)} | "
+        # A cell whose every fight the policy died in has nothing to set against the humans.
+        out.append(died + (f"{mean(x['human'] for x in alive):.1f} | {mean(x['model'] for x in alive):.1f} | "
+                           f"{mean(d):+.1f} ± {se(d):.1f} |" if alive else "— | — | — |"))
     return "\n".join(out) + "\n"

@@ -15,7 +15,7 @@ from main.cli import parser
 from main.env.protocol import CHARACTERS
 from main.env.seeds import excluded_seeds, round_seeds
 from main.learn.costs import FIXED
-from main.learn.fight_report import behavior as behavior_table, gap, paired_plays, priced, report, summary, text
+from main.learn.fight_report import behavior as behavior_table, gap, human_table, paired_plays, priced, report, summary, text
 from main.network.policy import SessionPolicy, choose_batch
 from main.play.fight_eval import (MANIFEST, SAVES, SEEDS, behavior, build_set, draw, jobs, load_set,
                                   opening_selection, play_set, read_rows, score_danger, solver_rows)
@@ -576,3 +576,19 @@ def test_the_commands_draw_a_set_play_it_and_report_it_again(tmp_path, monkeypat
                                              hp_lost_difference_error=0.0, potions_difference=0.0,
                                              potions_difference_error=0.0)
     assert compared["second"]["all"]["finished"] == 15
+
+
+def test_the_human_table_shows_a_cell_whose_every_fight_the_policy_died_in(tmp_path):
+    """The table of the fights the policy lived through has no means where it lived through none."""
+    humans = tmp_path / "human.json"
+    humans.write_text(json.dumps(dict(fights={
+        "a": dict(cell="1:boss", entry_hp=50, human_exit_hp=40, human_damage=12),
+        "b": dict(cell="1:normal", entry_hp=60, human_exit_hp=55, human_damage=5)})))
+    record = dict(entry_hp=50, exit_hp=0, last_hp=3, died=True, potions_used=[])
+    lived = dict(entry_hp=60, exit_hp=50, last_hp=50, died=False, potions_used=["POTION.FIRE_POTION"])
+    rows = [dict(id="a", character="Regent", status="complete", record=record),
+            dict(id="b", character="Regent", status="complete", record=lived)]
+    table = human_table(humans, rows)
+    boss = next(line for line in table.splitlines()[::-1] if line.startswith("| 1 | Boss"))
+    assert "100%" in boss and "| 0 |" in boss
+    assert any(line.startswith("| 1 | 普通") and "+5.0" in line for line in table.splitlines())
