@@ -236,6 +236,7 @@ class Learner:
         weights = 0.0
         accuracy_correct = accuracy_decisions = 0
         samples_seen = 0
+        unrun = 0  # samples of the batches left unpacked (`loader.pack`): no loss, no gradient
         grad_norms = []
         gradient_clipped = 0
         update_stats = defaultdict(lambda: {"samples": 0, "delta_l2_sum": 0.0,
@@ -306,6 +307,12 @@ class Learner:
             logical_items = []
             logical_accuracy = []
             for micro, prepared in logical:
+                if prepared is None:
+                    # Members of the batch whose loss is 0 with no gradient (`loader.pack`):
+                    # the step's gradient is the same without running them.
+                    unrun += len(micro)
+                    samples_seen += len(micro)
+                    continue
                 # Read from the host's copy, before the pass moves it to the GPU.
                 shape = shapes[micro[0].source or "unknown"]
                 for index, value in enumerate(_shape(prepared)):
@@ -326,6 +333,15 @@ class Learner:
                 logical_rows.append(rows.detach())
                 logical_items.extend(micro)
             samples_seen += len(logical_items)
+            if not logical_rows:
+                # Every sample of the step was left unrun: its gradient is zero, and the
+                # optimizer steps on it as it would have.
+                for parameter in self.model.parameters():
+                    if parameter.requires_grad:
+                        parameter.grad = torch.zeros_like(parameter)
+                device = self.model.device
+                logical_rows.append(torch.zeros((0, 2), device=device))
+                logical_accuracy.append(torch.zeros(2, dtype=torch.long, device=device))
             # The step before has finished on the GPU by now: account it while this
             # one's backward runs, before the update counter moves on.
             while pending:
@@ -374,6 +390,7 @@ class Learner:
         total_metrics["updates"] = self.updates
         # The macro-actions the loader delivered to this pass.
         total_metrics["samples"] = samples_seen
+        total_metrics["unrun"] = unrun
         total_metrics["weight"] = weights
         total_metrics["wait_seconds"] = waited_seconds
         total_metrics["duration_seconds"] = duration_seconds

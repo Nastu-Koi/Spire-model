@@ -54,9 +54,16 @@ from main.network.policy import prepare_replay
 from main.env.processes import end, end_with
 from main.encoding.representation import observation
 
-def pack(logical, start, vocabulary, config):
-    """The parts of one logical batch, each as (positions of its samples, Replay)."""
+def pack(logical, start, vocabulary, config, skip=None):
+    """The parts of one logical batch, each as (positions of its samples, Replay). The samples
+    whose (run, index) is in `skip` are not packed: they come last as one part without a
+    Replay, still members of the batch (`trainer.Learner.fit` passes over them)."""
     seen = {}
+    if skip:
+        dropped = [item for item in logical if (item.run_id, item.index) in skip]
+        kept = [item for item in logical if (item.run_id, item.index) not in skip]
+    else:
+        dropped, kept = [], logical
 
     def observe(frame):
         # Lengths and tensors come from the same parse of a frame.
@@ -65,10 +72,10 @@ def pack(logical, start, vocabulary, config):
         return seen[id(frame)]
 
     position = {id(item): start + index for index, item in enumerate(logical)}
-    for item in logical:
+    for item in kept:
         if item._lengths is None:
             item._lengths = sample_lengths(item, observe)
-    return [
+    parts = [
         (
             [position[id(item)] for item in micro],
             prepare_replay(
@@ -78,13 +85,16 @@ def pack(logical, start, vocabulary, config):
                 observe=observe,
             ),
         )
-        for micro in microbatches(logical, config)
+        for micro in microbatches(kept, config)
     ]
+    if dropped:
+        parts.append(([position[id(item)] for item in dropped], None))
+    return parts
 
 
 class _Logicals(Dataset):
-    def __init__(self, items, vocabulary, config):
-        self.items, self.vocabulary, self.config = items, vocabulary, config
+    def __init__(self, items, vocabulary, config, skip=None):
+        self.items, self.vocabulary, self.config, self.skip = items, vocabulary, config, skip
 
     def __len__(self):
         return -(-len(self.items) // self.config.logical_batch_size)
@@ -92,7 +102,7 @@ class _Logicals(Dataset):
     def __getitem__(self, index):
         start = index * self.config.logical_batch_size
         logical = self.items[start : start + self.config.logical_batch_size]
-        return pack(logical, start, self.vocabulary, self.config)
+        return pack(logical, start, self.vocabulary, self.config, self.skip)
 
 
 def _share_by_name():
@@ -228,12 +238,18 @@ def _stream(dataset, workers, release=False, report=None):
             gc.unfreeze()
 
 
-def batches(items, vocabulary, config):
-    """The logical batches of `items`, in order: each a list of (samples, Replay), one
-    entry per part the budgets split it into."""
-    for parts in _stream(_Logicals(items, vocabulary, config), config.loader_workers, release=True):
-        for _, prepared in parts:
+def _report(vocabulary, parts):
+    for _, prepared in parts:
+        if prepared is not None:
             vocabulary.report(prepared.batch.unregistered)
+
+
+def batches(items, vocabulary, config, skip=None):
+    """The logical batches of `items`, in order: each a list of (samples, Replay), one
+    entry per part the budgets split it into; the samples `skip` names in a last entry
+    without a Replay (`pack`)."""
+    for parts in _stream(_Logicals(items, vocabulary, config, skip), config.loader_workers, release=True):
+        _report(vocabulary, parts)
         yield [([items[index] for index in positions], prepared) for positions, prepared in parts]
 
 
@@ -254,7 +270,7 @@ def _send(connection, message):
 FEEDER_NICE = 5
 
 
-def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, seed):
+def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None):
     """Feeder process: the packed logical batches of its windows, then its number,
     written to its own pipe. It holds no thread when it forks its workers; what it
     sent stays mapped for the trainer by the shared files' own reference counts."""
@@ -283,7 +299,7 @@ def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, see
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
             carry, items = items[boundary:], items[:boundary]
-            for parts in _stream(_Logicals(items, vocabulary, config), config.loader_workers,
+            for parts in _stream(_Logicals(items, vocabulary, config, skip), config.loader_workers,
                                  report=lambda pids: connection.send(("packers", pids))):
                 # What the trainer reads of a sample fits in a few fields; its frames stay here.
                 connection.send(("batch", [
@@ -337,12 +353,14 @@ def _feeders():
     return context
 
 
-def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None):
+def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, skip=None):
     """The logical batches of sharded runs, as `batches` yields them, with samples that
     carry no frames. `window_shards` shards are in memory at a time. With workers
     they are split between `loader_feeders` feeders: the samples of a feeder's shards
     are shuffled together when `shuffle`, and the batches of the feeders interleave.
-    Sample weights are the whole data set's (`RunShards.weights`), not the window's."""
+    Sample weights are the whole data set's (`RunShards.weights`), not the window's.
+    The samples whose (run, index) is in `skip` stay in their batches without being packed
+    (`pack`): what a pass sees of them is that they were there."""
     if type(window_shards) is not int or window_shards < 1:
         raise ValueError("Window shard count must be positive")
     weights = shards.weights if weights is None else weights
@@ -354,8 +372,8 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None):
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
             carry, items = items[boundary:], items[:boundary]
-            yield from batches(items, vocabulary, config)
-        yield from batches(carry, vocabulary, config)
+            yield from batches(items, vocabulary, config, skip)
+        yield from batches(carry, vocabulary, config, skip)
         return
     _share_by_name()
     _release_shared()
@@ -374,7 +392,7 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None):
             receiver, sender = context.Pipe(duplex=False)
             process = context.Process(target=_feed, args=(
                 sender, shards, (index, windows[index::count]), weights, vocabulary, config,
-                shuffle, random.getrandbits(64)))
+                shuffle, random.getrandbits(64), skip))
             process.start()
             sender.close()
             feeders.append(process)
@@ -407,13 +425,12 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None):
                 if kind == "packers":
                     producers.update(value)
                     continue
-                for _, prepared in value:
-                    vocabulary.report(prepared.batch.unregistered)
+                _report(vocabulary, value)
                 yield value
         remainder = [item for index in sorted(tails) for item in tails[index]]
         # Pack this bounded remainder locally, then keep the same sample-summary
         # contract as complete batches from the feeders.
-        for logical in batches(remainder, vocabulary, replace(config, loader_workers=0)):
+        for logical in batches(remainder, vocabulary, replace(config, loader_workers=0), skip):
             yield [([replace(item, macro=None, _lengths=None) for item in items], prepared)
                    for items, prepared in logical]
     finally:

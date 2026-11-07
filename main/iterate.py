@@ -679,7 +679,8 @@ class Driver:
         done = metrics["groups"]
         batches_made = max(part["batches"] for part in done["waves"].values())
         result = dict(policy=str(archived), policy_version=learner.policy_version, updates=learner.updates,
-                      pass_updates=-(-batches_made // done["accumulate"]), decisions=done["decisions"], loss=metrics["loss"],
+                      pass_updates=-(-batches_made // done["accumulate"]), decisions=done["decisions"],
+                      unrun=metrics.get("unrun", 0), loss=metrics["loss"],
                       accuracy=metrics["accuracy"], entropy=metrics.get("entropy"), seen=done["seen"],
                       grad_norm=metrics.get("grad_norm"), seconds=round(time.monotonic() - started, 1))
         self.fight_policy.mkdir(parents=True, exist_ok=True)

@@ -153,10 +153,12 @@ class Joint:
                     batches.close()
 
 
-def batches(learner, shards, weights, size, window, feeders):
-    """A stream of logical batches of `size` samples of `shards`, begun anew each call."""
+def batches(learner, shards, weights, size, window, feeders, skip=None):
+    """A stream of logical batches of `size` samples of `shards`, begun anew each call; the
+    samples `skip` names are in their batches unpacked (`loader.pack`)."""
     part = replace(learner.config, logical_batch_size=size, loader_feeders=feeders)
-    return lambda: stream(shards, learner.vocabulary, part, window_shards=window, shuffle=True, weights=weights)
+    return lambda: stream(shards, learner.vocabulary, part, window_shards=window, shuffle=True, weights=weights,
+                          skip=skip)
 
 
 def priced(directory):

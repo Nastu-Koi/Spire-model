@@ -38,7 +38,7 @@
 `Learner.fit(logicals, total=, objective=, accumulate=)` 对调用方给的逻辑批走一遍：`objective(learner, prepared, micro)` 返回这一微批每个宏动作的损失、温度 1 下的熵和正确率计数（裁剪目标 `clipped.Clipped`、蒸馏的 `distill.Distill`）；不给时是每个宏动作在温度 1 下的 NLL。训练器按样本权重求和、按 `total / (B·k)` 缩放（`total` 是数据集的宏动作数，k 为 `accumulate`，默认 1），所以不满的最后一批与拆成微批都不改变一次更新；每 k 个逻辑批的梯度累加后走一步、裁剪梯度。正确率是更新前同一次前向里合法动作 Top-1 与所选动作一致的决策数除以有选择的决策数，不用样本权重。每次 `fit` 后 `policy_version` 加 1。
 
 - **主机不等 GPU**：训练线程发射核函数、GPU 执行，两者只有在主机不同步时才重叠，所以一步里不做同步：批张量先钉住再异步拷（`encoding.batch._move`、`given`），裁剪目标的统计留在设备上累加（`Clipped.flush`／`means`），一步的逐样本行、正确率、梯度范数与统计打成一条异步拷进钉住内存（`trainer._Readback`），在下一步的反向发射之后才读回并记入 `updates.jsonl`。后果：非有限梯度晚一步才被发现，这一遍更新失败，磁盘上的策略仍是上一份归档，续跑重做这一遍。在一步里加代码时注意这几种写法会让主机等 GPU：从可分页内存拷到设备、从 Python 列表建设备张量、把设备上的数转成 Python 数。
-- `Learner.load(检查点, 设备, training=, rates=, inference=)`：`inference` 只载来打（评估、蒸馏源），不恢复训练状态；否则严格续训（优化器、随机状态、日程）。`training` 是 profile 的训练设置，只换采样温度，其余必须与检查点一致（给了 `rates` 时学习率不比较）；`rates`（`LearningRates`）换掉检查点的学习率，优化器状态与日程进度照旧（见 [network](network.md#检查点)）。
+- `Learner.load(检查点, 设备, training=, rates=, inference=)`：`inference` 只载来打（评估、蒸馏源），不恢复训练状态；否则严格续训（优化器、随机状态、日程）。`training` 是 profile 的训练设置，只换采样温度与容量设置（批怎么切、怎么打包），其余必须与检查点一致（给了 `rates` 时学习率不比较）；`rates`（`LearningRates`）换掉检查点的学习率，优化器状态与日程进度照旧（见 [network](network.md#检查点)）。
 
 ## 价值网络与 GAE
 
@@ -85,6 +85,7 @@ L = −min(r·A, clip(r, 1 − ε, 1 + ε)·A) + κ·KL
 
 - **优化温度化的策略**。宏动作按它记下的温度 T（`Sample.temperature`）从 π_T 抽出；r = π_θ,T(a) / π_old,T(a)，π_old,T(a) 是采样时记的 `old_log_prob`。宏动作的比值按整个宏动作算（各步之和）；宏动作几乎都只有一个决策。对数比值先截在 ±20，防止溢出。缺温度、对数概率或优势的样本报错。
 - **裁剪**。比值在优势推的方向上越过 1 ± ε 后不再推；`clip_fraction` 是裁剪项起作用（A ≠ 0）的比例。A = 0 的宏动作没有策略梯度。
+- **κ = 0 时 A = 0 的宏动作不跑**。它的损失恒为零、没有梯度：`group_update` 把各波 A = 0 的（局，序号）交给加载器（`skip`），打包时这些样本仍在原来的逻辑批里、不建 Replay（`loader.pack` 把它们作为最后一份、Replay 为 None），训练器跳过它们的前向与反传、计入 `unrun`（`Learner.fit`）。逻辑批的成员、每步的样本与权重、损失尺度都不变，每一步的梯度只差求和顺序（`test_without_a_kl_the_zero_advantage_samples_stay_in_their_batches_unrun_and_change_nothing`）。不跑的样本不进这一遍的损失、熵、正确率与 `Clipped` 的统计（`seen.zero_share` 因此为 0；各波的 `<波>_zero_share` 仍按全部样本算）。战斗轮约 24–30% 的决策 A = 0（全组选了同一动作的分叉树前缀为主）。
 - **KL**。宏动作内各决策在合法动作上的 KL(π_θ,T ‖ π_ref,T) 之和，精确计算。`Reference.recorded()`：参考就是采这一轮的策略，`prepare_replay` 把各步记下的 `log_probs` 按槽位排成 `Replay.reference`（非合法槽位 −inf），`Clipped` 拿它当 π_ref,T，不载参考模型、不做参考前向；记下的分布与 `old_log_prob` 出自同一次采样前向，与训练端现算的差是跨批噪声。`Reference.load(检查点)` 载入一份冻结的策略，同批前向一次、不求导，词表必须与当前策略相同。κ = 0 时不跑参考、KL 记 0。
 - **驱动怎么用**：局外轮 κ = `--kl`（默认 0.1），轮的 summary 说每段都记了分布（`distributions`）且策略摘要等于采样时的（`policy_digest`）时用 `recorded()`，否则载入 `current/`（没有时是起点检查点）作参考，更新记录的 `reference_recorded` 说是哪一种。战斗轮 κ = 0（`iterate.FIGHT_KL`）。
 - **比值按优势的符号记**。`ratio_mean` 把所有样本混在一起，一个比值到 e^20 的样本就能把均值抬到上万。`Clipped` 另按 A < 0 与 A > 0 分记条数（`ratio_samples_<类>`）、比值超过 `OVER`（10）的条数（`ratio_over_<类>`）和最大比值（`ratio_max_<类>`，没有这类样本时为 null）；最大值跨微批取最大、不求和（`clipped.MAXIMA`、`combine`）。只有 A < 0 的样本，比值越大推得越重：r·A 比裁剪项小，min 取它。
@@ -170,7 +171,7 @@ L = −min(r·A, clip(r, 1 − ε, 1 + ε)·A) + κ·KL
 | `update` | 局外 | 一遍[裁剪目标](#裁剪目标)，κ = `kl` | 检查点目录的 `current/`、`iteration-NNNN/` |
 | `value` | 局外 | 价值网络在这一轮上拟合一遍并保存 | `value/current.pt` |
 | `fight_advantages` | 战斗 | [战斗组的优势](#战斗组的优势)，价格 `iterate.PRICES` | `fight-groups/advantages.json.gz` |
-| `fight_update` | 战斗 | 一遍裁剪目标，κ = 0（不跑参考）；批的 `token_budget` 取 `FIGHT_TOKEN_BUDGET` 与 profile 的较小者 | 检查点目录的 `current/`、`fights/iteration-NNNN/` |
+| `fight_update` | 战斗 | 一遍裁剪目标，κ = 0（不跑参考，A = 0 的决策不跑，记 `unrun`）；批的 `token_budget` 取 `FIGHT_TOKEN_BUDGET` 与 profile 的较小者 | 检查点目录的 `current/`、`fights/iteration-NNNN/` |
 | `cleanup` | 局外、战斗 | 见下 | 记下释放的空间 |
 
 - 预训练轮之后的第一轮开始前要有 `value/current.pt`，否则报错并提示先跑 `value-pretrain`（`open_values`）。驱动不看预训练是否过了门槛。

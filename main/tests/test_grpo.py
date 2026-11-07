@@ -136,3 +136,52 @@ def test_the_ratios_are_tallied_by_the_sign_of_the_advantage_with_their_largest(
     # A zero advantage is neither; nothing seen, no largest.
     assert sum(seen[f"ratio_samples_{kind}"] for kind in ("negative", "positive")) == 4 * count
     assert Clipped.means(None, 0)["ratio_max_negative"] is None
+
+
+def test_without_a_kl_the_zero_advantage_samples_stay_in_their_batches_unrun_and_change_nothing():
+    """A decision whose advantage is 0 has no loss and no gradient when there is no KL: a
+    pass leaves it unpacked and unrun (`loader.pack`), and every step's gradient is the one
+    of a pass that runs it."""
+    from main.learn.loader import batches
+    from main.learn.trainer import Learner
+    from main.network.config import TrainConfig
+
+    runs = [demonstration("Ironclad", f"unrun-{i}", 4 + i, 2) for i in range(3)]
+    config = ModelConfig.tiny()
+    vocabulary = vocabulary_for(runs, config)
+    items = samples(runs)
+    torch.manual_seed(3)
+    start = PolicyNetwork(config)
+    prepared = prepare_replay(vocabulary, [item.macro["steps"] for item in items])
+    with torch.no_grad():
+        drawn = start.replay(prepared, temperatures=[0.5] * len(items))[0]
+    items = [replace(item, temperature=0.5, old_log_prob=float(log_prob),
+                     advantage=(0.0, 0.7, -0.4)[index % 3]) for index, (item, log_prob) in enumerate(zip(items, drawn))]
+    unrun = frozenset((item.run_id, item.index) for item in items if item.advantage == 0)
+    assert unrun and len(unrun) < len(items)
+    training = TrainConfig(optimizer="adamw", precision="no", loader_workers=0, logical_batch_size=4,
+                           microbatch_size=4, bootstrap_warmup_updates=0)
+    found = {}
+    for skip in (None, unrun):
+        learner = Learner(copy.deepcopy(start), vocabulary, training)
+        steps, step = [], learner.optimizer.step
+
+        def recorded(*args, steps=steps, step=step, model=learner.model, **kwargs):
+            steps.append({name: (None if p.grad is None else p.grad.clone()) for name, p in model.named_parameters()})
+            return step(*args, **kwargs)
+
+        learner.optimizer.step = recorded
+        result = learner._optimize(batches(items, vocabulary, training, skip=skip), total=len(items),
+                                   objective=Clipped(None, clip=0.2, kl=0.0), accumulate=2)
+        found[skip is not None] = (result, steps)
+    (ran, ran_steps), (left, left_steps) = found[False], found[True]
+    assert ran["unrun"] == 0 and left["unrun"] == len(unrun)
+    assert ran["samples"] == left["samples"] == len(items) and ran["updates"] == left["updates"] == len(ran_steps)
+    for ran_step, left_step in zip(ran_steps, left_steps, strict=True):
+        for name, gradient in ran_step.items():
+            if gradient is None:
+                assert left_step[name] is None
+                continue
+            # The same gradient up to the order of its sums.
+            assert float((left_step[name] - gradient).norm()) <= 1e-4 * float(gradient.norm()) + 1e-10, name
+    assert any(g is not None and g.abs().max() > 0 for step in ran_steps for g in step.values())

@@ -33,7 +33,7 @@ class Vocabulary:
 HELD = []
 
 
-def seen_in_feeder(connection, shards, windows, weights, vocabulary, config, shuffle, seed):
+def seen_in_feeder(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None):
     """Stands in for `_feed`: reports what it sees of the trainer's heap and its parent."""
     feeder, _ = windows
     os.setsid()

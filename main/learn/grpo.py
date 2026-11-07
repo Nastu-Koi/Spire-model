@@ -42,8 +42,12 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
     primary = max(waves, key=lambda name: macros[name])
     window = max(1, window_shards // len(macros))
     feeders = streams.stream_feeders(config, shares)
+    # Without a KL a decision whose advantage is 0 has a loss of 0 and no gradient: it stays in
+    # its batch, unpacked and never run (`loader.pack`, `trainer.Learner.fit`).
+    skips = {name: (frozenset(key for key, value in table.items() if value == 0) if not kl else None)
+             for name, (_, table) in data.items()}
     parts = {name: (streams.batches(learner, shards, streams.buffer_weights(shards.source_counts, weight_cap),
-                                    counts[name], window, feeders[name]),
+                                    counts[name], window, feeders[name], skips[name]),
                     with_advantages(table, name, shards.macros / total))
              for name, (shards, table) in data.items()}
     joint = streams.Joint(parts, primary, updates)
@@ -68,6 +72,7 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
 
     metrics["groups"] = dict(
         clip=clip, kl=kl, shares=shares, sizes=counts, decisions=total, accumulate=accumulate,
+        unrun=sum(len(skip) for skip in skips.values() if skip),
         batch=config.logical_batch_size * accumulate,
         waves={name: wave(name, shards) for name, (shards, _) in data.items()},
         losses={name: metrics["sources"].get(name, {}).get("loss") for name in waves},
