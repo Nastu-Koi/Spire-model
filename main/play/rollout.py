@@ -175,6 +175,7 @@ class RolloutRunner:
         precision="no",
         version=0,
         max_steps=10000,
+        max_fight_steps=600,
         timeout=30,
         ascension=0,
         claim_rewards=False,
@@ -185,7 +186,7 @@ class RolloutRunner:
         greedy_fights=False,
         iteration=None,
     ):
-        if max_steps < 1 or timeout <= 0:
+        if max_steps < 1 or max_fight_steps < 1 or timeout <= 0:
             raise ValueError("Rollout limits must be positive")
         explore_outside = outside_rates(explore_outside)
         explore_prior = outside_rates(explore_prior)
@@ -201,6 +202,10 @@ class RolloutRunner:
         self.model, self.vocabulary = model, vocabulary
         self.precision, self.version = precision, version
         self.max_steps, self.timeout = max_steps, timeout
+        # A fight takes at most 175 decisions in a round of runs (ppo-one round 14); one
+        # that goes on past this never ends on its own, as a deck that copies a free card
+        # into itself every play grows until each frame takes seconds (ticket 66).
+        self.max_fight_steps = max_fight_steps
         self.ascension = ascension
         # Gold, relics and potions the belt has room for are taken for the policy.
         self.claim_rewards = claim_rewards
@@ -252,6 +257,7 @@ class RolloutRunner:
         settings changed: a round's fight groups are played by its runner without
         greedy fights (`main.play.fight_groups`)."""
         settings = dict(precision=self.precision, version=self.version, max_steps=self.max_steps,
+                        max_fight_steps=self.max_fight_steps,
                         timeout=self.timeout, ascension=self.ascension, claim_rewards=self.claim_rewards,
                         temperatures=self.temperatures, explore_outside=self.explore_outside, explore_prior=self.explore_prior,
                         prior=self.prior, greedy_fights=self.greedy_fights, iteration=self.iteration)
@@ -492,6 +498,7 @@ class RolloutRunner:
                 )
                 trace["contract"] = deepcopy(frame.get("contract", {}))
                 steps = 0
+                fight_number, fight_began = fights.count, 0  # the fight `max_fight_steps` counts in
                 while True:
                     validate_frame(frame)
                     if frame["contract"] != trace["contract"]:
@@ -532,7 +539,10 @@ class RolloutRunner:
                         frame = engine.send({"cmd": "advance_to_boundary"})
                         continue
                     waiting_since = None
-                    if steps >= self.max_steps:
+                    if fights.count != fight_number:
+                        fight_number, fight_began = fights.count, steps
+                    in_fight = fights.current is not None and not fights.won
+                    if steps >= self.max_steps or (in_fight and steps - fight_began >= self.max_fight_steps):
                         if fights.current is None or fights.won:
                             trace["error"] = "unresolved_step_limit"
                             break

@@ -480,7 +480,7 @@ class Samplers:
             self._prior_tables = tables(self.prior, len(self.samplers))
         # The prior's network stays here: a process asks for its choices (`_Waiting.policy`).
         settings = {name: getattr(runner, name) for name in (
-            "precision", "version", "max_steps", "timeout", "ascension", "claim_rewards",
+            "precision", "version", "max_steps", "max_fight_steps", "timeout", "ascension", "claim_rewards",
             "temperatures", "explore_outside", "explore_prior", "greedy_fights", "iteration")}
         for connection in self.connections:
             connection.send((settings, runner.digest, jobs, sample, layout))

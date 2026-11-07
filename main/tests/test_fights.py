@@ -268,6 +268,23 @@ def test_a_fight_the_step_limit_cuts_off_is_lost_and_so_is_the_run():
     assert cut["fights"] == dict(wins=1, losses=0, unfinished=0) and not cut["ledger"]["defeat_paid"]
 
 
+def test_a_fight_past_its_own_step_limit_is_lost_long_before_the_run_limit():
+    policy = learner()
+    played = RolloutRunner(policy.model, policy.vocabulary, version=policy.policy_version, precision="no",
+                           ascension=0, temperatures=TEMPERATURES, iteration=0, max_steps=10000,
+                           max_fight_steps=12)
+    run = played.run(Endless(4, 2, rooms=3), "Regent", "seed", fight_entries=True)
+    assert (run["status"], run["victory"], run["fight_cut"]) == ("complete", False, True)
+    assert run["fights"] == dict(wins=2, losses=1, unfinished=0)
+    assert [record["died"] for record in run["fight_records"]] == [False, False, True]
+    # The fights before it were not cut: the count begins again with each fight.
+    assert sum(macro["fight"] == 3 for macro in run["macros"]) <= 12
+    # A runner made from it keeps the limit, and the sampling processes are sent it.
+    assert played.variant(greedy_fights=True).max_fight_steps == 12
+    with pytest.raises(ValueError):
+        RolloutRunner(policy.model, policy.vocabulary, max_fight_steps=0)
+
+
 def chain():
     return Evented(4, 2, rooms=ROOMS, acts=ACTS)
 
