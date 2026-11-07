@@ -143,7 +143,7 @@ python -m main --device cuda fight-eval --checkpoint <检查点> --fights data/f
 python -m main fight-compare runs/<运行>/own-fights/<a> [runs/<运行>/own-fights/<b>] [--solver <目录>] --text
 ```
 
-- `fight-eval` 默认 8 个引擎（`--workers`），`--precision` 同 `evaluate`，`--per-kind N` 只打每类前 N 场作试跑，`--characters` 只打集里这些角色的战斗，`--solver` 指定求解器结果的目录（默认是集里的 `solver/`）。输出目录写 `fights.jsonl`（逐场的战况、代价分项与打法）、`metadata.json`、`report.json`、`report.txt`，人类战斗集另有 `report-human.md`（与人类逐场比较的净掉血与死亡）。
+- `fight-eval` 默认 8 个引擎（`--workers`，留出与训练同时跑的余地；单独跑时用 48：自有 A9 集 1,100 场 FP32 从 294 s 到 180 s），`--precision` 同 `evaluate`，`--per-kind N` 只打每类前 N 场作试跑，`--characters` 只打集里这些角色的战斗，`--solver` 指定求解器结果的目录（默认是集里的 `solver/`）。输出目录写 `fights.jsonl`（逐场的战况、代价分项与打法）、`metadata.json`、`report.json`、`report.txt`，人类战斗集另有 `report-human.md`（与人类逐场比较的净掉血与死亡）。
 - 报表给分种类的平均代价（药价固定为 7／9／11，最终 Boss 1，死亡 100）、净掉血、死亡率、每场用药数与用过药的场次占比、死时持药未用的场数（不算整局最后一场）、危急帧上的用药概率；有求解器结果时再给逐场的代价差与行为差异表。`fight-compare` 不重打，从逐场行重出报表；给两个目录时逐场比较两次打法，给代价、净掉血、每场用药三项差。
 - 现有的集在 `data/`：人类 A10 战斗集 `human-fights-a10`，自有 A9 集 `fight-eval-own-a9-20261029`、`fight-eval-own-a9-ud-20261104`，A0–A5 的 `fight-eval-20261022`、`fight-eval-20261023`。
 - 新建一个集：
