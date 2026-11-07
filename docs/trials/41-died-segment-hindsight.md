@@ -2,7 +2,7 @@
 
 - **时间**：2026-10-23 – 10-26（第五段在用，第六段起关掉，10-26 改写）
 - **来源**：`.scratch/training-plan/issues/13-fatal-fight-potions.md`（工单 13，做法与第五段的数字）、`15-a9-growth-bonus.md`（第六段取消）、`26-fight-branch-points.md`（工单 26，改写）
-- **状态**：被取代。选段与选点的规则改写为现在的[回溯分叉](../architecture.md#战斗组采样)，重放与分枝的机制保留。
+- **状态**：被取代。选段与选点的规则改写为回溯分叉（`59757ff:docs/architecture.md` 的「战斗组采样」），重放与分枝的机制保留；回溯分叉 11-07 删除（[66](66-repo-slim.md)）。
 
 ## 动机
 

@@ -42,7 +42,7 @@
 
 - 结构：ADR 0001 改为 20M 级纯 Full Attention + SwiGLU + Muon；现在只有一种结构 `architecture_version` 3，20M 与 200M 是它的两个尺寸，见 [architecture 全局骨干](../architecture.md#全局骨干)、[决策头](../architecture.md#决策头)、[network](../implementation/network.md#配置)。
 - 规模：目标取 200M 而不是 1B，理由写在 [architecture 设计原则](../architecture.md#设计原则)。200M 的尝试见 [14](14-200m-training.md)。
-- 示范：先改为搜索生成（[02](02-astar-run-search.md)、[04](04-mcts-backtracking-search.md)），再改为 Spire Codex 摘要锚点（[05](05-replay-restoration.md)、[architecture 示范数据](../architecture.md#示范数据)）。Steam 录制只作补充导入。
+- 示范：先改为搜索生成（[02](02-astar-run-search.md)、[04](04-mcts-backtracking-search.md)），再改为 Spire Codex 摘要锚点（[05](05-replay-restoration.md)、[architecture 外部工具](../architecture.md#外部工具示范生成与求解器)）。Steam 录制只作补充导入。
 - 奖励：里程碑奖励先换成过幕积分（[06](06-milestone-reward-rl.md)），再换成只给通关 ±1（[12](12-outcome-ppo.md)、[env 奖励](../implementation/env.md#奖励)）。
 - GRU、线性注意力、价值头与 `milestones-v1` 的代码都不在仓库里。
 

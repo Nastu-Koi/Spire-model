@@ -38,7 +38,7 @@ GRPO v7–v11 那次运行（`runs/grpo-20261017/train/v7-v16`）一次迭代约
 - 用户 2026-10-17 否决。删去 `--overlap`、`Settings.overlap`、`main/overlap.py`、驱动的采样侧逻辑、`checkpoint.load_weights`、`configure_gpu`，文档与术语同步删去；驱动抽出的 `play_round`／`play_evaluation` 等模块函数保留。
 - 试跑目录改名为 `train/v12-v16`，round-0 的采样被沿用，改为串行续跑（[32](32-v12-v16-plateau.md)）。量采样前向显存的 `scripts/graph_memory.py` 没跑完就被否决。
 - 之后缩短一次迭代改从两侧各自提速（[29](29-collector-throughput.md)、[30](30-update-step-speed.md)）。
-- 现在采样、更新、评估在一个驱动进程里按顺序进行，见 [architecture 训练路线](../architecture.md#训练路线) 与 [learn 迭代驱动](../implementation/learn.md#迭代驱动)。
+- 现在采样、策略更新与价值网络更新在一个驱动进程里按顺序进行，评估由启动脚本在循环之间另起命令，见 [architecture 训练](../architecture.md#训练) 与 [learn 训练驱动](../implementation/learn.md#训练驱动)。
 
 ## 教训
 

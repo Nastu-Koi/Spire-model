@@ -31,7 +31,7 @@ a0 路线的训练要直接读策略自己的采样：critic 学局外帧的胜�
 ## 结论与后续
 
 - `b92fcdf` 删除 `collect` 子命令、`main/play/buffer.py`、`env/saves.py` 的 `EntrySaves`／`read_saves`／`anchor_commands`、`CliEngine.enter_fight`、`rollout` 的 `saves=` 与 `OUTSIDE_FRAMES` 布局及对应测试，代码 −542／+108 行。
-- 保留 `continue_save`、`FightTracker`、`fight_resume_command`：Boss 入场切点的存档与续打走这三者（[env 入场存档](../implementation/env.md#入场存档)、[play 幕组](../implementation/play.md#幕组)）。
+- 保留 `continue_save`、`FightTracker`、`fight_resume_command`：Boss 入场切点的存档与续打走这三者（[env 入场存档](../implementation/env.md#入场存档)）；幕组 11-07 删除后，局外轮记入场存档、战斗组从入场存档续打仍用它们（[play 战斗组](../implementation/play.md#战斗组)）。
 - 现在的采样格式见 [play 采样对局的格式](../implementation/play.md#采样对局的格式)。按温度采一轮整局看行为分布的用途，可以由 `evaluate` 提供，不需要单独格式。
 
 ## 教训

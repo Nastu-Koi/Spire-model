@@ -70,7 +70,7 @@ GC 参数、进程启动方式这类旋钮碰不到这两处。
   - 实测（同一输出目录、每角色 4 种子、训练之后那一轮的采样期）：最低可用内存 9.3 → 15.1 GB，32 个采样进程 USS 最大 7.1 → 1.7 GB，32 个引擎 USS 最大 6.3 → 6.5 GB，每段耗时 0.52 → 0.55 秒（在噪声内）。
 - 当时的资源量级（32 引擎、每角色 4–10 种子实测）：采样期采集进程约 1.5–2 GB、32 个采样进程私有内存合计约 1.5–5.7 GB（随段变长而涨）、32 个引擎 4–6.5 GB；策略更新的加载进程合计 4–5 GB 私有内存。每对“引擎 + 采样进程”占 250–300 MB（引擎约 150–200 MB），2026-10-18 第三幕实测约 280 MB（[29](29-collector-throughput.md)）。
 - 加载端共享内存文件的累积是另一处问题，见 [35](35-operational-incidents.md)。
-- 现在的做法见 [play 采样进程分工](../implementation/play.md#采样进程分工)、[play 采样对局的格式](../implementation/play.md#采样对局的格式) 与 [learn 数据供给](../implementation/learn.md#数据供给)、[learn 迭代驱动](../implementation/learn.md#迭代驱动)。
+- 现在的做法见 [play 采样进程分工](../implementation/play.md#采样进程分工)、[play 采样对局的格式](../implementation/play.md#采样对局的格式) 与 [learn 数据供给](../implementation/learn.md#数据供给)、[learn 训练驱动](../implementation/learn.md#训练驱动)。
 
 ## 教训
 

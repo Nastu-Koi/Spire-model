@@ -59,7 +59,7 @@
 
 - 用户 2026-10-15 暂停联合迭代、改走幕组（[22](22-two-level-chain.md)）。joint-training 09 删除 critic 包、缓冲轮采样、critic 续训与门槛、TD 优势、战斗重打（`main/play/replay.py`、`RolloutRunner.replay`）、`--advantage return`、`--demonstrations` 模式与监测网页。通关轨迹窗口当时留给幕组的锚用，joint-training 16 随 AWR 一起删除（[24](24-awr.md)）。
 - 没做的对照：重打上 PPO clip 与 AWR 的对比；固定入场存档的评测。
-- 现在战斗的影响由幕组续局连同其后果一起计入（[architecture 幕组的回报与优势](../architecture.md#幕组的回报与优势)）。“同一入场存档多遍重打作组”以 Boss 入场切点的形式保留：Boss 波从入场存档重进，打到下一幕开头或终局，回报沿链回传，不需要价值模型（[play 幕组](../implementation/play.md#幕组)）。
+- 之后战斗的影响由幕组续局连同其后果一起计入。“同一入场存档多遍重打作组”以 Boss 入场切点的形式保留：Boss 波从入场存档重进，打到下一幕开头或终局，回报沿链回传，不需要价值模型（`59757ff:docs/architecture.md` 的「幕组的回报与优势」）。幕组 11-07 删除，同一入场存档多遍重打留在现行的战斗组里（[architecture 战斗轮](../architecture.md#战斗轮战斗组)）。
 
 ## 教训
 

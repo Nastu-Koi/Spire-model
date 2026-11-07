@@ -75,7 +75,7 @@
 
 - 换成 GRPO 式裁剪目标：A = 0 没有梯度，比值裁剪限制每个动作概率的单轮变化，KL 约束漂移。按 BC 学习率走时在噪声上扩散（[25](25-full-lr-grpo.md)）；学习率 ×0.1、κ = 0.1 之后有效，GRPO v0 → v11 通关 87 → 142，熵稳定在 0.69–0.73。
 - joint-training 16 删除 `main/learn/awr.py`、`window.py`；批构造迁到 `batches.py`；删 `--objective`、`--beta*`、`--ess-share`、`--temperature-correction`、`--anchor-share`、`--window-per-character` 等参数，以及 `Sample.log_ratio`、`won_chains`、`write_wins`。`base_log_prob` 的记录保留，采样测试用它核对温度 1 下的重放。a0 时期的代码在 `db6648d:model/awr.py`。
-- 现在的更新方式见 [architecture 更新：裁剪目标](../architecture.md#更新裁剪目标) 与 [learn 幕组的裁剪目标](../implementation/learn.md#幕组的裁剪目标)；熵阈值 `--min-entropy` 作为护栏保留（[architecture 护栏与门槛](../architecture.md#护栏与门槛)）。
+- 现在的更新方式见 [architecture 更新：裁剪目标](../architecture.md#更新裁剪目标) 与 [learn 裁剪目标](../implementation/learn.md#裁剪目标)；熵阈值 `--min-entropy` 当时作为护栏保留（`59757ff:docs/architecture.md` 的「护栏与门槛」），11-07 随幕组删除（[66](66-repo-slim.md)）。
 
 ## 教训
 

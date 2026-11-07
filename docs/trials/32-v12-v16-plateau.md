@@ -41,7 +41,7 @@
 - 串行流程完整走通，作为之后的耗时基线；中途换上的 D′ 与 E1／E2 在真实运行里分别省下采样约 14%、更新约 16%。
 - v16 作为用药探索 v17–v22 的起点（[33](33-potion-exploration.md)）。
 - 这次结果促成了四项后续：FP32 评估（[34](34-evaluation-noise.md)）、更新批放大到 1024（`--batch`，工单 32）、KL 参考默认随评估间隔刷新（[31](31-fixed-kl-reference.md)）、波起点强制分叉（工单 34）。后三项并入 v25 起的正式训练，结论未定。
-- 评估与门槛的规则见 [architecture 护栏与门槛](../architecture.md#护栏与门槛) 与 [architecture 评估](../architecture.md#评估)。
+- 当时的护栏与门槛见 `59757ff:docs/architecture.md` 的「护栏与门槛」，熵护栏 11-07 随幕组删除（[66](66-repo-slim.md)）；现行评估规则见 [architecture 评估](../architecture.md#评估)。
 
 ## 教训
 

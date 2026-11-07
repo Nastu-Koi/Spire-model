@@ -97,7 +97,7 @@
 
 工单 21 收口时（真实读取、384 个宏动作）每步 GPU 约 358 ms、墙钟约 0.42 s；剩下的 `clone`／`cat`／`copy_` 来源分散，单项 4–7%，没有再值得单独动的点。
 
-现在的写法与注意事项见 [learn 幕组批](../implementation/learn.md#幕组批)（主机不等 GPU、读取进程让出 CPU、读取进程按份额分配）与 [learn 幕组的裁剪目标](../implementation/learn.md#幕组的裁剪目标)（参考前向与策略前向同一条流）；采样一侧见 [29](29-collector-throughput.md) 与 [play 采样进程分工](../implementation/play.md#采样进程分工)。
+现在的写法与注意事项见 [learn 数据供给](../implementation/learn.md#数据供给)（主机不等 GPU、读取进程让出 CPU、读取进程按份额分配）与 [learn 裁剪目标](../implementation/learn.md#裁剪目标)（参考前向与策略前向同一条流）；采样一侧见 [29](29-collector-throughput.md) 与 [play 采样进程分工](../implementation/play.md#采样进程分工)。
 
 ## 原因分析
 

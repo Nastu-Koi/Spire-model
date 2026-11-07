@@ -61,7 +61,7 @@
 
 ## 结论与后续
 
-- 修法都已进代码，见 [learn 数据供给](../implementation/learn.md#数据供给)（共享文件的释放）、[learn 迭代驱动](../implementation/learn.md#迭代驱动)（续跑与检查点目录）、[play 采样进程分工](../implementation/play.md#采样进程分工)（fork 时机）。
+- 修法都已进代码，见 [learn 数据供给](../implementation/learn.md#数据供给)（共享文件的释放）、[learn 训练驱动](../implementation/learn.md#训练驱动)（续跑与检查点目录）、[play 采样进程分工](../implementation/play.md#采样进程分工)（fork 时机）。
 - 操作规则：清理前查链接目标；长任务带内存看门狗、以用户级服务运行；改引擎在隔离副本里编译并比对 DLL 哈希；不给跑过的目录改名；`--device cuda` 放在子命令前。
 - 未查明：BC 进程组消失的原因；训练进程被强杀后的共享文件仍需手工清理。
 

@@ -38,7 +38,7 @@
 ## 结论与后续
 
 - 2026-10-11 用户决定抛弃原路线：删除 `combat_outcome/` 包、`configs/combat-outcome.json`、对局里的 `<对局>.combats.jsonl.gz`、锚点与学生战斗导出里的 `combat-outcomes.jsonl.gz`；CONTEXT 删去本幕通过势、局部／全局优势、过幕积分等术语。学生战斗的胜负与入场遗物改由入场存档行提供。
-- 取代它的“胜率模型直接回归通关概率”后来也失败了，见 [19](19-win-prob-critic.md)；之后的路线不训练价值模型，前一幕的价值由下一波组的平均回报给，见 [architecture 幕组的回报与优势](../architecture.md#幕组的回报与优势)。
+- 取代它的“胜率模型直接回归通关概率”后来也失败了，见 [19](19-win-prob-critic.md)；之后的幕组路线不训练价值模型，前一幕的价值由下一波组的平均回报给（`59757ff:docs/architecture.md` 的「幕组的回报与优势」）。11-01 起整局 PPO 又用价值网络，但只作基线、不定价（[54](54-value-model-reanalysis.md)、[64](64-two-network-ppo.md)）。
 - 用户明确要求不再提议战斗结果模型、Φ 塑形或对局内的战斗标签。
 
 ## 教训

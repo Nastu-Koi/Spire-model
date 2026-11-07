@@ -12,7 +12,7 @@
 
 ## 做法
 
-1. 先补试错记录（59–64），再删代码。
+1. 先补试错记录（59–64），再删代码；删完补上 67（成长奖励），并把与 43 重号的 Steam 录制改为 65。
 2. 主线并入 `main/`：
    - `ppo_run.py` 与 `ppo_pretrain.py` 合成 `main/iterate.py` 与 `main/learn/value.py`（命令 `iterate`、`value-pretrain`）；
    - 蒸馏脚本并入 `main/distill.py`；
@@ -23,9 +23,9 @@
 
 | 功能 | 删除的代码（举要） | 试错 |
 | --- | --- | --- |
-| 幕组 GRPO：按幕切段、组基线、岭回归，以及 `sample_groups`、`resume_jobs` | `play/groups.py` 的大部分、`learn/groups.py`、`learn/features.py`、`segments.returns`／`fit` | [21](21-seed-group-baseline.md)、[22](22-two-level-chain.md)、[23](23-natural-fork-tree.md)、[25](25-full-lr-grpo.md)、[32](32-v12-v16-plateau.md)、[64](64-two-network-ppo.md) |
+| 幕组 GRPO：按幕切段、组基线、岭回归、熵护栏（`--min-entropy`），以及 `sample_groups`、`resume_jobs` | `play/groups.py` 的大部分、`learn/groups.py`、`learn/features.py`、`segments.returns`／`fit` | [21](21-seed-group-baseline.md)、[22](22-two-level-chain.md)、[23](23-natural-fork-tree.md)、[25](25-full-lr-grpo.md)、[32](32-v12-v16-plateau.md)、[64](64-two-network-ppo.md) |
 | 波份额与来源份额、混合批（逐轮战斗示范、示范的 NLL） | `learn/mixed.py`、`learn/combat_demos.py`、`demos/rounds.py`、`play/demo_picks.py`、`batches.stream_shares` | [26](26-equal-wave-shares.md)、[61](61-round-combat-demos.md)、[62](62-source-shares.md) |
-| 稠密奖励、剩血奖励、成长奖励 | `learn/dense.py`、`segments.dense_returns`、`costs.Growing`、`fights` 的成长记账 | [40](40-habit-bias.md)、[41](41-died-segment-hindsight.md)、[59](59-dense-rewards.md) |
+| 稠密奖励、剩血奖励、成长奖励 | `learn/dense.py`、`segments.dense_returns`、`costs.Growing`、`fights` 的成长记账 | [40](40-habit-bias.md)、[59](59-dense-rewards.md)、[67](67-growth-bonus.md) |
 | 局外探索与先验提议（采样的 PRIOR 通道）、探索步按得分学 | `RolloutRunner.explore_*`、`Choice.explored`、`Decisions.explore`、`clipped` 的 explored 分支 | [33](33-potion-exploration.md)、[36](36-explored-dual-clip.md)、[60](60-outside-exploration.md) |
 | 回溯分叉、按名次分叉、决策级 Q、入场池、开方缩放、战斗 KL 与多遍 | `play/fight_groups.py` 的分叉部分、`learn/fight_groups.py` 的分叉诊断、`Decisions.rank`、`Choice.forked` | [41](41-died-segment-hindsight.md)、[48](48-fight-sqrt-scale.md)、[49](49-fight-volume-turn-forks.md)、[52](52-q-forks-training.md)、[57](57-arms-vs-points-offline.md) |
 | 药价拟合与药价点 | `learn/potion_prices.py`、`play/potion_value.py` | [58](58-fight-price-gradient-agreement.md)、[63](63-fitted-potion-prices.md) |
@@ -38,7 +38,7 @@
 
 - `main/`（不含测试）净少约 4,250 行，测试净少约 5,550 行。
 - 命令只剩 `iterate`、`value-pretrain`、`distill`、`evaluate`、`compare`、`fight-set`、`fight-eval`、`fight-compare`、`play-steam`。
-- `pytest -m 'not engine and not cuda'` 全量 429 项通过。
+- `pytest -m 'not engine and not cuda'` 全量 431 项通过（17 项跳过）。
 - 真引擎冒烟跑通：预训练轮 → 价值网络预训练 → 局外轮 → 战斗轮 → 评估 → 两个战斗基准。
 
 正在跑的 ppo-one 输出目录（`state.json`、价值网络文件）可以由新驱动接着跑：

@@ -62,7 +62,7 @@
   - 小步迭代（`runs/groups-20261015/iterate-v5`，每角色 25 种子，学习率 ×0.1、κ = 0.1，6 次迭代）：GRPO v2 106、v4 113、v6 121 胜；v6 对 v12 p = 0.002（40:74）。6 轮末的熵 0.69–0.72，KL 依次 0.011、0.016、0.020、0.023、0.024、0.026。
 - `--lr-scale` 后由学习率文件取代（工单 10）：`configs/learning-rates-grpo.json` 正好是 BC 学习率的十分之一，`iterate --learning-rates` 读它。2026-10-18 用户在工单 32 再次确认：BC 的学习率步长太大，已证明学不到东西，不回去。
 - 试跑目录 `runs/groups-20261015/iterate-v3` 于 2026-10-16 删除，数字只留在工单 08。`--objective` 参数随 AWR 一起删除（[24](24-awr.md)），裁剪目标是唯一的更新方式；`--updates` 仍可给一个步数，默认 `round`。
-- 现在的做法：步长按信号定、学习率文件与 κ 的取法见 [architecture 更新：裁剪目标](../architecture.md#更新裁剪目标)，实现见 [learn 幕组的裁剪目标](../implementation/learn.md#幕组的裁剪目标)。
+- 现在的做法：步长按信号定、学习率文件与 κ 的取法见 [architecture 更新：裁剪目标](../architecture.md#更新裁剪目标)，实现见 [learn 裁剪目标](../implementation/learn.md#裁剪目标)。
 
 ## 教训
 

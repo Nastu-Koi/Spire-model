@@ -39,7 +39,7 @@
 
 - 用户判断：这一阶段无效，局外示范已到上限，此后不再用示范与求解器标签训练。
 - joint-training 01 删除了 `spire_codex_data/student_battles.py`、`model/data.py` 的 `STUDENT_BATTLE` 与 `student_share`、`iterate` 的标签步骤与 `--label-*`、`--no-labels`、`--labels-in-background`。a0 路线的第 3–7 步随之被取代。
-- 现在示范只给 BC 起步（[architecture 训练路线](../architecture.md#训练路线)、[demos](../implementation/demos.md)），之后只用策略自己的幕组采样；求解器保留作评估工具（[solver](../implementation/solver.md)）。
+- 之后示范只给 BC 起步（`59757ff:docs/architecture.md` 的「训练路线」），之后只用策略自己的采样；BC 与示范导入 11-07 删除（[66](66-repo-slim.md)），求解器保留作评估工具（[solver](../implementation/solver.md)）。
 
 ## 教训
 

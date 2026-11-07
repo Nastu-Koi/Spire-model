@@ -30,7 +30,7 @@
 - 33（2026-10-19 完成）：`--reference-every` 不给时取 `--evaluate-every`，参考就是上一次评估过的检查点；`0` 仍表示整次运行固定为起点。v25 起的正式训练参考每 2 次迭代刷新（评估间隔 2），结论未定。
 - 注意：旧运行目录续跑时没给 `--reference-every` 也会按评估间隔刷新；要保持旧行为得显式加 `--reference-every 0`。例如 v23–v28 的启动脚本 `--evaluate-every 2`，续跑第 3 次迭代（编号 2）起参考会换成 `iteration-0001`（v24）。
 - 开放问题：没有“固定 vs 刷新”的配对评估。
-- 现在的做法见 [architecture 更新：裁剪目标](../architecture.md#更新裁剪目标)、[architecture 已知风险](../architecture.md#已知风险) 与 [learn 幕组的裁剪目标](../implementation/learn.md#幕组的裁剪目标)、[learn 迭代驱动](../implementation/learn.md#迭代驱动)。
+- 现在的做法见 [architecture 更新：裁剪目标](../architecture.md#更新裁剪目标)、[architecture 已知风险](../architecture.md#已知风险) 与 [learn 裁剪目标](../implementation/learn.md#裁剪目标)、[learn 训练驱动](../implementation/learn.md#训练驱动)。
 
 ## 教训
 

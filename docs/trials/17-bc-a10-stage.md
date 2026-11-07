@@ -39,7 +39,7 @@
 
 ## 结论与后续
 
-- 两段 BC 保留，规则改为“第二段每轮留检查点，选 A0 评估最好的一轮作起点”（[architecture 训练路线](../architecture.md#训练路线)）；命令见 [demos 导入](../implementation/demos.md#导入)。
+- 两段 BC 保留，规则改为“第二段每轮留检查点，选 A0 评估最好的一轮作起点”（`59757ff:docs/architecture.md` 的「训练路线」）；BC 与导入命令 11-07 删除（[66](66-repo-slim.md)）。
 - e12（BC v12）是之后所有迭代的起点：先是学生标签续训（[16](16-student-solver-labels.md)），后是幕组迭代。
 - 200M 的第二段同样按“各 10 轮、逐轮留检查点、按 A0 评估取最好的一轮”处理（[14](14-200m-training.md)）。
 

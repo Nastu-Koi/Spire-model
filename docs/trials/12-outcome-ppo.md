@@ -38,8 +38,8 @@
 ## 结论与后续
 
 - 删除 `ppo_objective`、裁剪、KL 停止、`ppo_step`、示范项、旧策略重放检查、价值预热、价值头、`train` 命令的 PPO 路径与线程采样（a0 工单 14）；做过 PPO 的检查点拒绝严格续训。
-- 保留：`outcome-v1` 是现在的基础奖励（[env 奖励](../implementation/env.md#奖励)）；温度改为按阶段（战斗 0.3、局外先 0.7 后 0.5，[architecture 采样温度](../architecture.md#采样温度)）。
-- 路线先改为分解式（学生状态的求解器标签 + 胜率模型 + AWR，见 [16](16-student-solver-labels.md)、[19](19-win-prob-critic.md)、[24](24-awr.md)），再改为幕组迭代：同一起点续打多条、组内平均作基线、不训练价值模型，见 [architecture 设计原则](../architecture.md#设计原则)、[幕组的回报与优势](../architecture.md#幕组的回报与优势)。
+- 保留：`outcome-v1` 是现在的基础奖励（[env 奖励](../implementation/env.md#奖励)）；温度改为按阶段（战斗 0.3、局外先 0.7 后 0.5，[architecture 采样温度](../architecture.md#采样温度与-greedy-战斗)）。
+- 路线先改为分解式（学生状态的求解器标签 + 胜率模型 + AWR，见 [16](16-student-solver-labels.md)、[19](19-win-prob-critic.md)、[24](24-awr.md)），再改为幕组迭代：同一起点续打多条、组内平均作基线、不训练价值模型（`59757ff:docs/architecture.md` 的「设计原则」「幕组的回报与优势」）；11-01 起改为整局 PPO，价值网络只作基线（[64](64-two-network-ppo.md)）。
 - 只换基线的整局方案（按种子分组的 GRPO／RLOO、拒绝采样微调）因为信号密度相同而不做，见 [21](21-seed-group-baseline.md)。
 
 ## 教训

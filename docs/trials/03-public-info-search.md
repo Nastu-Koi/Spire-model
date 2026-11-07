@@ -72,7 +72,7 @@
 
 - 同日 ADR 0003 改为“允许教师依据真实对局试走结果回溯，只将最终操作轨迹交给学生”，`public_*` 代码删除；工单 12、13 标 wontfix（“resolved 表示此路线工单关闭，不表示五分钟成功产出已达标”）。下一步见 [04](04-mcts-backtracking-search.md)。
 - 06–10 的开关“全部保持默认关闭”，自适应预算“不默认采用”，随公开搜索一起删除。
-- 现在的示范教师带特权：战斗由看得见隐藏状态的 CombatSolver 求出，样本标 `teacher_visibility=privileged`，学生只看公开输入，见 [architecture 示范数据](../architecture.md#示范数据)。
+- 现在的示范教师带特权：战斗由看得见隐藏状态的 CombatSolver 求出，样本标 `teacher_visibility=privileged`，学生只看公开输入，见 [demos](../implementation/demos.md)。
 
 ## 教训
 

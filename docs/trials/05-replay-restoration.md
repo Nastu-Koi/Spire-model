@@ -42,7 +42,7 @@ MCTS 示范太慢（[04](04-mcts-backtracking-search.md)），改从 Spire Codex
 ## 结论与后续
 
 - 两种做法的代码都已删除。
-- 现在唯一的生成方法是摘要锚点：每个决策一个锚点，各自从对应的节点边界装入引擎、互不延续；状态必须对上摘要的节点末状态才导出。见 [architecture 示范数据](../architecture.md#示范数据)、[demos 生成样本](../implementation/demos.md#生成样本)。
+- 现在唯一的生成方法是摘要锚点：每个决策一个锚点，各自从对应的节点边界装入引擎、互不延续；状态必须对上摘要的节点末状态才导出。见 [demos 生成样本](../implementation/demos.md#生成样本)。
 - 回放只用于来源审计与核对（`anchor_audit`），不参与生成，见 [demos 用回放核对](../implementation/demos.md#用回放核对)。只有摘要的对局标 `unverified_source`。
 - 同样的理由决定了不用回放里的人类战斗动作做标签：战斗标签来自求解器。
 

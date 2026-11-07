@@ -37,7 +37,7 @@
 ## 结论与后续
 
 - 用户确认三级链：第一幕从开局、第二幕与第三幕各从幕开头存档续打（`--boundary-acts 2 3`），每级回报取下一级组的均值，三波份额起初各 1/3，锚关。在之后的 AWR 试跑里，三级链的组间占比为 act1 0.25、act2 0.38、act3 0.34（[24](24-awr.md)）。
-- 三级链是现行路线：[architecture 训练路线](../architecture.md#训练路线)、[架构的幕组的回报与优势](../architecture.md#幕组的回报与优势)、[play 幕组](../implementation/play.md#幕组)、[learn 幕组的优势](../implementation/learn.md#幕组的优势)。两级链没有单独的代码，`main/learn/groups.py` 与采样的波由它推广而来。
+- 三级链曾是现行路线（`59757ff:docs/architecture.md` 的「训练路线」「幕组的回报与优势」），11-01 起被整局 PPO 取代、11-07 删除（[64](64-two-network-ppo.md)、[66](66-repo-slim.md)）。两级链没有单独的代码，`main/learn/groups.py` 与采样的波由它推广而来。
 - 同一次测量里的分叉树与岭回归基线保留但信号弱，见 [23](23-natural-fork-tree.md)。
 
 ## 教训

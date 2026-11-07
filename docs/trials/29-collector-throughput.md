@@ -163,7 +163,7 @@
 
 真实运行的对照：v12–v16 第 5 轮（D′ 之后）第三幕波 601 决策/秒、每次前向 23.3 ms，前几轮 485 决策/秒、31 ms；整轮采样 2,483 s 对前四轮 2,780–3,145 s，约 −14%（[32](32-v12-v16-plateau.md)）。
 
-现在的结构与读法见 [play 采样进程分工](../implementation/play.md#采样进程分工) 与 [network 采样时的全局层：CUDA graph](../implementation/network.md#采样时的全局层cuda-graph)；更新步一侧见 [30](30-update-step-speed.md) 与 [learn 幕组批](../implementation/learn.md#幕组批)。
+现在的结构与读法见 [play 采样进程分工](../implementation/play.md#采样进程分工) 与 [network 采样时的全局层：CUDA graph](../implementation/network.md#采样时的全局层cuda-graph)；更新步一侧见 [30](30-update-step-speed.md) 与 [learn 批与份额](../implementation/learn.md#批与份额)。
 
 ## 原因分析
 

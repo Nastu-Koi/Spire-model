@@ -39,7 +39,7 @@
 
 ## 结论与后续
 
-- 代码保留，“保留不碍事但不能指望”：分叉树与岭回归基线在 `main/learn/groups.py`（[learn 幕组的优势](../implementation/learn.md#幕组的优势)），设计见 [architecture 幕组的回报与优势](../architecture.md#幕组的回报与优势)。
+- 代码当时保留，“保留不碍事但不能指望”：分叉树与岭回归基线在 `main/learn/groups.py`，设计见 `59757ff:docs/architecture.md` 的「幕组的回报与优势」；11-07 随幕组删除（[66](66-repo-slim.md)）。
 - 信用分配的改进转向两处，都让一组段在同一帧上真正分叉：
   - Boss 入场切点：一组 Boss 段从同一入场状态开始，分叉树覆盖整场战斗的开头（joint-training 19）。
   - 起点的强制分叉 `--fork-depth`：每段开头的前 D 个有选择的决策按段在组里的序号取策略排第一或第二的候选，一组在这些帧上保证两枝各占一半（joint-training 34）。

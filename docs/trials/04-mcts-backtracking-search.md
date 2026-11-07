@@ -48,7 +48,7 @@
 ## 结论与后续
 
 - `bb0b1ee` 删除 `mcts.py`、`mcts_lanes.py`、`batch.py`、`evaluate.py`、`generate_bootstrap.py` 等；三项提速假设都没有实施。
-- 示范改为摘要锚点：局外标人类历史选择，战斗由 CombatSolver 在重建入场状态上另求，见 [05](05-replay-restoration.md)、[architecture 示范数据](../architecture.md#示范数据)、[demos](../implementation/demos.md)。
+- 示范改为摘要锚点：局外标人类历史选择，战斗由 CombatSolver 在重建入场状态上另求，见 [05](05-replay-restoration.md)、[demos](../implementation/demos.md)。
 - CombatSolver 适配层、`search_support.py`、`trajectory.py` 保留，至今是示范战斗的唯一来源，见 [solver](../implementation/solver.md)。
 
 ## 教训
