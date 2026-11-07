@@ -56,7 +56,7 @@
             512,
             1024
         ],
-        "token_budget": 49152,
+        "token_budget": 98304,
         "pair_budget": 16777216,
         "loader_workers": 2,
         "loader_feeders": 2

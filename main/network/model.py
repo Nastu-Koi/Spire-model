@@ -74,7 +74,13 @@ class Block(nn.Module):
         self.norm2 = nn.RMSNorm(width)
         self.ffn = SwiGLU(width, ffn_size)
 
-    def forward(self, x, valid, bias):
+    def forward(self, x, valid, bias, slots=None):
+        """`x` is [sequences, tokens, width], padding zeroed by `valid`; or, with `slots`,
+        only the real tokens ([real tokens, width]), each at its slot of the padded
+        [sequences × tokens] layout that attention alone needs (`Attention.forward`)."""
+        if slots is not None:
+            x = x + self.attention(self.norm1(x), valid, bias, slots)
+            return x + self.ffn(self.norm2(x))
         x = x + self.attention(self.norm1(x), valid, bias)
         return (x + self.ffn(self.norm2(x))) * valid.unsqueeze(-1)
 
@@ -288,6 +294,11 @@ PAD_BUCKETS = (64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 409
 # 20M model: ~3 GB at this bound); a wider pass is bound by the GPU, not the host, so
 # eager costs it nothing a graph would save.
 GRAPH_PAIRS = 1 << 24
+# The widest network whose sampling passes are graphed. A pass of the 20M model is bound by
+# the host launching its small kernels, which a graph replays at once; one of the 450M model
+# is bound by the GPU, where the graph's bucketed shapes cost more than the launches it
+# saves (the global layers 27 ms a pass graphed, 18 ms eager on the real tokens only).
+GRAPH_MAX_WIDTH = 512
 
 
 def bucket(count, buckets):
@@ -396,8 +407,9 @@ class PolicyNetwork(nn.Module):
     def graphed(self, enabled=True):
         """Run the global layers of a sampling pass (no gradient, evaluation mode, on
         the GPU) as CUDA graphs (`GraphedStack`), the batch padded to bucketed shapes.
-        Training and replay are untouched: they take the eager layers as before."""
-        if not enabled:
+        Training and replay are untouched: they take the eager layers as before. A
+        network wider than `GRAPH_MAX_WIDTH` is not graphed."""
+        if not enabled or self.config.hidden_size > GRAPH_MAX_WIDTH:
             self._graphs = None
         elif self._graphs is None:
             self._graphs = GraphedStack(self._layers)
@@ -474,23 +486,26 @@ class PolicyNetwork(nn.Module):
         )
         starts = batch.lengths.cumsum(0) - batch.lengths
         slots = row * pad_ + torch.arange(total, device=tokens.device) - starts[row]
-        hidden = tokens.new_zeros((rows_ * pad_, tokens.shape[-1])).index_copy_(0, slots, tokens).view(rows_, pad_, -1)
         biases = self._relation_biases(batch.relations, valid)
-        laps("network_layout")
         if graphed:
+            hidden = tokens.new_zeros((rows_ * pad_, tokens.shape[-1])).index_copy_(0, slots, tokens).view(rows_, pad_, -1)
+            laps("network_layout")
             hidden = self._graphs(hidden, valid, biases)[:rows, :pad]
             laps("network_layers")
             return hidden
+        laps("network_layout")
+        # The real tokens only, [tokens, width]: the layers' projections and feed-forward
+        # never see the padding (`Block.forward` with `slots`), which is most of a padded
+        # batch's tokens where its lengths vary.
+        hidden = tokens
+        recompute = self.config.checkpoint_layers and self.training and torch.is_grad_enabled()
         for block, bias in zip(self.blocks, biases):
-            if (
-                self.config.checkpoint_layers
-                and self.training
-                and torch.is_grad_enabled()
-            ):
-                hidden = checkpoint(block, hidden, valid, bias, use_reentrant=False)
+            if recompute:
+                hidden = checkpoint(block, hidden, valid, bias, slots, use_reentrant=False)
             else:
-                hidden = block(hidden, valid, bias)
+                hidden = block(hidden, valid, bias, slots)
         hidden = self.final_norm(hidden)
+        hidden = hidden.new_zeros((rows_ * pad_, hidden.shape[-1])).index_copy_(0, slots, hidden).view(rows_, pad_, -1)
         laps("network_layers")
         return hidden
 

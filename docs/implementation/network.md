@@ -4,7 +4,7 @@
 
 | 模块 | 内容 |
 | --- | --- |
-| `model.py`、`attention.py` | `PolicyNetwork`：实体编码器、字段间注意力、局部程序编码器、带关系偏置的全局层、决策头；`GraphedStack` 把采样时的全局层按桶补齐后作 CUDA graph 重放；`EncoderTables` 与 `SharedEncoder.from_tables` 是采样时按内容存表的实体编码 |
+| `model.py`、`attention.py` | `PolicyNetwork`：实体编码器、字段间注意力、局部程序编码器、带关系偏置的全局层、决策头；`GraphedStack` 把 20M 采样时的全局层按桶补齐后作 CUDA graph 重放；`EncoderTables` 与 `SharedEncoder.from_tables` 是采样时按内容存表的实体编码 |
 | `config.py` | profile 的 `model` 与 `training` 节（`ModelConfig`、`TrainConfig`），采样温度，一次运行的学习率（`LearningRates`）；`ModelConfig.backend` 是注意力实现（`sdpa` 默认，`reference` 供 `tiny()` 的 CPU 正确性检查），`TrainConfig.optimizer` 是 `muon_adamw`（默认）或全用 AdamW 的 `adamw` |
 | `optim.py` | Muon／AdamW 分组（`HybridOptimizer` 把两者合成一个优化器，`BatchedMuon`）、学习率日程（`BootstrapSchedule`：预热、查找表衰减、收尾衰减） |
 | `checkpoint.py` | 检查点保存、载入、版本检查、归档（`archive_checkpoint` 用硬链接发布不可变的快照）；`checkpoints_for`：由输出目录定检查点目录 |
@@ -62,7 +62,7 @@
 
 一个检查点是一个目录：`weights.pt`、`optimizer.pt`、`runtime.pt`（随机状态、调度状态与训练配置）、`manifest.json`（格式、编码与公开历史版本、训练版本、结构与训练配置、词表、规则文本摘要、`progress`：策略版本、更新数、训练过的种子 `training_seeds`，以及写它的命令另记的东西：`iterate` 的轮号与这次更新的记录、`distill` 的轮号）。只存 `state_dict`，包结构变化不影响载入。保存先写进暂存目录再原子发布：已存在的目录不覆盖，只有 `current/` 原地交换（Linux 的 `renameat2`），读的一方总看到完整的一份；归档用硬链接（`archive_checkpoint`）。训练命令的检查点目录见 [learn 训练驱动](learn.md#训练驱动)与[蒸馏](learn.md#蒸馏)；输出目录只有运行记录。
 
-载入（`load_model`）核对格式、公开历史版本、编码版本、规则文本摘要、训练配置里有 `ascension` 与结构版本，不符即拒绝；严格续训（`restore_training`）另核对训练版本（`bc-decay-v5`，覆盖损失尺度、优化器分组、控制步骤过滤和衰减）、`runtime.pt` 与 manifest 的训练配置一致、优化器分组与调度状态，一致才恢复。
+载入（`load_model`）核对格式、公开历史版本、编码版本、规则文本摘要、训练配置里有 `ascension` 与结构版本，不符即拒绝；带 profile 严格续训时，采样温度与容量设置（`CAPACITY_SETTINGS`：长度桶、token 与 token 对预算、微批上限、读取与打包进程数，只改一个逻辑批怎么切、怎么打包）取 profile 的，其余训练设置必须一致（`TrainConfig.with_sampling`）；严格续训（`restore_training`）另核对训练版本（`bc-decay-v5`，覆盖损失尺度、优化器分组、控制步骤过滤和衰减）、`runtime.pt` 与 manifest 的训练配置一致、优化器分组与调度状态，一致才恢复。
 
 | 用法 | 行为 |
 | --- | --- |
@@ -80,9 +80,17 @@
 - 查找表的学习率只能在从初始化出发时取高值；对一个已围绕固定随机表训练过的网络，`1e-2` 会破坏已学内容。改变表的学习率要从初始化重新训练。
 - 其余 AdamW 组的学习率未作进一步筛选。
 
+## 全局层只算真实 token
+
+一个批里各决策的长度参差（采样一次前向 50–166 个 token、中位 79），按最长的补齐后补齐占 token 的三到六成。全局层的投影、q／k 归一化、前馈与残差都是逐 token 的，只有注意力要看到同一条决策的全部 token。所以 eager 的全局层（训练、可微重放、450M 的采样）只带真实 token：`_hidden` 把编码器输出的 `[真实 token, 宽]` 直接送进各层，`Block.forward(x, valid, bias, slots)` 在 `[真实 token, 宽]` 上做归一化、投影与前馈，`Attention._packed` 只把 q、k、v 按 `slots`（每个 token 在 `[决策 × 长度]` 补齐布局里的位置）散进补齐布局去做注意力（稠密偏置的 SDPA 或 flex），输出再按 `slots` 取回；末层归一化之后才散回 `[决策, 长度, 宽]` 给决策头。补齐位置的 q、k、v 为零，与补齐路径相同（零的 RMSNorm 是零，键被偏置屏蔽、查询的输出不读），所以两条路径的值在数学上相同（`test_a_block_on_the_real_tokens_only_computes_the_padded_blocks_values`）；在 GPU 上只差矩阵形状不同的 bf16 舍入，FP32 下与补齐路径的差和补齐路径自身两次的差（flex 反传的原子加）分不出（工单 train-speed：三步后参数更新量相对差 0.47% 对 0.45%）。
+
+450M 上（工单 train-speed，ppo-one 的起点、真实的局外与战斗轮）：一步（1,024 个宏动作）的 GPU 时间战斗 4.31 → 3.47 s，补齐只剩在注意力上；token 预算随之从 49,152 提到 98,304（一步的微批从约 4 个减到约 2 个，每个微批的主机开销与同步摊薄）后，每步局外 3.92 → 2.86 s、战斗 4.53 → 3.68 s，显存峰值 14 → 11–14 GB。旧路径加大预算反而变慢（补齐跟着变多）。
+
 ## 采样时的全局层：CUDA graph
 
-一次采样前向只带少量决策，24 层全局层要发射几百个小核函数，解释器与分发器发射它们的时间比 GPU 跑完还长。采样进程（`Samplers`）打开 `PolicyNetwork.graphed()`：无梯度、评估模式、在 GPU 上的前向把批补齐到桶形状（行数 `ROW_BUCKETS`、每条决策的 token 数 `PAD_BUCKETS`；补的行各有一个有效 token，注意力才有限），每种形状第一次出现时录一张 CUDA graph（录前在旁路流上热身两次），之后把输入拷进图的缓冲区重放，输出切回原形状。重放的核函数就是 eager 在补齐批上发射的那些，所以 greedy 选择与 eager 相同，对数概率只差补齐带来的 bf16 舍入。训练与可微重放不走这条路。超出最大桶的批退回 eager；补齐后 行数 × token 数² 超过 `GRAPH_PAIRS`（2^24）的批也走 eager：每张图留着自己的一份 24 层关系偏置，约 192 字节 × 行数 × token 数²，录下就不释放，一张 256 行 × 768 token 的图约 29 GB（工单 59 的采样显存耗尽）；这么宽的批受 GPU 限制而不是主机，eager 并不更慢。
+一次采样前向只带少量决策，20M 的 24 层全局层要发射几百个小核函数，解释器与分发器发射它们的时间比 GPU 跑完还长。采样进程（`Samplers`）打开 `PolicyNetwork.graphed()`：无梯度、评估模式、在 GPU 上的前向把批补齐到桶形状（行数 `ROW_BUCKETS`、每条决策的 token 数 `PAD_BUCKETS`；补的行各有一个有效 token，注意力才有限），每种形状第一次出现时录一张 CUDA graph（录前在旁路流上热身两次），之后把输入拷进图的缓冲区重放，输出切回原形状。重放的核函数就是 eager 在补齐批上发射的那些，所以 greedy 选择与 eager 相同，对数概率只差补齐带来的 bf16 舍入。训练与可微重放不走这条路。超出最大桶的批退回 eager；补齐后 行数 × token 数² 超过 `GRAPH_PAIRS`（2^24）的批也走 eager：每张图留着自己的一份 24 层关系偏置，约 192 字节 × 行数 × token 数²，录下就不释放，一张 256 行 × 768 token 的图约 29 GB（工单 59 的采样显存耗尽）；这么宽的批受 GPU 限制而不是主机，eager 并不更慢。
+
+宽度超过 `GRAPH_MAX_WIDTH`（512）的网络不录图（`graphed()` 对它不生效），采样走 eager 的[真实 token](#全局层只算真实-token) 路径：450M 一次前向受 GPU 限制，图的行桶与长度桶把真实 token 放大到 2–2.6 倍，比图省下的发射时间多。按真实局外轮的前向形状逐次计时（每次等结果，同采集进程），450M 全局层每次前向：图 26.95 ms，eager 补齐到最长 20.73 ms，eager 只算真实 token 18.41 ms。
 
 ## 采样时的实体编码：编码表
 

@@ -90,8 +90,11 @@ class ModelConfig:
 
 
 # The settings no optimizer state depends on: where training goes on from a checkpoint, a
-# profile may set them anew (`TrainConfig.with_sampling`).
+# profile may set them anew (`TrainConfig.with_sampling`). The capacity settings change only how
+# a logical batch is split and packed, never its samples or their weights (`shards.microbatches`).
 SAMPLING_SETTINGS = ("combat_temperature", "other_temperature")
+CAPACITY_SETTINGS = ("token_buckets", "action_buckets", "token_budget", "pair_budget", "microbatch_size",
+                     "loader_workers", "loader_feeders")
 # The settings a learning-rate file sets (`TrainConfig.with_rates`): a run given one does
 # not take them from its profile.
 RATE_SETTINGS = ("muon_lr", "backbone_lr", "embedding_lr", "embedding_lr_final", "head_lr")
@@ -197,11 +200,11 @@ class TrainConfig:
         return replace(self, muon_lr=rates.muon, backbone_lr=rates.backbone, head_lr=rates.head, **tables)
 
     def with_sampling(self, profile, rates=False):
-        """This configuration with the sampling settings of `profile`, which must agree
-        with it on everything else: the rest is what the optimizer state was built under.
+        """This configuration with the sampling and capacity settings of `profile`, which must
+        agree with it on everything else: the rest is what the optimizer state was built under.
         With `rates` (a learning-rate file gives the run its rates) the profile's rates
         are not compared; this configuration's stay, for `with_rates` to replace."""
-        free = SAMPLING_SETTINGS + (RATE_SETTINGS if rates else ())
+        free = SAMPLING_SETTINGS + CAPACITY_SETTINGS + (RATE_SETTINGS if rates else ())
         differing = sorted(
             name for name, value in asdict(self).items()
             if name not in free and getattr(profile, name) != value)
@@ -210,7 +213,7 @@ class TrainConfig:
                 "Strict resume can change " + ("sampling and learning-rate" if rates else "sampling")
                 + " settings only; the profile also differs from the checkpoint in "
                 + ", ".join(differing) + "; load it with weights_only=True to start a new run from its weights")
-        return replace(self, **{name: getattr(profile, name) for name in SAMPLING_SETTINGS})
+        return replace(self, **{name: getattr(profile, name) for name in SAMPLING_SETTINGS + CAPACITY_SETTINGS})
 
     def __post_init__(self):
         if self.optimizer not in {"muon_adamw", "adamw"}:

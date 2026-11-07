@@ -37,7 +37,7 @@
 
 不做按组重采样：稀有组的副本会落在同一个读取窗口的相邻几批里，模型拟合的是眼前的重复；要均衡，副本必须分散到整轮。
 
-一个逻辑批按 `microbatches` 切成微批：样本不拆分，短的先取，每个微批的样本数、token 数与 token 对数分别不超过 `microbatch_size`、`token_budget`、`pair_budget`；单个样本超出预算时自成一个微批。切分只改变计算顺序，不改样本权重。
+一个逻辑批按 `microbatches` 切成微批：样本不拆分，短的先取，每个微批的样本数、token 数与 token 对数分别不超过 `microbatch_size`、`token_budget`、`pair_budget`；单个样本超出预算时自成一个微批。切分只改变计算顺序，不改样本权重，所以这几项（连同长度桶与读取进程数）在严格续训时取 profile 的值（`config.CAPACITY_SETTINGS`）。预算按补齐后的行数 × 长度计，而全局层的投影与前馈只算真实 token（[network](network.md#全局层只算真实-token)），补齐只落在注意力上：450M 的 `token_budget` 因此取 98,304，一步两个微批左右。
 
 ## 已知的坑
 

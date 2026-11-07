@@ -207,3 +207,49 @@ def test_the_biases_of_every_layer_from_one_scatter_equal_the_layers_own():
     sum(bias.masked_fill(~torch.isfinite(bias), 0).pow(2).sum() for bias in relation_biases(list(tables), edges, valid)).backward()
     assert all(torch.allclose(table.weight.grad, grad) for table, grad in zip(tables, wanted))
     assert all(table.weight.grad[0].eq(0).all() for table in tables)
+
+
+@pytest.mark.parametrize("backend", ["reference", "sdpa"])
+def test_a_block_on_the_real_tokens_only_computes_the_padded_blocks_values(backend):
+    """The global layers take only the real tokens (`Block.forward` with `slots`): each
+    real token's output, and the gradient it sends back, are those of the padded pass."""
+    from main.network.attention import relation_bias
+    from main.network.model import Block
+
+    torch.manual_seed(0)
+    block = Block(16, 4, 24, backend=backend)
+    table = torch.nn.Embedding(8, 4, padding_idx=0)
+    torch.nn.init.normal_(table.weight)
+    lengths = torch.tensor([5, 2, 7])
+    rows, pad = len(lengths), 7
+    valid = torch.arange(pad)[None, :] < lengths[:, None]
+    edges = torch.tensor([[0, 1, 2, 3], [0, 4, 0, 1], [2, 6, 5, 7], [1, 0, 1, 2]])
+    bias = relation_bias(table, edges, valid)
+    row = torch.repeat_interleave(torch.arange(rows), lengths)
+    starts = lengths.cumsum(0) - lengths
+    slots = row * pad + torch.arange(int(lengths.sum())) - starts[row]
+    real = torch.randn(int(lengths.sum()), 16, requires_grad=True)
+    padded = real.new_zeros(rows * pad, 16).index_copy(0, slots, real).view(rows, pad, 16)
+    expected = block(padded, valid, bias).reshape(rows * pad, 16)
+    flat = block(real, valid, bias, slots)
+    torch.testing.assert_close(flat, expected.index_select(0, slots), rtol=1e-5, atol=1e-6)
+    # The padding of the padded pass stays zero.
+    assert expected.view(rows, pad, 16)[~valid].abs().max() == 0
+    weights = torch.randn_like(flat)
+    (gradient,) = torch.autograd.grad((expected.index_select(0, slots) * weights).sum(), real)
+    (flat_gradient,) = torch.autograd.grad((flat * weights).sum(), real)
+    torch.testing.assert_close(flat_gradient, gradient, rtol=1e-5, atol=1e-6)
+
+
+def test_a_strict_resume_takes_the_profiles_capacity_but_nothing_the_optimizer_was_built_under():
+    """How a logical batch is split and packed (budgets, buckets, loader processes) never
+    changes its samples or weights: a resumed run takes the profile's. The rest must agree."""
+    saved = TrainConfig(token_budget=49152, microbatch_size=512, loader_workers=2, loader_feeders=2)
+    profile = replace(saved, token_budget=98304, microbatch_size=256, loader_workers=4, loader_feeders=3,
+                      token_buckets=[64, 128, 256, 4096], other_temperature=0.7)
+    resumed = saved.with_sampling(profile)
+    assert (resumed.token_budget, resumed.microbatch_size, resumed.loader_workers, resumed.loader_feeders) == \
+        (98304, 256, 4, 3)
+    assert resumed.token_buckets == [64, 128, 256, 4096] and resumed.other_temperature == 0.7
+    with pytest.raises(ValueError, match="logical_batch_size"):
+        saved.with_sampling(replace(profile, logical_batch_size=1024))

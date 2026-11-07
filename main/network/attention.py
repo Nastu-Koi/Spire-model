@@ -149,7 +149,13 @@ class Attention(nn.Module):
         self.output = nn.Linear(width, width, bias=False)
         self.backend = backend
 
-    def forward(self, x, valid, bias):
+    def forward(self, x, valid, bias, slots=None):
+        """Attention over [sequences, tokens, width]; or, with `slots`, over the real tokens
+        only ([real tokens, width], each at its slot of the [sequences × tokens] layout
+        `valid` describes): the projections and norms see no padding, and only q, k and v
+        are laid out padded for the attention itself."""
+        if slots is not None:
+            return self._packed(x, valid, bias, slots)
         batch_size, tokens, width = x.shape
         q, k, v = (
             self.qkv(x)
@@ -159,18 +165,34 @@ class Attention(nn.Module):
         )
         # Under autocast the norm may return float32; SDPA wants q, k and v alike.
         q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
+        out = self._attend(q, k, v, bias, x.device.type)
+        out = out.transpose(1, 2).reshape(batch_size, tokens, width)
+        return self.output(out) * valid.unsqueeze(-1)
+
+    def _packed(self, x, valid, bias, slots):
+        sequences, tokens = valid.shape
+        width = x.shape[-1]
+        q, k, v = self.qkv(x).view(-1, 3, self.heads, self.head_dim).unbind(1)
+        q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
+        # A padded slot's q, k and v are zero, as the padded path's are (the norm of zero is
+        # zero): its key is masked by the bias, its query's output never read.
+        packed = torch.stack([q, k, v], 1).view(-1, 3 * width)
+        padded = packed.new_zeros((sequences * tokens, 3 * width)).index_copy(0, slots, packed)
+        q, k, v = padded.view(sequences, tokens, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+        out = self._attend(q, k, v, bias, x.device.type)
+        out = out.transpose(1, 2).reshape(sequences * tokens, width).index_select(0, slots)
+        return self.output(out)
+
+    def _attend(self, q, k, v, bias, device_type):
         if isinstance(bias, FlexBias):
-            out = _flex_attention(q, k, v, bias)
-        elif self.backend == "reference":
+            return _flex_attention(q, k, v, bias)
+        if self.backend == "reference":
             exact = torch.promote_types(q.dtype, torch.float32)
-            with torch.autocast(device_type=x.device.type, enabled=False):
+            with torch.autocast(device_type=device_type, enabled=False):
                 scores = (
                     q.to(exact) @ k.to(exact).transpose(-1, -2) / math.sqrt(self.head_dim)
                 )
-                out = ((scores + bias.to(exact)).softmax(-1) @ v.to(exact)).to(v.dtype)
-        else:
-            out = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=bias.to(q.dtype), dropout_p=0.0
-            )
-        out = out.transpose(1, 2).reshape(batch_size, tokens, width)
-        return self.output(out) * valid.unsqueeze(-1)
+                return ((scores + bias.to(exact)).softmax(-1) @ v.to(exact)).to(v.dtype)
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=bias.to(q.dtype), dropout_p=0.0
+        )
