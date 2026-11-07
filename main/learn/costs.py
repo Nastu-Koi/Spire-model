@@ -4,10 +4,10 @@ A fight is counted in HP the way CombatSolver 0.44 counts a route
 (`CombatBeamSolver.HealthResourceCost`, `ActEndingBossPolicy`, `PotionUsePolicy`):
 
     cost = w·(entry HP − exit HP) + (entry max HP − exit max HP)
-           + Σ prices of the potions used + 100·death − bonus·growth events
+           + Σ prices of the potions used + death
 
 and a fight segment's return is −cost / 100: a death is about −1 and a point of HP
-about −0.01, the scale of the act groups' ±1. The weight w is 1/5 at the boss of the
+about −0.01, the scale of a run's ±1. The weight w is 1/5 at the boss of the
 first and second act, whose HP the act's end heals back, and 1 elsewhere (`relief`).
 A potion's price is the price table's (`Prices`): the solver's three tiers at 7, 9
 and 11, and 1 in the run's last fight, where nothing is left to keep a potion for.
@@ -16,21 +16,15 @@ so a potion drunk is worth no more kept. Priced, the potions would make a death 
 potions drunk cost more than one without, and a group whose segments all died would
 teach only to keep them.
 Anything with the same `price(potion, fight)` serves as the prices: the returns are
-counted from the records whenever they are wanted, so other prices (a fitted table)
-price the same fights again without playing them again.
+counted from the records whenever they are wanted. A death costs `DEATH` (100), or with
+`ByEnemies` by the share of the enemies' HP left at the fight's last decision (`death_price`,
+60 to 140): a death in a fight nearly won costs less than one in a fight barely begun.
 
 A fight's record is a dict with its kind (normal, elite, boss), act, `second_boss`,
 the run's `ascension`, the entry and exit HP and maximum HP (and those at its last
 decision, for a run that ends with it), the content ids of the potions used
-(`potions_used`), whether the player died (`died`), and what it leaves to grow on
-(`growth`, `relic_counters`). Nothing else of it is read.
-
-The growth reward (ticket 15 of .scratch/training-plan): what a fight leaves the rest of
-the run besides HP, which one fight's cost does not see, is worth `bonus` HP an event
-(`Growing`, `growth_events`): a card grown for the run, played or by a fatal blow
-(`main.play.fights.PLAYED`, `FATAL`), and a relic whose count carries to the next fight
-left close to its trigger (`RELIC_WINDOWS`). A fight the run ends in, by death or as its
-last, counts none: nothing grows on after it. Without a bonus the cost is as before.
+(`potions_used`), whether the player died (`died`), and the enemies' HP left and at
+its largest (`enemy_hp`, `enemy_peak`). Nothing else of it is read.
 
 The solver's premium on a revival (`DeathSavePremium`, 9 per HP it restored) is left
 out: at the 20-odd HP a fairy brings back it would make a revival cost more than
@@ -85,26 +79,6 @@ def relief(fight):
     return NONE if fight["ascension"] >= DOUBLE_BOSS else RUN_ENDING
 
 
-# Relics whose count the run keeps from fight to fight and the fights move: the count
-# that triggers them, and how far below it a fight may leave the count to have it count
-# as a growth event. The short ones count only at one below their trigger, the long
-# ones within three. The engine shows the count modulo the trigger (`DisplayAmount`).
-RELIC_WINDOWS = {
-    "RELIC.HAPPY_FLOWER": (3, 1), "RELIC.FAKE_HAPPY_FLOWER": (5, 1), "RELIC.PENDULUM": (3, 1),
-    "RELIC.POLLINOUS_CORE": (4, 1), "RELIC.IRON_CLUB": (4, 1), "RELIC.JOSS_PAPER": (5, 1),
-    "RELIC.NUNCHAKU": (10, 3), "RELIC.PEN_NIB": (10, 3), "RELIC.TUNING_FORK": (10, 3), "RELIC.GALACTIC_DUST": (10, 3),
-}
-
-
-def growth_events(fight):
-    """A fight's growth events: its cards' (`growth`) and its relics left near their
-    trigger at its end (`relic_counters`, `RELIC_WINDOWS`). A record without either has none."""
-    relics = sum(1 for relic, count in (fight.get("relic_counters") or {}).items()
-                 if relic in RELIC_WINDOWS and RELIC_WINDOWS[relic][0] - RELIC_WINDOWS[relic][1]
-                 <= count <= RELIC_WINDOWS[relic][0] - 1)
-    return sum((fight.get("growth") or {}).values()) + relics
-
-
 def tier(potion):
     """The solver's tier of a potion (a content id): 0 base, 1 elevated, 2 high."""
     return 2 if potion in HIGH else 1 if potion in ELEVATED else 0
@@ -133,28 +107,40 @@ class Prices:
         return float((self.final if relief(fight) == RUN_ENDING else self.tiers)[tier(potion)])
 
 
-FIXED = Prices()  # the fixed prices, those the solver's demonstrations are solved at
+FIXED = Prices()  # the fixed prices, the solver's
+
+
+# A death by the share of the enemies' HP left at the fight's last decision (ticket 52 of
+# .scratch/training-plan): the flat DEATH's mean on the start's boss deaths (share 0.32), spread
+# as far as the share tells how winnable the fight was.
+DEATH_NEAR, DEATH_SLOPE, DEATH_FAR = 60.0, 125.0, 140.0
+
+
+def death_price(share):
+    """What a death costs, in HP, with `share` of the enemies' HP left."""
+    return min(DEATH_FAR, DEATH_NEAR + DEATH_SLOPE * share)
 
 
 @dataclass(frozen=True, slots=True)
-class Growing:
-    """`prices` and a growth reward: each of a fight's growth events (`growth_events`)
-    takes `bonus` HP off its cost. Serves as the prices do (`price`)."""
+class ByEnemies:
+    """`prices` with a death priced by the enemies' HP left (`death_price`) where the record
+    knows it (`enemy_hp`, `enemy_peak`), at DEATH where it does not. Serves as the prices do."""
 
     prices: object
-    bonus: float
-
-    def __post_init__(self):
-        if not self.bonus > 0:
-            raise ValueError("A growth reward is a positive number of HP")
 
     def price(self, potion, fight):
         return self.prices.price(potion, fight)
 
+    def death(self, fight):
+        if not fight.get("enemy_peak"):
+            return DEATH
+        return death_price(fight["enemy_hp"] / fight["enemy_peak"])
 
-def with_growth(prices, bonus):
-    """`prices` with a growth reward of `bonus` HP an event; `prices` alone without one."""
-    return Growing(prices, float(bonus)) if bonus else prices
+    def describe(self):
+        inner = self.prices
+        tables = (dict(tiers=list(inner.tiers), final=list(inner.final), free=sorted(inner.free))
+                  if isinstance(inner, Prices) else type(inner).__name__)
+        return dict(death=dict(near=DEATH_NEAR, slope=DEATH_SLOPE, far=DEATH_FAR), prices=tables)
 
 
 class Cost(NamedTuple):
@@ -163,12 +149,11 @@ class Cost(NamedTuple):
     hp: float  # w·(entry HP − exit HP)
     max_hp: float  # entry max HP − exit max HP: a gain lowers the cost
     potions: float  # the prices of the potions used, 0 for a death
-    death: float  # 100 for dying
-    growth: float = 0.0  # −bonus·growth events: a fight that grows the run costs less
+    death: float  # DEATH for dying, or the prices' own (`ByEnemies.death`)
 
     @property
     def total(self):
-        return self.hp + self.max_hp + self.potions + self.death + self.growth
+        return self.hp + self.max_hp + self.potions + self.death
 
 
 def cost(fight, prices):
@@ -181,8 +166,7 @@ def cost(fight, prices):
     that ends with the fight won (the final boss) has no decision after it: there the
     HP at the fight's last decision (`last_hp`, `last_max_hp`) stands for the exit, and
     a record without either counts that item as 0. Anywhere else a missing exit is an
-    error. With a growth reward (`Growing`) each growth event takes its bonus off,
-    except in a fight the run ends in."""
+    error."""
     stance = relief(fight)
     died = bool(fight["died"])
     ended = died or stance == RUN_ENDING  # no decision after the fight to read the HP from
@@ -202,8 +186,7 @@ def cost(fight, prices):
         hp=0.0 if hp_after is None else HP_WEIGHTS[stance] * (fight["entry_hp"] - hp_after),
         max_hp=0.0 if max_hp_after is None else float(fight["entry_max_hp"] - max_hp_after),
         potions=sum((prices.price(potion, fight) for potion in priced), 0.0),
-        death=DEATH if died else 0.0,
-        growth=0.0 if ended or not isinstance(prices, Growing) else -prices.bonus * growth_events(fight))
+        death=(getattr(prices, "death", None) or (lambda _: DEATH))(fight) if died else 0.0)
 
 
 def fight_return(fight, prices):

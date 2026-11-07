@@ -7,8 +7,8 @@ entered, before the fight's start acted on it (relics' heals, gold, potions and 
 the enemies' HP, the opening shuffle), and enters the same fight again as it began:
 the same actions play it the same way (`fight_resume_command`,
 `CliEngine.resume_fight`). Written at a map decision it goes on from the map
-(`CliEngine.resume`). Act groups cut runs at both
-(`main/play/groups.py`). `anchor_state` serializes the state with the room already
+(`CliEngine.resume`). The fight groups resume at a fight's entry save
+(`main/play/fight_groups.py`). `anchor_state` serializes the state with the room already
 entered and does not serve.
 
 The engine returns with a continue save the public history its run had observed as
@@ -138,4 +138,3 @@ def fight_resume_command(row):
         raise ProtocolError("The fight has no entry save")
     return dict(cmd="resume_fight", **resume_fields(row["save"]), encounter=row["encounter"], act_floor=row["floor"],
                 map_point_type=row["map_point_type"], second_boss=bool(row.get("second_boss")))
-

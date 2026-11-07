@@ -34,7 +34,7 @@ GROUPED = (tuple(range(7)), tuple(range(7, BUCKETS)))
 # and "kinds" are the fields of the pack's new tokens.
 GLOBAL = ("rows", "ids", "kinds", "lengths", "reference_targets", "reference_sources",
           "reference_roles", "token_programs", "relation_observation", "relation_query",
-          "relation_key", "relation_role", "actions", "legal", "explore", "rank",
+          "relation_key", "relation_role", "actions", "legal",
           "token_rows", "new_token_rows")
 GROUP = ("rows", "ids", "kinds", "lengths", "edge_program", "edge_source", "edge_target",
          "edge_relation", "binding_targets", "binding_sources", "binding_roles", "slots", "nodes")
@@ -132,8 +132,8 @@ def pack(decisions, observations, sent):
         before = set(vocabulary.unregistered())
     integers, numbers = [EMPTY] * INTEGERS, [np.zeros(0, dtype=np.float32)] * NUMBERS
     counts, widths = np.zeros(COUNTS, dtype=np.int64), np.zeros(WIDTHS, dtype=np.int64)
-    if decisions.masks.shape != batch.actions.shape or decisions.explore.shape != batch.actions.shape:
-        raise ValueError("Legal and exploration masks must cover the action slots")
+    if decisions.masks.shape != batch.actions.shape:
+        raise ValueError("The legal masks must cover the action slots")
 
     def rows(first, number, fields, keep):
         if isinstance(fields, Rows):
@@ -161,8 +161,7 @@ def pack(decisions, observations, sent):
     for name, values in (
         ("lengths", batch.lengths), ("reference_targets", batch.reference_targets),
         ("reference_sources", batch.reference_sources), ("reference_roles", batch.reference_roles),
-        ("actions", batch.actions), ("legal", decisions.masks), ("explore", decisions.explore),
-        ("rank", decisions.rank),
+        ("actions", batch.actions), ("legal", decisions.masks),
     ):
         integers[GLOBAL.index(name)] = values.numpy().ravel()
     for column, name in enumerate(GLOBAL[8:12]):
@@ -339,6 +338,5 @@ def unpack(messages, tables):
         tables,
     )
     legal = _padded(slots, field(GLOBAL.index("legal")).bool())
-    explore = _padded(slots, field(GLOBAL.index("explore")).bool())
-    return Decisions(batch, legal, explore, field(GLOBAL.index("rank"))), sorted(
+    return Decisions(batch, legal), sorted(
         {name for message in messages for name in message[3]})

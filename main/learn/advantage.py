@@ -1,6 +1,7 @@
-"""The advantage file of a round of act groups, kept beside each wave's shards.
+"""The advantage file of a round's wave, kept beside the wave's shards.
 
-A wave's advantages (`main/learn/groups.py`) are written once, into the wave's
+A wave's advantages (an outside round's GAE, `main/iterate.py`; a fight round's,
+`main/learn/fight_groups.py`) are written once, into the wave's
 directory beside its shards (`advantages.json.gz`), with what they were computed from.
 The shards are not touched. A decision is named by its run and its place among the
 run's macro-actions, as `data.Sample` names it; each entry keeps the decision's value

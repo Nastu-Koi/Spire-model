@@ -1,22 +1,21 @@
-"""Each fight a segment plays: its record and its entry save (`main.play.fights`), kept
-by the run (`RolloutRunner.run(fight_entries=True)`) and written by every wave of a
-round (`sample_groups(fight_entries=True)`)."""
+"""Each fight a run plays: its record and its entry save (`main.play.fights`), kept by the
+run (`RolloutRunner.run(fight_entries=True)`) and written by a round that records its fights
+(`iterate.sample_runs(fight_entries=True)`)."""
 
 import json
 from pathlib import Path
 
 import pytest
 
-from main.cli import parser
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS
 from main.env.saves import FightTracker
 from main.play.fights import FILE, ROW, SAVES, FightLog, fight_rows, state
-from main.play.groups import groups_summary, read_save, sample_groups
+from main.iterate import WAVE, sample_runs
+from main.play.groups import groups_summary, read_save
 from main.play.rollout import RolloutRunner, play, stand
 from main.play.sampling import Samplers
 from main.tests.journeys import TEMPERATURES, Journey, learner
-from main.tests.test_iterate import driver, settings, world  # noqa: F401  (`world` is a fixture)
 
 ROOMS, ACTS = 6, 2  # three acts of two rooms
 
@@ -88,7 +87,7 @@ def test_a_fights_record_runs_from_its_first_decision_to_the_first_after_it():
         entry_state=dict(act=1, floor=3, act_floors=None, hp=50, max_hp=80, potions=["POTION.FIRE"], capacity=3,
                          deck=dict(cards=0, attacks=0, skills=0, powers=0, curses=0, statuses=0, upgraded=0),
                          relics=0),
-        growth={}, relic_counters={}, run_id="r", group="g", character="Silent", seed="S", ascension=2)
+        enemy_hp=None, enemy_peak=None, run_id="r", group="g", character="Silent", seed="S", ascension=2)
     # A fight an event began has no entry save; died in it, the run's terminal frame has
     # no player: no HP left, the max HP of its last decision.
     assert second["save"] is None and engine.saves == 1
@@ -213,21 +212,17 @@ def test_a_run_keeps_its_fights_records_and_plays_as_it_does_without():
         records[2]["act"], records[2]["floor"], records[2]["kind"], records[2]["encounter"])
     frames = [step["frame"] for macro in again["macros"] for step in macro["steps"]]
     assert stand(frames[0])[:2] == (2, 1)
-    # Stopped at an act with its records kept, a segment says where it stood there.
-    assert again["cut_state"]["act"] == 3 and again["cut_state"]["hp"] == 70
     # Without entry saves the records are kept alone.
     alone = played.run(Journey(4, 2, rooms=ROOMS, acts=ACTS), "Regent", "seed", resume=third, until_act=3,
                        run_id="r:f3", group="r:f3", fight_entries=True, entry_saves=False)
     assert [record["save"] for record in alone["fight_records"]] == [None] * len(again["fight_records"])
     assert [record["entry_hp"] for record in alone["fight_records"]] == [r["entry_hp"] for r in again["fight_records"]]
-    assert "cut_state" not in played.run(Journey(4, 2, rooms=ROOMS, acts=ACTS), "Regent", "seed", resume=third,
-                                         until_act=3, run_id="r:f3", group="r:f3")
     # Lost in its last fight, a run's record says so.
     lost = played.run(Doomed(4, 2, rooms=3), "Regent", "seed", fight_entries=True)
     assert lost["status"] == "complete" and lost["victory"] is False
     assert [record["died"] for record in lost["fight_records"]] == [False, False, True]
     assert (lost["fight_records"][-1]["exit_hp"], lost["fight_records"][-1]["exit_max_hp"]) == (0, 80)
-    # Only the segments of act groups keep them.
+    # Only the runs of a training round keep them.
     with pytest.raises(ValueError, match="segments"):
         play(Journey(4, 2), played, ("Regent", "seed", Path("x.json")), fight_entries=True)
 
@@ -279,8 +274,6 @@ def test_a_fight_past_its_own_step_limit_is_lost_long_before_the_run_limit():
     assert [record["died"] for record in run["fight_records"]] == [False, False, True]
     # The fights before it were not cut: the count begins again with each fight.
     assert sum(macro["fight"] == 3 for macro in run["macros"]) <= 12
-    # A runner made from it keeps the limit, and the sampling processes are sent it.
-    assert played.variant(greedy_fights=True).max_fight_steps == 12
     with pytest.raises(ValueError):
         RolloutRunner(policy.model, policy.vocabulary, max_fight_steps=0)
 
@@ -289,52 +282,33 @@ def chain():
     return Evented(4, 2, rooms=ROOMS, acts=ACTS)
 
 
-def test_a_round_with_fight_entries_writes_each_waves_fights_and_their_saves(tmp_path):
+def test_a_round_with_fight_entries_writes_its_fights_and_their_saves(tmp_path):
     policy = learner()
     seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
     with Samplers(chain, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        summary = sample_groups(pool, runner(policy), seeds, tmp_path / "kept", n=2, m=[1, 1], fight_entries=True)
-        plain = sample_groups(pool, runner(policy), seeds, tmp_path / "plain", n=2, m=[1, 1])
+        summary = sample_runs(pool, runner(policy), seeds, tmp_path / "kept", None, fight_entries=True)
+        plain = sample_runs(pool, runner(policy), seeds, tmp_path / "plain", None)
     assert summary["fight_entries"] is True and "fight_entries" not in plain
     assert groups_summary(tmp_path / "kept") == summary
-    for wave in summary["waves"]:
-        directory = tmp_path / "kept" / wave
-        rows = fight_rows(tmp_path / "kept", wave)
-        written = summary[wave]["written"]
-        # Every segment fights in its act's two rooms; the first act's second fight an event began.
-        assert len(rows) == 2 * written and all(list(row) == list(ROW) for row in rows)
-        events = written if wave == "act1" else 0
-        assert summary[wave]["fights"] == dict(
-            records=2 * written, kinds=dict(boss=written, normal=written), died=0, saves=2 * written - events,
-            save_bytes=sum(path.stat().st_size for path in (directory / SAVES).iterdir()),
-            write_seconds=summary[wave]["fights"]["write_seconds"])
-        assert len(list((directory / SAVES).iterdir())) == 2 * written - events
-        segments = {run["run_id"]: run for window in RunShards(directory).windows(shards=1) for run in window}
-        for row in rows:
-            assert row["run_id"] in segments and row["group"] == segments[row["run_id"]]["group"]
-            assert (row["path"] is None) == row["from_event"]
-            if row["path"] is not None:
-                save = read_save(row["path"])
-                assert save["at"] == "fight" and save["fight"]["floor"] == row["floor"]
-                assert save["fight"]["encounter"] == row["encounter"] and save["fight"]["fight"] == row["fight"]
-        # The shards hold the segments as they are: no records, no saves.
-        assert not any("fight_records" in run for run in segments.values())
-    # Without fight entries a wave writes none.
-    for wave in plain["waves"]:
-        assert "fights" not in plain[wave]
-        assert not (tmp_path / "plain" / wave / FILE).exists() and not (tmp_path / "plain" / wave / SAVES).exists()
-
-
-def test_every_wave_of_a_run_records_its_fights_and_they_go_at_its_cleanup(world):
-    state = driver(world, eval_seeds=None).run(1)
-    entry = state["iterations"]["0"]
-    # Every segment of these rooms fights twice in its act.
-    written = {wave: sum(outcomes.values()) for wave, outcomes in entry["sample"]["outcomes"].items()}
-    assert {wave: fights["records"] for wave, fights in entry["sample"]["fights"].items()} == {
-        wave: 2 * count for wave, count in written.items()}
-    assert all(fights["saves"] == fights["records"] for fights in entry["sample"]["fights"].values())
-    # Read by nothing after the update, the records and saves go with the round's shards.
-    for wave in written:
-        directory = world.output / "groups/round-0" / wave
-        assert not (directory / SAVES).exists() and not (directory / FILE).exists()
-        assert "fights" in json.loads((directory / "summary.json").read_text())
+    directory = tmp_path / "kept" / WAVE
+    rows = fight_rows(tmp_path / "kept", WAVE)
+    written = summary[WAVE]["written"]
+    # Every run fights in each of its rooms; the second room's fight an event began.
+    assert written == len(CHARACTERS) and len(rows) == ROOMS * written and all(list(row) == list(ROW) for row in rows)
+    assert summary[WAVE]["fights"] == dict(
+        records=ROOMS * written, kinds=dict(boss=ROOMS // ACTS * written, normal=(ROOMS - ROOMS // ACTS) * written),
+        died=0, saves=(ROOMS - 1) * written, save_bytes=sum(path.stat().st_size for path in (directory / SAVES).iterdir()),
+        write_seconds=summary[WAVE]["fights"]["write_seconds"])
+    runs = {run["run_id"]: run for window in RunShards(directory).windows(shards=1) for run in window}
+    for row in rows:
+        assert row["run_id"] in runs and row["group"] == runs[row["run_id"]]["group"]
+        assert (row["path"] is None) == row["from_event"]
+        if row["path"] is not None:
+            save = read_save(row["path"])
+            assert save["at"] == "fight" and save["fight"]["floor"] == row["floor"]
+            assert save["fight"]["encounter"] == row["encounter"] and save["fight"]["fight"] == row["fight"]
+    # The shards hold the runs as they are: no records, no saves.
+    assert not any("fight_records" in run for run in runs.values())
+    # Without fight entries a round writes none.
+    assert "fights" not in plain[WAVE]
+    assert not (tmp_path / "plain" / WAVE / FILE).exists() and not (tmp_path / "plain" / WAVE / SAVES).exists()

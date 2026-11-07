@@ -12,11 +12,9 @@ from pathlib import Path
 import orjson
 
 from main.env.protocol import CHARACTERS, SCHEMA, ProtocolError, segment_key, validate_frame
-from main.encoding.frames import clean_frame
 from main.env.rewards import require_reward_version
 from main.env.control import CONTROL_VERSION, controller_for, is_policy_frame, policy_macros
 from main.data.index import INDEX, read_index, row_source, sample_source
-from main.env.seeds import seed_group
 
 
 SOURCES = {"demonstration", "recorder_bc", "independent", "rollout", "evaluation"}
@@ -150,83 +148,6 @@ def validate_run(run, *, on_policy=False):
     return run
 
 
-def audit_files(paths, accepted, quarantine):
-    accepted, quarantine = Path(accepted), Path(quarantine)
-    accepted.parent.mkdir(parents=True, exist_ok=True)
-    quarantine.parent.mkdir(parents=True, exist_ok=True)
-    counts = Counter()
-    identities = set()
-    with accepted.open("w") as good, quarantine.open("w") as bad:
-        for path in paths:
-            try:
-                run = json.loads(Path(path).read_text())
-                validate_run(run)
-                identity = run["run_id"]
-                if identity in identities:
-                    raise ProtocolError("Duplicate complete-run identity")
-                identities.add(identity)
-                for macro in run["macros"]:
-                    for step in macro.get("steps", ()):
-                        step["frame"] = clean_frame(step["frame"])
-                counts.update(run["character"] + "/" + macro["phase"] for macro in policy_macros(run))
-                good.write(json.dumps(run, allow_nan=False) + "\n")
-                counts["accepted_runs"] += 1
-            except (ValueError, KeyError, TypeError, OSError, ProtocolError) as exc:
-                bad.write(json.dumps({"path": str(path), "reason": str(exc)}) + "\n")
-                counts["quarantined_runs"] += 1
-    return dict(counts)
-
-
-def load_runs(path):
-    """Every run of a small data set, in memory. Imports too large for that are
-    read through RunShards instead."""
-    path = Path(path)
-    if path.is_dir():
-        runs = [json.loads(p.read_text()) for p in sorted(path.glob("*.json"))]
-    elif path.name.endswith(".jsonl.gz"):
-        with gzip.open(path, "rt", encoding="utf-8") as stream:
-            runs = [json.loads(line) for line in stream if line.strip()]
-    elif path.suffix == ".jsonl":
-        runs = [
-            json.loads(line) for line in path.read_text().splitlines() if line.strip()
-        ]
-    else:
-        data = json.loads(path.read_text())
-        runs = data if isinstance(data, list) else [data]
-    for run in runs:
-        validate_run(run)
-    identities = [r["run_id"] for r in runs]
-    if len(identities) != len(set(identities)):
-        raise ProtocolError("Duplicate run identity")
-    return runs
-
-
-# The share of seeds whose runs are never trained on: about one in fifty, which of the
-# imported demonstrations is about a hundred thousand macro-actions, hundreds in every
-# (character, phase) group. They are only ever scored (`Learner.evaluate_bootstrap`).
-HELDOUT_FRACTION = 0.02
-
-
-def held_out(run, fraction=HELDOUT_FRACTION):
-    """Whether a run's seed falls in the held-out part. The side is a function of the
-    seed group alone (the first 32 bits of its fingerprint, as a fraction of 2**32, under
-    `fraction`): every run and fragment of one seed lands on the same side, in whatever
-    shard it is stored, whatever else the data set holds and however it was imported."""
-    from main.env.protocol import fingerprint
-
-    key = seed_group(run)
-    return int(fingerprint(key)[:8], 16) / 2**32 < fraction
-
-
-def split_runs(runs, fraction=HELDOUT_FRACTION):
-    """(training, held-out) runs in memory: every seed goes whole to one side, and
-    adjacent decisions are never split."""
-    train, held = [], []
-    for run in runs:
-        (held if held_out(run, fraction) else train).append(run)
-    return train, held
-
-
 def macro_count(runs):
     """The policy macro-actions of runs in memory."""
     return sum(1 for run in runs for _ in policy_macros(run))
@@ -254,7 +175,7 @@ class RunShards:
     The index holds one small row per run (identity, seed, character, macro counts
     by phase, source, shard), so splits and sample weights need no pass over the
     data. `directory` is one data directory or a list of them, read as one data
-    set: imports of demonstrations, or the waves of a round of act groups. A row of a directory after the first remembers which it is
+    set: the waves of the training's rounds. A row of a directory after the first remembers which it is
     (`root`); a shard is named by (root, file). The first directory's rows are kept
     as they are read, so the large one goes first: every feeder holds the index.
     """
@@ -283,32 +204,6 @@ class RunShards:
 
     def __len__(self):
         return len(self.rows)
-
-    def split(self, fraction=HELDOUT_FRACTION):
-        """(training, held-out) parts, by seed (`held_out`), over the same shards."""
-        parts = [], []
-        for row in self.rows:
-            parts[held_out(row, fraction)].append(row)
-        return RunShards(self.directories, parts[0]), RunShards(self.directories, parts[1])
-
-    def at_ascension(self, ascension):
-        """The runs played at `ascension`, over the same shards."""
-        if any("ascension" not in row for row in self.rows):
-            raise ProtocolError("The policy index predates ascensions; rebuild it with python -m main reindex")
-        return RunShards(self.directories, [row for row in self.rows if row["ascension"] == ascension])
-
-    def combat_from(self, directories):
-        """The data set with its fights taken from `directories` alone, which are some
-        of its own: a run that holds combat macro-actions stays where it is one of
-        theirs, and every run without them stays. A fight is a sample group of its own,
-        so what is left of the other directories is their decisions outside combat."""
-        own = [path.resolve() for path in self.directories]
-        named = [Path(path).resolve() for path in directories]
-        if any(path not in own for path in named):
-            raise ProtocolError("--combat-from names directories of --data")
-        roots = {own.index(path) for path in named}
-        return RunShards(self.directories, [row for row in self.rows
-                                            if "combat" not in row["phases"] or row.get("root", 0) in roots])
 
     @property
     def counts(self):
@@ -416,28 +311,6 @@ class RunShards:
             yield self.read(names)
 
 
-def split_held_out(runs, fraction=HELDOUT_FRACTION):
-    """(training part, held-out part) of `runs`, a list in memory or RunShards: the
-    one rule, `held_out`, whatever form the data takes."""
-    if isinstance(runs, RunShards):
-        return runs.split(fraction)
-    return split_runs(runs, fraction)
-
-
-def at_ascension(runs, ascension):
-    """The runs of `runs` played at `ascension`, a list in memory or RunShards."""
-    if isinstance(runs, RunShards):
-        return runs.at_ascension(ascension)
-    return [run for run in runs if run.get("ascension") == ascension]
-
-
-def combat_from(runs, directories):
-    """`runs` with its fights taken from `directories` alone (RunShards.combat_from)."""
-    if not isinstance(runs, RunShards):
-        raise ProtocolError("--combat-from tells sharded data directories apart")
-    return runs.combat_from(directories)
-
-
 def extent(runs):
     """How much data `runs` is: its sample groups, policy macro-actions and seeds."""
     if isinstance(runs, RunShards):
@@ -468,12 +341,6 @@ class Sample:
     old_log_prob: float | None = None
     temperature: float | None = None
     advantage: float | None = None
-    # A decision of it was explored (a candidate outside fights other than the policy's
-    # most likely) or forked (taken at a hindsight fork), not drawn from the policy
-    # (`RolloutRunner`): the update learns the one by its score and holds the other on
-    # both sides (`main/learn/clipped.py`).
-    explored: bool = False
-    forked: bool = False
     _lengths: tuple[tuple[int, int], ...] | None = field(
         default=None, repr=False, compare=False
     )
@@ -482,9 +349,7 @@ class Sample:
 def _sample(run, macro, weight, source, index):
     branches = sum(is_policy_frame(step["frame"]) for step in macro["steps"])
     return Sample(macro, run["character"], run["run_id"], weight, macro["phase"], branches,
-                  run.get("ascension"), source, index, macro.get("old_log_prob"), macro.get("temperature"),
-                  explored=any(step.get("explored", False) for step in macro["steps"]),
-                  forked=any(step.get("forked", False) for step in macro["steps"]))
+                  run.get("ascension"), source, index, macro.get("old_log_prob"), macro.get("temperature"))
 
 
 def samples(runs, *, weights=None):

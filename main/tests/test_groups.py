@@ -1,7 +1,6 @@
-"""Act groups: segments of runs cut at the boundary acts and gone on from the saves
-there, sampled wave by wave (`main.play.groups`)."""
+"""A training round's wave of runs (`iterate.sample_runs`, `main.play.groups`), and segments
+of runs that stop at an act or go on from a save."""
 
-import json
 from collections import Counter
 
 import pytest
@@ -11,17 +10,17 @@ from main.data.index import read_index
 from main.data.shards import RunShards, validate_run
 from main.env.control import policy_macros
 from main.env.protocol import CHARACTERS, ProtocolError
-from main.learn.groups import advantages
+from main.iterate import WAVE, NO_ACT, sample_runs
 from main.learn.segments import read_waves
 from main.network.policy import prepare_replay
 from main.play import digests
-from main.play.groups import cuts, groups_summary, per_wave, resume_jobs, sample_groups, save_rows, start_jobs, waves
+from main.play.groups import groups_summary, start_jobs
 from main.play.rollout import RolloutRunner, stand
 from main.play.sampling import Samplers
 from main.tests.journeys import TEMPERATURES, Journey, learner
 
 ROOMS, ACTS = 6, 2  # three acts of two rooms
-BOUNDARIES = (2, 3)
+SEEDS = {character: [f"{character}-seed"] for character in CHARACTERS}
 
 
 def engine():
@@ -31,6 +30,12 @@ def engine():
 def runner(policy, iteration=0):
     return RolloutRunner(policy.model, policy.vocabulary, version=policy.policy_version, precision="no",
                          ascension=0, temperatures=TEMPERATURES, iteration=iteration)
+
+
+def play_round(policy, directory, *, played=None, seeds=SEEDS, fight_entries=False, ascensions=None, engines=4):
+    """A round of whole runs of `seeds` on synthetic engines, as an outside round plays them."""
+    with Samplers(engine, policy.model, policy.vocabulary, engines=engines, processes=2) as pool:
+        return sample_runs(pool, played or runner(policy), seeds, directory, ascensions, fight_entries)
 
 
 def frames(run):
@@ -97,169 +102,51 @@ def test_a_run_without_an_outcome_is_only_a_segment_that_reached_its_act():
         validate_run(bogus, on_policy=True)
 
 
-def test_the_waves_and_their_jobs_are_named_by_where_they_start():
-    assert waves((2, 3)) == ["act1", "act2", "act3"] and waves((3,)) == ["act1", "act3"]
-    assert cuts((2, 3)) == [("act", 2), ("act", 3)]
-    for wrong in ((), (1,), (3, 2), (2, 2)):
-        with pytest.raises(ValueError):
-            waves(wrong)
-    assert per_wave(8, 2) == [8, 8] and per_wave([4, 8], 2) == [4, 8] and per_wave([5], 1) == [5]
-    for wrong in (([4, 8, 2], 2), (0, 1), ([], 1)):
-        with pytest.raises(ValueError):
-            per_wave(*wrong)
-    jobs = start_jobs({c: [f"{c}-1"] for c in CHARACTERS}, 2, "act1", ("act", 2))
-    assert len(jobs) == 10
+def test_a_rounds_jobs_are_whole_runs_named_by_their_seed():
+    jobs = start_jobs({c: [f"{c}-1"] for c in CHARACTERS}, 1, WAVE, ("act", NO_ACT))
+    assert len(jobs) == 5
     character, spec, _ = jobs[1]
-    assert spec == dict(seed=f"{character}-1", run_id=f"{character}:{character}-1:act1-1",
-                        group=f"{character}:{character}-1:act1", until_act=2)
-    rows = [dict(run_id="Ironclad:s:act1-0", group="Ironclad:s:act1", character="Ironclad", seed="s", act=2,
-                 path="saves/x.json.gz")]
-    jobs = resume_jobs(rows, 3, "act2", ("act", 3))
-    assert [spec["run_id"] for _, spec, _ in jobs] == [f"Ironclad:s:act1-0:act2-{k}" for k in range(3)]
-    assert all(spec["resume"] == "saves/x.json.gz" and spec["group"] == "Ironclad:s:act1-0:act2"
-               and spec["until_act"] == 3 for _, spec, _ in jobs)
-    assert all(spec["until_act"] is None for _, spec, _ in resume_jobs(rows, 1, "act3", None))
+    assert spec == dict(seed=f"{character}-1", run_id=f"{character}:{character}-1:{WAVE}-0",
+                        group=f"{character}:{character}-1:{WAVE}", until_act=NO_ACT)
+    jobs = start_jobs({"Ironclad": ["s"]}, 1, WAVE, ("act", NO_ACT), {"Ironclad": {"s": 7}})
+    assert jobs[0][1]["ascension"] == 7
 
 
-def test_act_groups_sample_the_waves_in_turn_and_keep_the_chains_they_won(tmp_path):
+def test_a_round_writes_one_wave_of_whole_runs_with_their_digest(tmp_path):
     policy = learner()
-    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
-    directory = tmp_path / "groups"
-    with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        summary = sample_groups(pool, runner(policy, iteration=1), seeds, directory, n=2, m=[2, 1],
-                                boundaries=BOUNDARIES)
-    assert summary == groups_summary(directory)
-    assert summary["waves"] == ["act1", "act2", "act3"] and summary["boundaries"] == [2, 3]
-    assert summary["cuts"] == [["act", 2], ["act", 3]]
-    assert (summary["groups"], summary["n"], summary["m"], summary["iteration"]) == (5, 2, [2, 1], 1)
-    assert summary["saves"] == {"act1": 10, "act2": 20}
-    first, second, last = (summary[wave] for wave in summary["waves"])
-    assert (first["wave"], first["until_act"], first["segments"], first["written"]) == ("act1", 2, 10, 10)
-    assert first["outcomes"] == {"reached": 10} and first["groups"] == 5
-    assert (second["until_act"], second["segments"], second["groups"]) == (3, 20, 10)
-    assert second["outcomes"] == {"reached": 20}
-    assert (last["until_act"], last["segments"], last["groups"]) == (None, 20, 20)
-    assert set(last["outcomes"]) <= {"win", "loss"} and sum(last["outcomes"].values()) == 20
-    # Every segment keeps its fights' frames.
-    assert all(summary[wave]["phases"].get("combat") for wave in summary["waves"])
-
-    rows = save_rows(directory, "act1")
-    assert len(rows) == 10 and all(row["act"] == 2 and row["at"] == "act" for row in rows)
-    assert all(row["act"] == 3 for row in save_rows(directory, "act2")) and save_rows(directory, "act3") == []
-    first_rows = list(read_index(directory / "act1"))
-    assert sorted(row["run_id"] for row in first_rows) == sorted(row["run_id"] for row in rows)
-    assert all(row["outcome"] == "reached" and row["victory"] is None and row["group"].endswith(":act1")
-               for row in first_rows)
-    second_rows = list(read_index(directory / "act2"))
-    assert {row["group"] for row in second_rows} == {row["run_id"] + ":act2" for row in rows}
-    last_rows = list(read_index(directory / "act3"))
-    assert {row["group"] for row in last_rows} == {row["run_id"] + ":act3" for row in save_rows(directory, "act2")}
-    assert all(type(row["victory"]) is bool and row["outcome"] in ("win", "loss") for row in last_rows)
-
-    # The shards read back as runs; a later wave's segment begins where its parent stopped.
-    for wave, act in (("act2", 2), ("act3", 3)):
-        for window_ in RunShards(directory / wave).windows(shards=1):
-            for run in window_:
-                assert run["segment"]["resumed"] is True and stand(frames(run)[0]) == (act, 1, None)
-                assert run["group"].endswith(f":{wave}") and "save" not in run
-                assert all(stand(frame)[0] == act for frame in frames(run))
-    for window_ in RunShards(directory / "act1").windows(shards=1):
-        for run in window_:
-            assert run["outcome"] == "reached" and all(stand(frame)[0] == 1 for frame in frames(run))
+    directory = tmp_path / "round"
+    summary = play_round(policy, directory)
+    assert groups_summary(directory) == summary and summary["waves"] == [WAVE] and summary["channels"]
+    wave = summary[WAVE]
+    assert wave["written"] == len(CHARACTERS) and sum(wave["outcomes"].values()) == len(CHARACTERS)
+    assert set(wave["outcomes"]) <= {"win", "loss"} and not wave["failed"]
+    rows = list(read_index(directory / WAVE))
+    assert sorted(row["run_id"] for row in rows) == sorted(f"{c}:{c}-seed:{WAVE}-0" for c in CHARACTERS)
+    # The digest holds every run's decisions, as the shards do.
+    segments = read_waves(directory, [WAVE])[WAVE]
+    runs = [run for window in RunShards(directory / WAVE).windows(shards=8) for run in window]
+    assert Counter(s.run_id for s in segments) == Counter(run["run_id"] for run in runs)
+    for segment, run in zip(sorted(segments, key=lambda s: s.run_id), sorted(runs, key=lambda r: r["run_id"])):
+        assert [d.index for d in segment.decisions] == [
+            index for index, macro in enumerate(run["macros"]) if macro in list(policy_macros(run))]
+        assert segment.outcome == run["outcome"]
+        validate_run(run, on_policy=True)
 
 
-
-def test_a_round_plays_each_group_at_its_seeds_ascension_and_its_later_waves_at_their_saves(tmp_path):
+def test_a_round_plays_each_run_at_its_seeds_ascension(tmp_path):
     policy = learner()
-    seeds = {character: [f"{character}-a", f"{character}-b"] for character in CHARACTERS}
-    ascensions = {character: {f"{character}-a": 0, f"{character}-b": 4} for character in CHARACTERS}
-    directory = tmp_path / "groups"
-    with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        summary = sample_groups(pool, runner(policy), seeds, directory, n=2, m=[1, 1], boundaries=BOUNDARIES,
-                                ascensions=ascensions)
-    assert summary["ascensions"] == "metadata/ascensions.json"
-    assert json.loads((directory / "metadata/ascensions.json").read_text()) == ascensions
-    for wave in summary["waves"]:
-        rows = list(read_index(directory / wave))
-        # Every segment is at its root seed's ascension, a later wave's through its save.
-        assert all(row["ascension"] == ascensions[row["character"]][row["seed"]] for row in rows)
-        counted = summary[wave]["by_ascension"]
-        assert {level: entry["written"] for level, entry in counted.items()} == Counter(str(r["ascension"]) for r in rows)
-        assert sum(sum(entry["outcomes"].values()) for entry in counted.values()) == summary[wave]["written"]
-    assert all(row["ascension"] == ascensions[row["character"]][row["seed"]]
-               for wave in ("act1", "act2") for row in save_rows(directory, wave))
-    # The advantages count each ascension's groups apart.
-    for wave, head in advantages(directory, processes=1).items():
-        levels = head["stats"]["by_ascension"]
-        assert set(levels) == {"0", "4"} and sum(entry["groups"] for entry in levels.values()) == head["stats"]["groups"]
-        assert all(entry["segments"] > 0 and entry["return_mean"] is not None for entry in levels.values())
+    levels = {character: {f"{character}-seed": number} for number, character in enumerate(CHARACTERS)}
+    summary = play_round(policy, tmp_path / "round", ascensions=levels)
+    runs = [run for window in RunShards(tmp_path / "round" / WAVE).windows(shards=8) for run in window]
+    assert {run["character"]: run["ascension"] for run in runs} == {c: n for n, c in enumerate(CHARACTERS)}
+    assert sum(entry["written"] for entry in summary[WAVE]["by_ascension"].values()) == len(CHARACTERS)
 
 
-def test_a_round_cut_off_goes_on_from_the_wave_it_was_in(tmp_path):
-    import gzip
-    import json
-
-    from main.data.index import INDEX
-
+def test_a_run_keeps_the_distribution_each_of_its_decisions_was_drawn_from(tmp_path):
     policy = learner()
-    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
-    directory = tmp_path / "groups"
-    with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        whole = sample_groups(pool, runner(policy), seeds, directory, n=2, m=[2, 2], boundaries=BOUNDARIES)
-        rows_before = {wave: list(read_index(directory / wave)) for wave in whole["waves"]}
-        stamps = {wave: (directory / wave / "summary.json").stat().st_mtime_ns for wave in ("act1", "act2")}
-
-        # Cut off in the last wave after five segments: the shards and the index of
-        # those stand, no summary says the wave or the round is finished.
-        (directory / "summary.json").unlink()
-        (directory / "act3" / "summary.json").unlink()
-        with gzip.open(directory / "act3" / INDEX, "rt", encoding="utf-8") as stream:
-            lines = stream.read().splitlines()
-        with gzip.open(directory / "act3" / INDEX, "wt", encoding="utf-8") as stream:
-            stream.write("\n".join(lines[:1 + 5]) + "\n")
-        with pytest.raises(FileExistsError):
-            sample_groups(pool, runner(policy), seeds, directory, n=2, m=[2, 2], boundaries=BOUNDARIES)
-        again = sample_groups(pool, runner(policy), seeds, directory, n=2, m=[2, 2], boundaries=BOUNDARIES,
-                              resume=True)
-    assert again["waves"] == whole["waves"] and again["saves"] == whole["saves"]
-    assert all((directory / wave / "summary.json").stat().st_mtime_ns == stamps[wave] for wave in stamps)
-    assert again["act3"]["resumed"] == 5 and again["act3"]["written"] == 40 and again["act3"]["segments"] == 40
-    rows = list(read_index(directory / "act3"))
-    assert [row["run_id"] for row in rows[:5]] == [row["run_id"] for row in rows_before["act3"][:5]]
-    assert sorted(row["run_id"] for row in rows) == sorted(row["run_id"] for row in rows_before["act3"])
-    assert again["act3"]["shards"] >= 2 and set(again["act3"]["contracts"]) == set(whole["act3"]["contracts"])
-    shards = RunShards(directory / "act3")
-    assert len(shards) == 40 and sum(len(window_) for window_ in shards.windows(shards=1)) == 40
-    for window_ in shards.windows(shards=1):
-        for run in window_:
-            validate_run(run)
-    assert groups_summary(directory)["act3"]["written"] == 40
-    assert again["act3"]["distributions"] and again["distributions"]
-    # The digest goes on too: a segment played again is its later line.
-    digested = read_waves(directory, ["act3"], processes=1)
-    (directory / "act3" / digests.FILE).rename(tmp_path / "act3.digest")
-    assert read_waves(directory, ["act3"], processes=1) == digested
-    (tmp_path / "act3.digest").rename(directory / "act3" / digests.FILE)
-
-    # A wave left without an index is set aside and played again.
-    (directory / "summary.json").unlink()
-    (directory / "act3" / "summary.json").unlink()
-    (directory / "act3" / INDEX).unlink()
-    with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        again = sample_groups(pool, runner(policy), seeds, directory, n=2, m=[2, 2], boundaries=BOUNDARIES,
-                              resume=True)
-    assert again["act3"]["resumed"] == 0 and again["act3"]["written"] == 40
-    assert (directory / "interrupted" / "act3.0").is_dir() and len(list(read_index(directory / "act3"))) == 40
-
-
-def test_a_segment_keeps_the_distribution_each_of_its_decisions_was_drawn_from(tmp_path):
-    policy = learner()
-    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
-    with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        summary = sample_groups(pool, runner(policy), seeds, tmp_path / "groups", n=2, m=[2, 2],
-                                boundaries=BOUNDARIES)
-    assert summary["distributions"] and all(summary[wave]["distributions"] for wave in summary["waves"])
-    shards = RunShards(tmp_path / "groups" / "act2")
+    summary = play_round(policy, tmp_path / "round")
+    assert summary["distributions"] and summary[WAVE]["distributions"]
+    shards = RunShards(tmp_path / "round" / WAVE)
     macros = [macro for window in shards.windows(shards=8) for run in window for macro in policy_macros(run)]
     for macro in macros:
         for step in macro["steps"]:
@@ -281,29 +168,6 @@ def test_a_segment_keeps_the_distribution_each_of_its_decisions_was_drawn_from(t
     assert (prepared.reference - again)[prepared.masks].abs().max() < 1e-4
 
 
-def test_a_wave_cut_off_leaves_no_summary_and_is_gone_on_with(tmp_path):
-    policy = learner()
-    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
-    directory = tmp_path / "groups"
-    seen = []
-
-    def cut(wave, index, run):
-        seen.append(wave)
-        if wave == "act3" and seen.count("act3") == 3:
-            raise KeyboardInterrupt
-
-    with pytest.raises(KeyboardInterrupt):
-        with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-            sample_groups(pool, runner(policy), seeds, directory, n=2, m=[2, 2], boundaries=BOUNDARIES, on_run=cut)
-    assert groups_summary(directory) is None and not (directory / "act3" / "summary.json").exists()
-    assert (directory / "act1" / "summary.json").exists() and (directory / "act2" / "summary.json").exists()
-    assert len(list(read_index(directory / "act3"))) >= 3
-    with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        again = sample_groups(pool, runner(policy), seeds, directory, n=2, m=[2, 2], boundaries=BOUNDARIES,
-                              resume=True)
-    assert again["act3"]["resumed"] >= 3 and again["act3"]["written"] == 40 and groups_summary(directory) == again
-
-
 def greedy(policy, iteration=0):
     return RolloutRunner(policy.model, policy.vocabulary, version=policy.policy_version, precision="no",
                          ascension=0, temperatures=TEMPERATURES, iteration=iteration, greedy_fights=True)
@@ -311,11 +175,9 @@ def greedy(policy, iteration=0):
 
 def test_a_round_with_greedy_fights_keeps_no_frames_of_its_fights(tmp_path):
     policy = learner()
-    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
-    directory = tmp_path / "groups"
-    with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        summary = sample_groups(pool, greedy(policy), seeds, directory, n=2, m=2, boundaries=BOUNDARIES)
-    assert summary["greedy_fights"] is True and summary["waves"] == ["act1", "act2", "act3"]
+    directory = tmp_path / "round"
+    summary = play_round(policy, directory, played=greedy(policy))
+    assert summary["greedy_fights"] is True and summary["waves"] == [WAVE]
     for wave in summary["waves"]:
         # The round's decisions are those outside the fights, the fights' selections counted nowhere.
         assert summary[wave]["phases"] and "combat" not in summary[wave]["phases"]
@@ -337,8 +199,3 @@ def test_a_round_with_greedy_fights_keeps_no_frames_of_its_fights(tmp_path):
         lines = list(digests.entries(directory / wave / digests.FILE))
         assert not any(decision[digests.FIELDS.index("fight")] for line in lines for decision in line["decisions"])
         assert sum(line["frameless"] for line in lines) == frameless > 0
-    # Without greedy fights the digest has none to count.
-    plain = tmp_path / "plain"
-    with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        sample_groups(pool, runner(policy), seeds, plain, n=2, m=2, boundaries=BOUNDARIES)
-    assert all(line["frameless"] == 0 for line in digests.entries(plain / "act1" / digests.FILE))

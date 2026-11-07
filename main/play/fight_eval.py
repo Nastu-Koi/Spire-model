@@ -48,7 +48,7 @@ COUNT = 440
 FIELDS = ("id", "character", "seed", "ascension", "kind", "act", "floor", "encounter", "second_boss")
 # A fight's record as a row keeps it (`fights.ROW`, less where it was played).
 RECORD = ("entry_hp", "entry_max_hp", "exit_hp", "exit_max_hp", "last_hp", "last_max_hp", "potions_used",
-          "opening_selection", "died", "decisions", "entry_state", "growth", "relic_counters")
+          "opening_selection", "died", "decisions", "entry_state")
 # The choices that set a fight up before its first play, by the relic that offers them
 # and what the selection looks like (`selection_context`).
 SETUP_SOURCES = (

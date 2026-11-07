@@ -1,24 +1,17 @@
-"""Fixed chests agree across rollout, Steam, demonstration import and BC weights."""
+"""Fixed chests agree across rollout, Steam and the training samples."""
 
-import gzip
-import json
 from copy import deepcopy
 
 import pytest
 
-from main.network.config import ModelConfig, TrainConfig
+from main.network.config import ModelConfig
 from main.env.control import CONTROL_VERSION
-from main.data.shards import RunShards, load_runs, samples as training_samples, validate_run
-from main.data.index import HEADER, index_row
-from main.demos.independent import convert_group
-from main.learn.loader import stream
+from main.data.shards import validate_run
 from main.network.model import PolicyNetwork
-from main.env.protocol import ProtocolError, action_semantics
+from main.env.protocol import ProtocolError
 from main.encoding.vocabulary import Vocabulary
 from main.play.rollout import RolloutRunner
 from main.steam import choose_action
-from main.play.testing import demonstration
-from main.tests.test_independent import samples
 from main.tests.test_reward_control import Policy, ScriptedEngine, policy_frame
 from main.tests.test_steam import Policy as SteamPolicy, message
 from main.env.treasure_rule import RULE_VERSION, collection_candidate
@@ -94,53 +87,3 @@ def test_steam_uses_the_same_chest_flow_without_calling_the_model():
     ):
         assert choose_action(policy, message("treasure", actions, context)) == expected
     assert policy.frames == []
-
-
-def test_independent_import_keeps_treasure_as_evidence_and_relic_choices_as_labels():
-    rows = samples()
-    chest = deepcopy(rows[0])
-    frame = policy_frame("treasure", ["OPEN_CHEST", "LEAVE_ROOM"], 0)
-    chest.update(observation=frame["public"], options=[action_semantics(c) for c in frame["legal"]["candidates"]])
-    chest["label"] = chest["options"][0]
-    chest["metadata"]["routing"] = dict(episode_id="chest", decision_id="open", state_version=0)
-    only = convert_group([chest])
-    assert only["macros"] == [] and training_samples([only]) == []
-    assert only["automatic_steps"] == len(only["environment_actions"]) == 1
-    mixed = convert_group([chest, *rows])
-    assert mixed["macros"] == convert_group(rows)["macros"]
-    assert mixed["environment_actions"][0]["frame"]["public"]["phase"] == "treasure"
-
-
-def test_sharded_and_in_memory_bc_exclude_chests_before_weighting_and_batching(tmp_path):
-    mixed = demonstration("Ironclad", "mixed", 4, 2)
-    frame = policy_frame("treasure", ["OPEN_CHEST", "LEAVE_ROOM", "DISCARD_POTION"], 0)
-    frame["contract"] = deepcopy(mixed["contract"])
-    chest = dict(phase="treasure", steps=[dict(frame=frame, candidate_ref="0:1", forced=False)])
-    mixed["macros"].insert(0, chest)
-    only = dict(mixed, run_id="only-chest", macros=[chest])
-    plain = demonstration("Ironclad", "plain", 4, 2)
-    runs = [only, mixed, plain]
-    shard = "data.jsonl.gz"
-    with gzip.open(tmp_path / shard, "wt") as out:
-        out.writelines(json.dumps(run) + "\n" for run in runs)
-    index = [index_row(r, shard, line) for line, r in enumerate(runs)]
-    with gzip.open(tmp_path / "index.jsonl.gz", "wt") as out:
-        out.write(json.dumps(HEADER) + "\n")
-        out.writelines(json.dumps(row) + "\n" for row in index)
-    dataset = RunShards(tmp_path)
-    assert [row["line"] for row in dataset.rows] == [1, 2]
-    assert len(dataset) == 2 and ("Ironclad", "treasure") not in dataset.counts
-    window = dataset.read([shard])
-    assert [r["run_id"] for r in window] == [mixed["run_id"], plain["run_id"]]
-    expected = training_samples(load_runs(tmp_path / shard))
-    for items in (training_samples(window, weights=dataset.weights), training_samples(runs)):
-        assert len(items) == len(expected) == sum(dataset.counts.values())
-        assert [i.weight for i in items] == [i.weight for i in expected]
-        assert sum(i.weight for i in items) == pytest.approx(1.0)
-        assert all(i.phase != "treasure" for i in items)
-    assert mixed["macros"][0] is chest  # Sampling did not overwrite historical evidence.
-    config = ModelConfig.tiny()
-    vocabulary = Vocabulary.from_frames([s["frame"] for i in expected for s in i.macro["steps"]], config)
-    training = TrainConfig(loader_workers=0, logical_batch_size=3, microbatch_size=3)
-    logical = list(stream(dataset, vocabulary, training, window_shards=1, shuffle=False))
-    assert [sum(len(items) for items, _ in batch) for batch in logical] == [3, 1]

@@ -11,22 +11,20 @@ from main.data.shards import samples
 from main.env.protocol import CHARACTERS
 from main.learn import advantage, batches, costs, streams
 from main.learn.clipped import with_advantages
-from main.learn.features import NAMES
 from main.learn.fight_groups import KIND, advantages, describe, wave_advantages, wave_steps
 from main.learn.segments import Decision, Segment
 from main.play.fight_groups import WAVE, sample_fight_groups
 from main.play.fights import FILE, fight_rows
-from main.play.groups import sample_groups
 from main.play.sampling import Samplers
 from main.tests.journeys import learner
 from main.tests.test_fight_groups import ACTS, ROOMS, Rooms, chain, runner
-from main.iterate import fight_cost, fight_groups_advantages
+from main.iterate import fight_cost, fight_groups_advantages, sample_runs
 
 FIRE, ROCK = "POTION.FIRE_POTION", "POTION.POTION_SHAPED_ROCK"
 
 
 def decision(index, key, action):
-    return Decision(index, key, (action,), [0.0] * len(NAMES))
+    return Decision(index, key, (action,))
 
 
 def segment(run_id, group, outcome, moves):
@@ -130,29 +128,6 @@ def test_other_prices_price_the_same_records_again():
     assert describe(costs.FIXED) == dict(tiers=[7.0, 9.0, 11.0], final=[1.0, 1.0, 1.0], free=[ROCK])
 
 
-def test_scaling_by_the_root_of_a_groups_spread_keeps_the_waves_total_and_moves_it_to_the_quiet_groups():
-    deaths, death_rows = elite_group("d")
-    quiet = [segment(f"q-{k}", "q", "reached", [("h0", "ab"[k % 2]), (f"h1-{k}", "x")]) for k in range(4)]
-    quiet_rows = [record(f"q-{k}", "q", exit=40 + k) for k in range(4)]
-    alike, alike_rows = uniform_group()
-    wave, rows = deaths + quiet + alike, death_rows + quiet_rows + alike_rows
-    plain, _ = wave_advantages(wave, rows, costs.FIXED)
-    scaled, _ = wave_advantages(wave, rows, costs.FIXED, sqrt_scale=True)
-
-    def total(runs, prefix=""):
-        return sum(abs(a) for run, entries in runs.items() if run.startswith(prefix) for _, _, a in entries)
-
-    assert total(scaled) == pytest.approx(total(plain))
-    assert total(scaled, "q") > total(plain, "q") and total(scaled, "d") < total(plain, "d")
-    # Within a group only the size changes, and the group's spread sets it; a uniform group stays at 0.
-    ratios = {round(a / p, 9) for run in scaled if run.startswith("d")
-              for (_, _, a), (_, _, p) in zip(scaled[run], plain[run]) if p}
-    assert len(ratios) == 1
-    assert total(scaled, "n") == 0
-    assert {run: [e[:2] for e in entries] for run, entries in scaled.items()} \
-        == {run: [e[:2] for e in entries] for run, entries in plain.items()}
-
-
 def test_dropping_the_uniform_groups_leaves_them_out_whole():
     elite, elite_rows = elite_group()
     alike, alike_rows = uniform_group()
@@ -196,7 +171,7 @@ def test_the_header_tells_each_kind_of_fight_how_its_groups_split():
     kinds = stats["kinds"]
     assert kinds["normal"] == dict(
         groups=1, segments=4, uniform_groups=1, return_mean=-0.07, within_variance=0.0, death_rate=0.0,
-        death_varies=0, all_died=0, growth_per_segment=0, growth_varies=0, potion_somewhere=0,
+        death_varies=0, all_died=0, potion_somewhere=0,
         potions_per_segment=0.0, potion_varies=0, users_minus_others_death=None, users_minus_others_hp_lost=None,
         n_hp_pairs=0, users_minus_others_cost=None)
     elite_kind = kinds["elite"]
@@ -234,40 +209,21 @@ def test_a_group_whose_segments_all_died_is_uniform_whatever_potions_they_drank(
     assert dropped["dropped"]["segments"] == 3
 
 
-def test_the_explored_decisions_advantages_are_told_apart_by_the_hp_they_were_made_at():
-    """Each explored decision's advantage goes to the band of its HP share (`HP_BANDS`)."""
-    def explored(index, key, hp):
-        features = [0.0] * len(NAMES)
-        features[NAMES.index("hp_ratio")] = hp
-        return Decision(index, key, ("potion",), features, explored=True)
-
-    members, rows = elite_group()
-    members[2].decisions[1] = explored(1, "f1b", 0.2)  # the potion user, which came out above the mean
-    members[3].decisions[1] = explored(1, "f1c", 0.5)  # the death
-    _, stats = wave_advantages(members, rows, costs.FIXED)
-    bands = stats["explored_by_hp"]
-    assert (bands["hp<0.3"]["decisions"], bands["hp<0.3"]["positive"]) == (1, 1)
-    assert (bands["hp<0.6"]["decisions"], bands["hp<0.6"]["negative"]) == (1, 1)
-    assert bands["hp>=0.6"]["decisions"] == 0
-    assert stats["explored"]["decisions"] == 2
-
-
 # ---- A round's fight groups ----
 
 def sampled_round(tmp_path):
-    """A round of act groups with greedy fights and its fight groups, three segments each."""
+    """A round of whole runs with greedy fights and its fight groups, three segments each."""
     policy = learner()
     seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
     greedy = runner(policy, greedy_fights=True)
     directory = tmp_path / "round"
     with Samplers(chain, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        sample_groups(pool, greedy, seeds, directory, n=2, m=[1, 1], fight_entries=True)
-        sample_fight_groups(pool, greedy.variant(greedy_fights=False), directory, 11, cost=fight_cost,
-                            key="test:0", size=3)
+        sample_runs(pool, greedy, seeds, directory, None, fight_entries=True)
+        sample_fight_groups(pool, runner(policy), directory, 11, cost=fight_cost, key="test:0", size=3)
     return policy, directory
 
 
-def test_a_rounds_fight_groups_are_priced_as_an_update_reads_an_act_wave(tmp_path):
+def test_a_rounds_fight_groups_are_priced_as_an_update_reads_a_wave(tmp_path):
     policy, directory = sampled_round(tmp_path)
     head = advantages(directory, costs.FIXED, processes=1)
     wave = directory / WAVE
@@ -317,30 +273,16 @@ def test_a_round_without_fight_groups_has_none_to_price(tmp_path):
     policy = learner()
     seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
     with Samplers(chain, policy.model, policy.vocabulary, engines=2) as pool:
-        sample_groups(pool, runner(policy, greedy_fights=True), seeds, tmp_path / "round", n=1, m=[1, 1])
+        sample_runs(pool, runner(policy, greedy_fights=True), seeds, tmp_path / "round", None)
     with pytest.raises(FileNotFoundError, match="fight groups"):
         advantages(tmp_path / "round", costs.FIXED)
-
-
-def test_prices_with_a_growth_reward_say_what_they_wrap():
-    """The header of fight groups priced with a growth reward says the reward and the
-    prices under it, so that a round at a fit's prices can be told from one at the fixed."""
-    class Fitted:
-        def price(self, potion, fight):
-            return 5.0
-
-        def describe(self):
-            return dict(kind="smoothed", digest="abc")
-
-    assert describe(costs.with_growth(Fitted(), 0.5)) == dict(growth=0.5, prices=dict(kind="smoothed", digest="abc"))
-    assert describe(costs.with_growth(costs.FIXED, 0.5))["prices"] == describe(costs.FIXED)
 
 
 # ---- Costs from each decision on (reward to go, ticket 56) ----
 
 def fought_at(index, key, hp, max_hp=80):
     """A decision of a fight at `hp`, its frame `key`."""
-    return Decision(index, key, ("x",), [0.0] * len(NAMES), state=(1, 7, hp, max_hp, 0, 0))
+    return Decision(index, key, ("x",), state=(1, 7, hp, max_hp, 0, 0))
 
 
 def to_go_group():
@@ -420,9 +362,8 @@ def test_a_rounds_fight_groups_are_priced_by_rewards_to_go_from_their_shards(tmp
     greedy = runner(policy, greedy_fights=True)
     directory = tmp_path / "round"
     with Samplers(rounds, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        sample_groups(pool, greedy, seeds, directory, n=2, m=[1, 1], fight_entries=True)
-        sample_fight_groups(pool, greedy.variant(greedy_fights=False), directory, 11, cost=fight_cost,
-                            key="test:0", size=3)
+        sample_runs(pool, greedy, seeds, directory, None, fight_entries=True)
+        sample_fight_groups(pool, runner(policy), directory, 11, cost=fight_cost, key="test:0", size=3)
     found = wave_steps(directory, WAVE, processes=1)
     assert len(found) == 21 and all(found.values())
     assert {round_ for macros in found.values() for round_, _ in macros.values()} <= {1, 2}

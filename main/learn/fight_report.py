@@ -28,8 +28,10 @@ A fight the run ended with, won, has no decision after it: its HP after is the H
 its last decision, for the solver's fights as for the policy's (`record`).
 """
 
+import json
 import math
 from collections import Counter, defaultdict
+from pathlib import Path
 
 from main.learn.costs import FIXED, KINDS, RUN_ENDING, cost, relief
 
@@ -126,8 +128,6 @@ def tally(rows, prices=FIXED):
     costs = [priced(row, prices)["cost"] for row in done]
     center, error = mean_error(cost["total"] for cost in costs)
     lost, lost_error = mean_error(map(hp_lost, done))
-    # Without the growth reward (`costs.Growing`), as the rounds before it were priced.
-    plain = mean(cost["total"] - cost["growth"] for cost in costs)
     deaths = sum(bool(row["record"]["died"]) for row in done)
     used = [len(row["record"]["potions_used"] or ()) for row in done]
     with_potion = sum(count > 0 for count in used)
@@ -136,9 +136,9 @@ def tally(rows, prices=FIXED):
     return dict(
         fights=len(rows), finished=len(done), unfinished=len(rows) - len(done), deaths=deaths,
         death_rate=_round(deaths / len(done) if done else None, 4),
-        cost=_round(center), cost_error=_round(error), cost_without_growth=_round(plain),
+        cost=_round(center), cost_error=_round(error),
         items={item: _round(mean(cost[item] for cost in costs))
-               for item in ("hp", "max_hp", "potions", "death", "growth")},
+               for item in ("hp", "max_hp", "potions", "death")},
         potions_per_fight=_round(mean(used)), fights_with_potion=with_potion,
         fights_with_potion_share=_round(with_potion / len(done) if done else None),
         held_at_death=held_at_death(done), hp_lost=_round(lost), hp_lost_error=_round(lost_error),
@@ -294,9 +294,9 @@ def text(found):
     """The tables of a report (`report`, with `paired` if there is one) as text."""
     lines = ["## policy", "",
              _cells(("kind", "fights", "deaths", "death rate", "cost", "±", "hp", "max hp", "potions", "death",
-                     "growth", "potions/fight", "with potion", "died holding", "danger", "danger used", "P(use) T=1",
+                     "potions/fight", "with potion", "died holding", "danger", "danger used", "P(use) T=1",
                      "P(use) T", "hp lost", "±")),
-             _cells(("---",) * 20)]
+             _cells(("---",) * 19)]
     for kind, entry in found["summary"].items():
         danger, held = entry["danger"], entry["held_at_death"]
         lines.append(_cells((kind, entry["finished"], entry["deaths"], entry["death_rate"], entry["cost"],
@@ -339,3 +339,73 @@ def text(found):
                                  entry["hp_lost_difference"], entry["hp_lost_difference_error"],
                                  entry["potions_difference"], entry["potions_difference_error"])))
     return "\n".join(lines) + "\n"
+
+
+# ---- Against the humans (a set of human fights, `human.json`) ----
+
+HUMAN_CELLS = ["1:normal", "1:elite", "1:boss", "2:normal", "2:elite", "2:boss", "3:normal", "3:elite", "3:boss", "3:boss2"]
+HUMAN_NAMES = dict(normal="普通", elite="精英", boss="Boss", boss2="第二个 Boss")
+
+
+def human_table(humans, rows):
+    """The policy's fights of a human fight set against the humans', paired by fight: by act and kind
+    the net HP lost (all of the entry HP for a death), the difference ± its standard error, deaths and
+    potions; by character; and the fights the policy lived through. `humans` is the set's
+    `human.json`, `rows` the fight evaluation's rows. Markdown."""
+    from collections import defaultdict
+    from math import sqrt
+    from statistics import mean, stdev
+
+    human = json.loads(Path(humans).read_text())["fights"]
+    cells = defaultdict(list)
+    for row in rows:
+        r = row.get("record")
+        if row.get("status") != "complete" or not r:
+            continue
+        h = human[row["id"]]
+        if r["entry_hp"] != h["entry_hp"]:
+            raise ValueError(f"{row['id']}: the policy entered with {r['entry_hp']} HP, the human with {h['entry_hp']}")
+        model = r["entry_hp"] if r["died"] else r["entry_hp"] - (r["exit_hp"] if r["exit_hp"] is not None else r["last_hp"])
+        item = dict(char=row["character"], human=h["entry_hp"] - h["human_exit_hp"], gross=h["human_damage"],
+                    model=model, died=r["died"], potions=len(r["potions_used"]), entry=r["entry_hp"])
+        cells[h["cell"]].append(item)
+        cells["all"].append(item)
+
+    def se(xs):
+        return stdev(xs) / sqrt(len(xs)) if len(xs) > 1 else float("nan")
+
+    def named(key):
+        return key.split(":") if key != "all" else ("合计", "")
+
+    out = ["| 幕 | 种类 | 场数 | 入场 HP | 人类净掉血 | 人类毛掉血 | 策略净掉血 | 差（策略−人类）± 标准误 | 策略更少/持平/更多 | 策略死亡 | 策略每场用药 |",
+           "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for key in HUMAN_CELLS + ["all"]:
+        g = cells.get(key)
+        if not g:
+            continue
+        act, kind = named(key)
+        d = [x["model"] - x["human"] for x in g]
+        out.append(f"| {act} | {HUMAN_NAMES.get(kind, kind)} | {len(g)} | {mean(x['entry'] for x in g):.0f} | "
+                   f"{mean(x['human'] for x in g):.1f} | {mean(x['gross'] for x in g):.1f} | {mean(x['model'] for x in g):.1f} | "
+                   f"{mean(d):+.1f} ± {se(d):.1f} | {sum(v < 0 for v in d)}/{sum(v == 0 for v in d)}/{sum(v > 0 for v in d)} | "
+                   f"{sum(x['died'] for x in g)} | {mean(x['potions'] for x in g):.2f} |")
+    out += ["", "| 角色 | 场数 | 人类净掉血 | 策略净掉血 | 差 ± 标准误 |", "|---|---|---|---|---|"]
+    by = defaultdict(list)
+    for x in cells["all"]:
+        by[x["char"]].append(x)
+    for char, g in sorted(by.items()):
+        d = [x["model"] - x["human"] for x in g]
+        out.append(f"| {char} | {len(g)} | {mean(x['human'] for x in g):.1f} | {mean(x['model'] for x in g):.1f} | "
+                   f"{mean(d):+.1f} ± {se(d):.1f} |")
+    out += ["", "只看策略活下来的场次（人类在这些战斗里都活着）：",
+            "| 幕 | 种类 | 策略死亡率 | 活下来的场数 | 人类净掉血 | 策略净掉血 | 差 ± 标准误 |", "|---|---|---|---|---|---|---|"]
+    for key in HUMAN_CELLS + ["all"]:
+        g = cells.get(key)
+        if not g:
+            continue
+        act, kind = named(key)
+        alive = [x for x in g if not x["died"]]
+        d = [x["model"] - x["human"] for x in alive]
+        out.append(f"| {act} | {HUMAN_NAMES.get(kind, kind)} | {100 * mean(x['died'] for x in g):.0f}% | {len(alive)} | "
+                   f"{mean(x['human'] for x in alive):.1f} | {mean(x['model'] for x in alive):.1f} | {mean(d):+.1f} ± {se(d):.1f} |")
+    return "\n".join(out) + "\n"

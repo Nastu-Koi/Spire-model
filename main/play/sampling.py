@@ -25,6 +25,7 @@ for the wave's shards (`main/play/groups.py`) as it ends; nothing of a round sta
 memory for whatever learns from it.
 """
 
+from collections import Counter
 from functools import partial
 import gc
 import multiprocessing
@@ -45,49 +46,43 @@ from main.encoding.representation import forget, observation
 from main.play import digests
 from main.play.fights import handed_records
 from main.play.rollout import FULL_RUNS, RolloutRunner, packed_line, play, precision_context
-from main.play.evaluation import climb
-from main.play.wire import Sent, pack, tables, unpack
+from main.play.wire import WIDTHS, Sent, pack, tables, unpack
+
+
+def _width(entry):
+    """A packed decision's token count: the first of its header's widths (`wire.unpack`)."""
+    return int(entry[1][0][-WIDTHS])
+
 
 # A sampling process says something whenever a decision or a run is ready. Silence
 # this long is checked against the processes being alive.
 SILENCE_SECONDS = 60
-# The channels a decision goes to the collecting process on: the policy's network, or
-# the prior's of `RolloutRunner.explore_prior`. Each has encoder tables of its own.
-POLICY, PRIOR = "policy", "prior"
+# What a round's decisions are counted under (`Samplers.channels`): the policy's network,
+# which takes every decision, inside fights and outside them.
+POLICY = "policy"
 
 
 class _Waiting:
     """The decisions the engines of one sampling process wait for."""
 
-    def __init__(self, connection, send, vocabulary, runner, sent, prior_sent=None):
+    def __init__(self, connection, send, vocabulary, runner, sent):
         self.connection, self.send = connection, send
         self.vocabulary, self.runner = vocabulary, runner
         self._observe = partial(_observe, merge_cards=vocabulary.merge_cards)
-        # What this process has sent the collecting process's encoder tables this round:
-        # the policy's and, with `explore_prior`, the prior's, a channel of its own.
-        self.sent = {POLICY: sent, PRIOR: prior_sent}
+        # What this process has sent the collecting process's encoder tables this round.
+        self.sent = sent
         self.requests = queue.Queue()
 
     def policy(self, job):
-        """The policy of one run: `job` says whose decisions they are. With
-        `explore_prior` it carries the run's prior (`prior`), whose decisions the
-        collecting process takes by the prior's network."""
-        remote = self._remote(job, POLICY)
-        if self.runner.explore_prior:
-            remote.prior = self._remote(job, PRIOR)
-        return remote
-
-    def _remote(self, job, channel):
+        """The policy of one run: `job` says whose decisions they are."""
         session = SessionPolicy(None, self.vocabulary, version=self.runner.version)
         requests = self.requests
 
         class Remote:
-            prior = None
-
             def reset(self):
                 session.reset()
 
-            def choose(self, frame, *, sample=True, temperature=1.0, restrict=None, rank=None):
+            def choose(self, frame, *, sample=True, temperature=1.0):
                 candidates = session.advance(frame)
                 # A forced action needs no network, hence no trip to it.
                 if len(candidates) == 1:
@@ -95,11 +90,8 @@ class _Waiting:
                 result = Future()
                 with clock.timed("choice_wait"):
                     # Not sampling, the decision takes the most likely action, even in a
-                    # round that samples the rest (`RolloutRunner.greedy_fights`); the
-                    # prior's always does.
-                    greedy = not sample or channel == PRIOR
-                    requests.put((job, frame, temperature, restrict, None if greedy else rank, greedy, result,
-                                  channel))
+                    # round that samples the rest (`RolloutRunner.greedy_fights`).
+                    requests.put((job, frame, temperature, not sample, result))
                     return result.result()
 
         return Remote()
@@ -118,22 +110,20 @@ class _Waiting:
                 break
         observations, messages = [], []
         laps = clock.Laps()
-        for job, frame, temperature, restrict, rank, _, _, channel in waiting:
+        for job, frame, temperature, _, _ in waiting:
             # Fields become tensors in `pack`, of what it sends alone.
-            (obs,), decisions = prepare_decisions(self.vocabulary, [frame], restrict=[restrict], rank=[rank],
-                                                  observe=self._observe, tensors=False)
+            (obs,), decisions = prepare_decisions(self.vocabulary, [frame], observe=self._observe, tensors=False)
             laps("preparing")
             observations.append(obs)
-            messages.append((job, pack(decisions, [obs], self.sent[channel]), temperature, channel))
+            messages.append((job, pack(decisions, [obs], self.sent), temperature))
             laps("wire_packing")
         self.send(("decisions", messages))
         laps("sending")
         chosen, drawn = self.connection.recv()
         laps("collector_wait")
-        for number, ((_, frame, _, restrict, rank, greedy, result, _), obs, (slot, log_prob, base)) in enumerate(
+        for number, ((_, frame, _, greedy, result), obs, (slot, log_prob, base)) in enumerate(
                 zip(waiting, observations, chosen)):
-            # The distribution the pass returned for the decision: none for a greedy
-            # pass, nor for a decision of the prior's, which is greedy by its own pass.
+            # The distribution the pass returned for the decision: none for a greedy pass.
             row = None if drawn is None else drawn[number]
             if greedy and row is not None:
                 # A decision not drawn in a round that samples, sent at temperature 1: the
@@ -151,8 +141,7 @@ class _Waiting:
                 distribution = [round(float(row[place[c["decoder_slot_ref"]]]), 6) for c in candidates]
             result.set_result(Choice(
                 next(c["candidate_ref"] for c in candidates if c["decoder_slot_ref"] == slot),
-                log_prob, base_log_prob=base, explored=restrict is not None, forked=rank is not None,
-                log_probs=distribution))
+                log_prob, base_log_prob=base, log_probs=distribution))
         laps("answering")
 
 
@@ -173,8 +162,6 @@ def _without_frames(run):
              branches=sum(not step["forced"] for step in macro["steps"]), decisions=len(macro["steps"]))
         for macro in run["macros"]
     ]
-    handed["explored"] = explored_steps(run)
-    handed["forked"] = explored_steps(run, "forked")
     handed["distributions"] = recorded_distributions(run)
     return handed
 
@@ -184,13 +171,6 @@ def recorded_distributions(run):
     from (`Choice.log_probs`): what an update needs to take them for its reference's."""
     return all("log_probs" in step for macro in run["macros"] if "steps" in macro
                for step in macro["steps"] if not step["forced"])
-
-
-def explored_steps(run, mark="explored"):
-    """How many of a run's decisions were explored (`RolloutRunner.explore_outside`,
-    a hindsight fork's potion), or with `mark` "forked" taken at a hindsight fork
-    (`RolloutRunner.run(hindsight=)`)."""
-    return sum(bool(step.get(mark)) for macro in run["macros"] if "steps" in macro for step in macro["steps"])
 
 
 def _handed(run, layout):
@@ -275,8 +255,7 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
             # not this process's to read.
             runner._digest = digest
             # A round's encoder tables are new: nothing of them has been sent.
-            waiting = _Waiting(connection, send, vocabulary, runner, Sent(process),
-                               Sent(process) if runner.explore_prior else None)
+            waiting = _Waiting(connection, send, vocabulary, runner, Sent(process))
             finished = []
 
             def work(slot):
@@ -370,14 +349,15 @@ class Samplers:
     """Sampling processes holding `engines` engines between them, for the rounds of
     one model and vocabulary. `processes` of them, at most one per engine."""
 
-    def __init__(self, engine_factory, model, vocabulary, *, engines, processes=None, prior=None):
+    def __init__(self, engine_factory, model, vocabulary, *, engines, processes=None, bias_budget=None):
         processes = engines if processes is None else processes
         if type(engines) is not int or type(processes) is not int or min(engines, processes) < 1:
             raise ValueError("Sampling needs positive numbers of engines and processes")
         self.model, self.vocabulary = model, vocabulary
-        # The network of a runner's `explore_prior`, of the same vocabulary, run here.
-        self.prior = prior
-        self._prior_tables = None
+        # The most rows × width² one pass may hold (`_answer`), or no bound.
+        self.bias_budget = bias_budget
+        # A round's decisions by the channel that took them, and how often a pass was split.
+        self.channels, self.split = Counter(), Counter()
         # Where the collecting process's time went in the last round (`timing`).
         self._timing = _Timing()
         # The encoder's output for what the processes have sent, during a round (`wire`).
@@ -450,8 +430,6 @@ class Samplers:
         their engines are in the middle of."""
         if runner.model is not self.model or runner.vocabulary is not self.vocabulary:
             raise ValueError("The round's model and vocabulary differ from the sampling processes'")
-        if runner.explore_prior and self.prior is None:
-            raise ValueError("A runner that asks a prior needs the sampling processes' prior network")
         if not self.samplers:
             raise RuntimeError("The sampling processes have ended")
         try:
@@ -462,7 +440,7 @@ class Samplers:
         finally:
             # Rows of the weights this round sampled with; between rounds the memory is
             # the trainer's.
-            self._tables = self._prior_tables = None
+            self._tables = None
 
     def _collect(self, runner, jobs, sample, on_run, layout):
         self.model.eval()
@@ -471,17 +449,13 @@ class Samplers:
         if hasattr(self.model, "graphed"):
             self.model.graphed(True)
         self.taken.value = 0
+        self.channels.clear()
+        self.split.clear()
         # Each process starts the round with nothing sent (`_sample`).
         self._tables = tables(self.model, len(self.samplers))
-        if runner.explore_prior:
-            self.prior.eval()
-            if hasattr(self.prior, "graphed"):
-                self.prior.graphed(True)
-            self._prior_tables = tables(self.prior, len(self.samplers))
-        # The prior's network stays here: a process asks for its choices (`_Waiting.policy`).
         settings = {name: getattr(runner, name) for name in (
-            "precision", "version", "max_steps", "max_fight_steps", "timeout", "ascension", "claim_rewards",
-            "temperatures", "explore_outside", "explore_prior", "greedy_fights", "iteration")}
+            "precision", "version", "max_steps", "max_fight_steps", "timeout", "ascension", "temperatures",
+            "greedy_fights", "iteration")}
         for connection in self.connections:
             connection.send((settings, runner.digest, jobs, sample, layout))
         active = dict(enumerate(self.connections))
@@ -545,40 +519,53 @@ class Samplers:
         return self._timing.report()
 
     def _answer(self, runner, asked, sample):
-        """Choose for the decisions of several sampling processes in one pass of each
-        network asked. Each process sent a list of (job, packed decision, temperature,
-        channel); a decision of the prior's channel is the prior's most likely, with no
-        distribution returned."""
+        """Answer the processes asking, counting their decisions. With a
+        `bias_budget` they are answered in passes of at most that many rows × width², the
+        widest last: a pass's relation biases are every global layer's [rows, heads, width,
+        width] at once, and one state of some 600 tokens would widen every row of its pass.
+        A process's decisions stay in one pass, since it waits for one answer."""
+        self.channels[POLICY] += sum(len(entries) for _, entries in asked)
+        if self.bias_budget is None:
+            self._answer_pass(runner, asked, sample)
+            return
+        passes, current, rows, widest = [], [], 0, 0
+        for item in sorted(asked, key=lambda item: max(map(_width, item[1]), default=0)):
+            wide = max(map(_width, item[1]), default=0)
+            if current and (rows + len(item[1])) * max(widest, wide) ** 2 > self.bias_budget:
+                passes.append(current)
+                current, rows, widest = [], 0, 0
+            current.append(item)
+            rows, widest = rows + len(item[1]), max(widest, wide)
+        passes.append(current)
+        if len(passes) > 1:
+            self.split["passes"] += 1
+            self.split["widest"] = max(self.split["widest"], widest)
+        for part in passes:
+            self._answer_pass(runner, part, sample)
+
+    def _answer_pass(self, runner, asked, sample):
+        """Choose for the decisions of several sampling processes in one pass of the
+        network. Each process sent a list of (job, packed decision, temperature)."""
         timing, began = self._timing, time.monotonic()
         tagged = [entry for _, entries in asked for entry in entries]
-        rows, drawn = [None] * len(tagged), [None] * len(tagged) if sample else None
-        unpacking = choosing = 0.0
-        for channel, network, encoder in ((POLICY, self.model, self._tables), (PRIOR, self.prior, self._prior_tables)):
-            places = [index for index, entry in enumerate(tagged) if entry[3] == channel]
-            if not places:
-                continue
-            started = time.monotonic()
-            decisions, unregistered = unpack([tagged[index][1] for index in places], encoder)
-            self.vocabulary.report(unregistered)
-            unpacked = time.monotonic()
-            drawing = sample and channel == POLICY
-            with torch.no_grad(), precision_context(network, runner.precision):
-                chosen = network.choose(
-                    decisions, sample=drawing, distributions=drawing,
-                    temperature=torch.tensor([tagged[index][2] for index in places],
-                                             dtype=torch.float32, device=network.device))
-                # One transfer for the whole pass: (slot, log-probability, at temperature 1) rows,
-                # and when sampling every slot's log-probability after them, which the
-                # update's KL may take for its reference's (`main/learn/grpo.py`).
-                with clock.timed("readback"):
-                    columns = [column.float().unsqueeze(1) for column in chosen[:3]]
-                    table = torch.cat(columns + [chosen[3].float()] if drawing else columns, dim=1).cpu().numpy()
-            for place, row in zip(places, table):
-                rows[place] = row[:3].tolist()
-                if drawing:
-                    drawn[place] = row[3:]
-            unpacking += unpacked - started
-            choosing += time.monotonic() - unpacked
+        network = self.model
+        started = time.monotonic()
+        decisions, unregistered = unpack([entry[1] for entry in tagged], self._tables)
+        self.vocabulary.report(unregistered)
+        unpacked = time.monotonic()
+        with torch.no_grad(), precision_context(network, runner.precision):
+            chosen = network.choose(
+                decisions, sample=sample, distributions=sample,
+                temperature=torch.tensor([entry[2] for entry in tagged], dtype=torch.float32, device=network.device))
+            # One transfer for the whole pass: (slot, log-probability, at temperature 1) rows,
+            # and when sampling every slot's log-probability after them, which the
+            # update's KL may take for its reference's (`main/learn/grpo.py`).
+            with clock.timed("readback"):
+                columns = [column.float().unsqueeze(1) for column in chosen[:3]]
+                table = torch.cat(columns + [chosen[3].float()] if sample else columns, dim=1).cpu().numpy()
+        rows = [row[:3].tolist() for row in table]
+        drawn = [row[3:] for row in table] if sample else None
+        unpacking, choosing = unpacked - started, time.monotonic() - unpacked
         chose = time.monotonic()
         start = 0
         for connection, entries in asked:

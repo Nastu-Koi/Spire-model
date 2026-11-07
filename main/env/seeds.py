@@ -7,7 +7,6 @@ from pathlib import Path
 
 from main.env.protocol import CHARACTERS
 
-SPLIT_VERSION = "seed-group-v1"
 
 
 def split_group(seed):

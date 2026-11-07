@@ -1,0 +1,148 @@
+"""The training's rounds: their turns, the advantages and the death's price, and a whole run of
+pretraining, outside and fight rounds on synthetic engines that goes on from where it stopped."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import main.iterate
+from main.env.protocol import CHARACTERS
+from main.env.seeds import round_seeds
+from main.iterate import FIGHTS, OUTSIDE, PRETRAIN, PRICES, Driver, Settings, bias_budget
+from main.learn import costs
+from main.learn.value import gae, run_pretrain
+from main.network.config import ModelConfig
+from main.play.groups import groups_summary
+from main.tests import journeys
+from main.tests.journeys import Journey
+
+
+def test_rounds_take_turns_after_the_pretraining():
+    settings = Settings(checkpoint="none", warmup=2, outside_rounds=3, fight_rounds=2)
+    assert [settings.turn(i) for i in range(9)] == [PRETRAIN] * 2 + [OUTSIDE] * 3 + [FIGHTS] * 2 + [OUTSIDE] * 2
+    # The last outside round of a turn records the entries its turn of fights picks from.
+    assert [settings.entries_round(i) for i in range(12)] == [None] * 5 + [4, 4] + [None] * 3 + [9, 9]
+    assert [i for i in range(12) if settings.records_entries(i)] == [4, 9]
+    settings = Settings(checkpoint="none", warmup=20, outside_rounds=15, fight_rounds=5)
+    assert [settings.entries_round(i) for i in (174, 175, 179, 180)] == [None, 174, 174, None]
+    assert settings.records_entries(174) and not settings.records_entries(173) and not settings.records_entries(179)
+
+
+def test_settings_refuse_what_cannot_be_run():
+    for wrong in (dict(characters=[]), dict(characters=["Defect", "Defect"]), dict(warmup=0), dict(lam=1.5),
+                  dict(fight_groups=0), dict(fight_group_shares={"normal": 1}), dict(fight_group_kind_size={"boss": 1}),
+                  dict(clip=1.0), dict(ascensions=[9])):
+        with pytest.raises(ValueError):
+            Settings(checkpoint="none", **wrong)
+    assert Settings(checkpoint="none", fight_rounds=0, fight_groups=0).fight_rounds == 0
+
+
+def test_gae_runs_back_from_the_outcome():
+    assert gae([0.5], 1.0, 0.9) == [0.5]
+    # λ = 1: the return less the value, whatever the values after it.
+    assert gae([0.2, -0.3, 0.7], -1.0, 1.0) == pytest.approx([-1.2, -0.7, -1.7])
+    # λ = 0: one step's temporal difference.
+    assert gae([0.2, -0.3, 0.7], -1.0, 0.0) == pytest.approx([-0.5, 1.0, -1.7])
+    assert gae([0.2, -0.3, 0.7], -1.0, 0.5) == pytest.approx([-0.5 + 0.5 * 0.15, 1.0 - 0.85, -1.7])
+
+
+def test_a_death_is_priced_by_the_enemies_hp_left():
+    record = dict(kind="elite", act=1, second_boss=False, ascension=9, entry_hp=40, entry_max_hp=70, exit_hp=0,
+                  exit_max_hp=70, last_hp=5, last_max_hp=70, potions_used=[], died=True, growth={},
+                  relic_counters=None, enemy_hp=0, enemy_peak=100)
+    assert costs.cost(record, PRICES).total == 40 + costs.DEATH_NEAR
+    assert costs.cost(dict(record, enemy_hp=100), PRICES).total == 40 + costs.DEATH_FAR
+    assert costs.cost(dict(record, enemy_hp=32), PRICES).total == 40 + 100
+    # A record that does not know its enemies, and the fixed prices, keep the flat price.
+    assert costs.cost(dict(record, enemy_peak=None), PRICES).total == 40 + costs.DEATH
+    assert costs.cost(record, costs.FIXED).total == 40 + costs.DEATH
+    # A fight lived through costs its HP and potions alike either way.
+    alive = dict(record, died=False, exit_hp=30, potions_used=["POTION.BLOCK_POTION"])
+    assert costs.cost(alive, PRICES) == costs.cost(alive, costs.FIXED)
+
+
+def test_a_larger_network_samples_in_smaller_passes():
+    assert bias_budget(ModelConfig(layers=24, num_heads=4)) == pytest.approx(1.2e8)
+    assert bias_budget(ModelConfig(layers=32, num_heads=16, hidden_size=1024)) == pytest.approx(1.2e8 * 96 / 512)
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    # The synthetic rounds' groups are so small that leaving the uniform ones out would leave nothing.
+    monkeypatch.setattr(main.iterate, "DROP_UNIFORM", False)
+    return SimpleNamespace(root=tmp_path, output=tmp_path / "runs/train", checkpoints=tmp_path / "checkpoints/train",
+                           checkpoint=journeys.checkpoint(tmp_path / "policy"))
+
+
+def chain():
+    """Runs of two acts of six rooms, each with fights."""
+    return Journey(4, 2, rooms=6, acts=2)
+
+
+def settings(world, **changes):
+    return Settings(**{**dict(checkpoint=str(world.checkpoint), runs_per_character=1, seed_root="test", workers=2,
+                              warmup=2, outside_rounds=1, fight_rounds=1, fight_groups=3, fight_group_size=2,
+                              fight_group_kind_size={}), **changes})
+
+
+def driver(world, **changes):
+    return Driver(world.output, settings(world, **changes), checkpoints=world.checkpoints, engine=chain,
+                  say=lambda _: None)
+
+
+def read(path):
+    return json.loads(Path(path).read_text())
+
+
+def test_pretraining_outside_and_fight_rounds_run_and_go_on_from_where_they_stopped(world):
+    # The pretraining's rounds: whole runs of the start policy, nothing learned.
+    state = driver(world).run(2)
+    assert [state["iterations"][str(i)]["settings"]["turn"] for i in range(2)] == [PRETRAIN] * 2
+    assert not (world.checkpoints / "current").exists()
+    first = state["iterations"]["0"]["sample"]
+    assert first["games"] == len(CHARACTERS) and set(first["channels"]) == {"policy"}
+    # Without the value network the outside rounds do not start.
+    with pytest.raises(Exception, match="value-pretrain"):
+        driver(world).run(3)
+    report = run_pretrain(world.output, world.checkpoints, str(world.checkpoint), None, rounds=2, wave="run",
+                          held_out=1, check_every=1, passes=1, patience=1, gate=-9, margin=-9, say=lambda _: None)
+    assert report["passed"] and (world.checkpoints / "value/current.pt").is_file()
+    assert (world.checkpoints / "value/pretrained.pt").is_file() and (world.output / "value-pretrain.json").is_file()
+
+    # Round 2 is outside and records its fights' entries; round 3 plays fight groups from them.
+    state = driver(world).run(4)
+    outside, fights = state["iterations"]["2"], state["iterations"]["3"]
+    assert outside["settings"]["turn"] == OUTSIDE and outside["sample"]["fight_entries"]
+    assert outside["advantages"]["decisions"] > 0 and outside["update"]["reference_recorded"]
+    assert outside["value"]["steps"] > 0 and outside["complete"]
+    assert fights["settings"]["turn"] == FIGHTS and fights["sample"]["entries_from"] == "round-2"
+    assert fights["sample"]["fight_groups"]["segments"] > 0 and fights["fight_update"]["decisions"] > 0
+    assert fights["fight_advantages"]["reward_to_go"]
+    # The policy is the fight round's, archived under fights/; the outside round's archive stays as
+    # its turn's last: an evaluation reads a turn's last policy.
+    assert read(world.checkpoints / "current/manifest.json")["progress"]["iteration"] == 3
+    assert (world.checkpoints / "fights/iteration-0003").is_dir()
+    assert (world.checkpoints / "iteration-0002").is_dir()
+    # The cleanup leaves the summaries, not the shards.
+    for number in (2, 3):
+        assert groups_summary(world.output / f"groups/round-{number}") is not None
+    assert not (world.output / "groups/round-2/run/accepted").exists()
+    history = [json.loads(line) for line in (world.output / "history.jsonl").read_text().splitlines()]
+    assert [entry["metrics"]["turn"] for entry in history] == [PRETRAIN, PRETRAIN, OUTSIDE, FIGHTS]
+
+    # Done rounds are not played again.
+    sampled = (world.output / "groups/round-2/summary.json").stat().st_mtime_ns
+    again = driver(world).run(4)
+    assert again["iterations"]["3"] == state["iterations"]["3"]
+    assert (world.output / "groups/round-2/summary.json").stat().st_mtime_ns == sampled
+
+
+def test_a_round_avoids_the_seeds_kept_apart(world, tmp_path):
+    kept = round_seeds("test", 0, 1)["Ironclad"][0]
+    apart = tmp_path / "apart.json"
+    apart.write_text(json.dumps({"Ironclad": [kept]}))
+    state = driver(world, exclude_seeds=[str(apart)]).run(1)
+    played = read(world.output / "seeds/iteration-0000.json")
+    assert kept not in played["Ironclad"] and state["iterations"]["0"]["complete"]

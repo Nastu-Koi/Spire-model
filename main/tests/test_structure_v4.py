@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 import main.network.model as network
-from main.commands import vocabulary_for
+from main.play.testing import vocabulary_for
 from main.data.shards import samples
 from main.network.attention import flex_relation_biases
 from main.network.config import ModelConfig

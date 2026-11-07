@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from main.commands import vocabulary_for
+from main.play.testing import vocabulary_for
 from main.encoding.representation import observation
 from main.encoding.vocabulary import Vocabulary, merges_cards, names_from_frames
 from main.network.config import ModelConfig

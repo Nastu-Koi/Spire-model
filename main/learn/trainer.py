@@ -1,7 +1,6 @@
-"""Single-device Accelerate behavior cloning: a weighted NLL over macro-actions."""
+"""The learner: one policy with its optimizer and schedule, and a pass of updates over logical batches."""
 
 import math
-import random
 import time
 from collections import defaultdict
 from itertools import count
@@ -12,9 +11,8 @@ import torch
 from main.env.rewards import MilestoneLedger
 from main.network.checkpoint import load_model, restore_training, save_checkpoint
 from main.network.config import TrainConfig
-from main.data.shards import HELDOUT_FRACTION, RunShards, extent, samples, split_held_out
 from main.encoding.batch import given
-from main.learn.loader import batches, stream
+from main.learn.loader import batches
 from main.network.optim import BootstrapSchedule, build_optimizer
 from main.play.rollout import precision_context
 
@@ -93,12 +91,13 @@ class _Readback:
 class Learner:
     """One policy with its optimizer and schedule.
 
-    Every update lowers the weighted negative log-likelihood of a logical batch of
-    macro-actions. Where a macro-action comes from (a demonstration, a solver label, a
-    sampled run) is the sample's `source`; its weight is what the loader gave it from
-    the data set's index (`data.samples`). The batch's loss is scaled by the data
-    set's macro count over the batch size, so that a short final batch and a split
-    into microbatches change nothing of the update.
+    Every update lowers a weighted loss over a logical batch of macro-actions: the
+    objective's (the clipped objective of a round, `main/learn/grpo.py`; a distillation's
+    KL, `main/distill.py`), or their negative log-likelihood without one. Where a
+    macro-action comes from is the sample's `source`; its weight is what the loader gave
+    it from the data set's index (`data.samples`). The batch's loss is scaled by the data
+    set's macro count over the batch size, so that a short final batch and a split into
+    microbatches change nothing of the update.
     """
 
     def __init__(self, model, vocabulary, config=None, *, policy_version=0, decay_updates=0):
@@ -198,7 +197,7 @@ class Learner:
 
     def _replay(self, prepared, *, with_accuracy=False):
         """Macro-action (log-prob, entropy) rows of a prepared batch, at temperature 1:
-        the distribution demonstrations are learned with."""
+        the negative log-likelihood a pass without an objective learns."""
         # Autocast ends here: the caller runs outside it.
         with precision_context(self.model, self.config.precision):
             return self.model.replay(prepared.to(self.model.device), with_accuracy=with_accuracy)
@@ -229,7 +228,7 @@ class Learner:
         the last archive's."""
         cfg = self.config
         if total is None or total < 1:
-            raise ValueError("BC updates require the full training split's macro count")
+            raise ValueError("A pass needs the macro count of its whole data set")
         # The same scale applies to every microbatch, window and the final short step.
         loss_scale = total / (cfg.logical_batch_size * accumulate)
         self.model.train()
@@ -403,8 +402,8 @@ class Learner:
         return dict(total_metrics)
 
     def fit(self, logicals, *, total, on_update=None, objective=None, accumulate=1):
-        """One pass over logical batches the caller supplies: an update for each, as
-        `bootstrap` makes them, or for every `accumulate` of them, their gradients
+        """One pass over logical batches the caller supplies: an update for each, or for
+        every `accumulate` of them, their gradients
         summed into one step of that many times the batch. `total` is the macro count
         the samples' weights are normalized over, the scale of every step's loss. A
         caller that mixes sources in a batch has put their weights on that one scale
@@ -419,114 +418,3 @@ class Learner:
                                  accumulate=accumulate)
         self.policy_version += 1
         return metrics
-
-    def _until(self, logicals, limit):
-        """The logical batches of `logicals` while the learner has made fewer than
-        `limit` updates in all; the stream is closed where it stops."""
-        iterator = iter(logicals)
-        try:
-            while self.updates < limit:
-                try:
-                    logical = next(iterator)
-                except StopIteration:
-                    return
-                yield logical
-        finally:
-            if hasattr(logicals, "close"):
-                logicals.close()
-
-    def bootstrap(self, runs, epochs=1, on_epoch=None, window_shards=8, *, on_update=None,
-                  include_held_out=False, max_updates=None):
-        """Behavior cloning. `runs` is a list held in memory, or RunShards, which are
-        read `window_shards` at a time: the order of shards and the samples of each
-        window are shuffled, and weights stay normalized over the whole training part.
-
-        The held-out seeds (`data.held_out`) are left out unless `include_held_out`:
-        the loader never reads their runs. Every epoch's metrics count what was left
-        out (`held_out`), what was trained on (`training`) and the macro-actions the
-        loader delivered (`samples`), which is the training part's count. A schedule
-        with a decay stops once it is spent.
-
-        `max_updates` stops after that many updates of this call, in the middle of an
-        epoch if it comes to that: a probe of a setting over a fixed number of updates.
-        What was done of the last epoch is reported, and handed to `on_epoch`, as an
-        epoch, marked with `update_limit`."""
-        if epochs is not None and epochs < 1:
-            raise ValueError("Bootstrap needs at least one epoch")
-        if max_updates is not None and max_updates < 1:
-            raise ValueError("An update limit is at least one update")
-        if self.scheduler.exhausted:
-            raise ValueError("The decay has finished; this checkpoint is final")
-        if include_held_out:
-            training = runs
-            coverage = {"held_out": {"fraction": 0.0, "groups": 0, "macros": 0, "seeds": 0}}
-        else:
-            training, held = split_held_out(runs)
-            coverage = {"held_out": {"fraction": HELDOUT_FRACTION, **extent(held)}}
-        coverage["training"] = extent(training)
-        if isinstance(training, RunShards):
-            counts = training.counts
-            if not counts:
-                raise ValueError("No accepted behavior-cloning samples")
-            total = sum(counts.values())
-            # The weights of the whole training part, by (character, phase, source).
-            weights = training.weights
-
-            def logicals():
-                return stream(training, self.vocabulary, self.config, window_shards=window_shards,
-                              shuffle=True, weights=weights)
-        else:
-            items = samples(training)
-            if not items:
-                raise ValueError("No accepted behavior-cloning samples")
-            total = len(items)
-
-            def logicals():
-                random.shuffle(items)
-                return batches(items, self.vocabulary, self.config)
-
-        limit = None if max_updates is None else self.updates + max_updates
-        metrics = []
-        for epoch in count(1):
-            metrics.append(dict(self._optimize(
-                logicals() if limit is None else self._until(logicals(), limit), total=total,
-                on_update=(lambda metrics: on_update(metrics, epoch=epoch, stage="bootstrap"))
-                if on_update else None), **coverage))
-            limited = limit is not None and self.updates >= limit
-            if limited:
-                metrics[-1]["update_limit"] = max_updates
-            self.policy_version += 1
-            if on_epoch:
-                on_epoch(epoch, metrics[-1])
-            if self.scheduler.exhausted or limited or (epochs is not None and epoch >= epochs):
-                break
-            if epochs is None:
-                metrics.clear()
-        return metrics
-
-    @torch.no_grad()
-    def evaluate_bootstrap(self, runs, window_shards=8, *, include_a0=False):
-        """The NLL of held-out macro-actions by character and phase, at temperature 1."""
-        self.model.eval()
-        metrics = defaultdict(lambda: {"nll": 0.0, "branches": 0, "macros": 0})
-        if isinstance(runs, RunShards):
-            logicals = stream(runs, self.vocabulary, self.config,
-                              window_shards=window_shards, shuffle=False)
-        else:
-            logicals = batches(samples(runs), self.vocabulary, self.config)
-        for logical in logicals:
-            for micro, prepared in logical:
-                log_probs, _ = self._replay(prepared)
-                for item, log_prob in zip(micro, log_probs.cpu().tolist()):
-                    names = [item.character + "/" + item.phase]
-                    if include_a0 and item.ascension == 0:
-                        names.append('A0/' + names[0])
-                    for name in names:
-                        group = metrics[name]
-                        group["nll"] -= log_prob
-                        group["branches"] += item.branches
-                        group["macros"] += 1
-        return {
-            key: dict(value, nll_per_branch=value["nll"] / value["branches"])
-            for key, value in metrics.items()
-        }

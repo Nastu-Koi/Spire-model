@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from main.encoding.batch import Packed
-from main.commands import vocabulary_for
+from main.play.testing import vocabulary_for
 from main.network.config import ModelConfig, TrainConfig
 from main.data.shards import validate_run
 from main.network.model import PolicyNetwork
@@ -657,79 +657,8 @@ def drinking():
     return Drinking(4, 2)
 
 
-def explored_steps(run):
-    return [step for macro in run["macros"] for step in macro["steps"] if step.get("explored")]
-
-
 def verb_of(step):
     return next(c["verb"] for c in step["frame"]["legal"]["candidates"] if c["candidate_ref"] == step["candidate_ref"])
-
-
-def test_a_decision_marked_to_explore_is_drawn_among_its_marked_slots_with_the_policys_log_probability():
-    frames = [map_frame(), duel("enemy:0"), map_frame(("map:1:2", "Elite"))]
-    model, vocabulary = build(frames)
-    observations, decisions = prepare_decisions(vocabulary, frames, restrict=[None, ["play:enemy:1"], None])
-    slot = observation(frames[1]).slot_refs.index("play:enemy:1")
-    assert decisions.explore[1].nonzero().tolist() == [[slot]] and not decisions.explore[[0, 2]].any()
-    expected = logits(model, vocabulary, frames)[1]
-    torch.manual_seed(0)
-    with torch.no_grad():
-        for _ in range(8):
-            slots, log_probs, base = model.choose(decisions, temperature=0.5)
-            # The marked decision always draws its marked slot, and is recorded with the
-            # whole distribution's log-probability of it, as if the policy had drawn it.
-            assert int(slots[1]) == slot
-            assert torch.allclose(log_probs[1], (expected / 0.5).log_softmax(-1)[slot], atol=1e-5)
-            assert torch.allclose(base[1], expected.log_softmax(-1)[slot], atol=1e-5)
-            assert all(bool(decisions.masks[i, slots[i]]) for i in (0, 2))
-        # Greedy choices ignore the marks.
-        assert int(model.choose(decisions, sample=False)[0][1]) == int(expected.argmax())
-    # The marks cross to the collecting process with the pack.
-    arrived, _ = crossed(model, (observations, decisions))
-    assert same(arrived.explore, decisions.explore) and same(arrived.masks, decisions.masks)
-    with pytest.raises(ProtocolError, match="restriction"):
-        prepare_decisions(vocabulary, frames, restrict=[None, ["play:enemy:9"], None])
-
-
-def test_a_decision_marked_with_a_rank_takes_the_slot_of_that_rank_with_the_policys_log_probability():
-    frames = [map_frame(), duel("enemy:0"), map_frame(("map:1:2", "Elite"))]
-    model, vocabulary = build(frames)
-    observations, decisions = prepare_decisions(vocabulary, frames, rank=[1, None, 0])
-    assert decisions.rank.tolist() == [1, -1, 0]
-    expected = logits(model, vocabulary, frames)
-    legal = [observation(frame).slot_refs for frame in frames]
-    torch.manual_seed(0)
-    with torch.no_grad():
-        for _ in range(4):
-            slots, log_probs, base = model.choose(decisions, temperature=0.5)
-            for row, rank in ((0, 1), (2, 0)):
-                masked = expected[row].masked_fill(~decisions.masks[row, :len(expected[row])], float("-inf"))
-                wanted = int(masked.argsort(descending=True)[rank])
-                # The slot of the rank, whatever the draw, recorded with the whole tempered
-                # distribution's log-probability of it.
-                assert int(slots[row]) == wanted
-                assert torch.allclose(log_probs[row], (masked / 0.5).log_softmax(-1)[wanted], atol=1e-5)
-                assert torch.allclose(base[row], masked.log_softmax(-1)[wanted], atol=1e-5)
-            assert bool(decisions.masks[1, slots[1]])
-        # Greedy choices ignore the ranks.
-        assert int(model.choose(decisions, sample=False)[0][0]) == int(expected[0].argmax())
-    assert len(legal[0]) >= 2
-    # The ranks cross to the collecting process with the pack, beside other packs.
-    arrived, _ = crossed(model, (observations, decisions), prepare_decisions(vocabulary, frames[:1]))
-    assert arrived.rank.tolist() == [1, -1, 0, -1]
-    # The single-process path takes the same slot.
-    from main.network.policy import SessionPolicy
-    for row, rank in ((0, 1), (2, 0)):
-        routed = dict(frames[row], routing={"episode_id": "e", "decision_id": "d", "state_version": 1})
-        choice = SessionPolicy(model, vocabulary).choose(routed, temperature=0.5, rank=rank)
-        slot = next(c["decoder_slot_ref"] for c in frames[row]["legal"]["candidates"]
-                    if c["candidate_ref"] == choice.candidate_ref)
-        assert observation(frames[row]).slot_refs.index(slot) == int(slots[row]) and choice.forked
-        assert not choice.explored
-    with pytest.raises(ProtocolError, match="rank"):
-        prepare_decisions(vocabulary, frames, rank=[len(legal[0]), None, None])
-    with pytest.raises(ProtocolError, match="rank"):
-        prepare_decisions(vocabulary, frames, rank=[1, None, 0], restrict=[["move:map:0:1"], None, None])
 
 
 def branching_steps(run):
@@ -806,7 +735,6 @@ def test_greedy_fights_take_the_fights_most_likely_actions_and_draw_the_rest(tmp
         assert all(rank_of(model, vocabulary, step) == 0 for macro in fights for step in branching_steps(dict(macros=[macro])))
         assert all(macro["temperature"] is None for macro in fights)
         assert all(macro["temperature"] == 0.8 for macro in rest)
-        assert not any(step.get("explored") or step.get("forked") for step in branching_steps(run))
         validate_run(run, on_policy=True)
     # Its log-probability is the action's at 1, as a greedy run's; the rest's at its temperature.
     assert largest_gap(model, vocabulary, alone + apart, {"combat": 1.0, "other": 0.8}) < 1e-4
@@ -831,175 +759,7 @@ class Rewarding(SyntheticEngine):
         return result
 
 
-def test_a_run_explores_outside_fights_at_the_rate_asked_by_another_candidate_than_the_most_likely(tmp_path):
-    learner, _, seeds = setup_round({"combat": 0.5, "other": 0.8})
-    model, vocabulary = learner.model, learner.vocabulary
-    exploring = RolloutRunner(model, vocabulary, version=learner.policy_version, precision="no", ascension=0,
-                              temperatures={"combat": 0.5, "other": 0.8}, explore_outside=1.0)
-    for index in range(4):
-        run = exploring.run(Rewarding(4, 2), "Ironclad", f"outside-{index}")
-        assert run["status"] == "complete" and run["explore_outside"]["rewards"] == 1.0
-        # The decision outside the fight takes the candidate the policy likes less, as an
-        # explored one; the fight's own decisions are drawn as ever.
-        explored = explored_steps(run)
-        assert len(explored) == 1 and explored[0]["frame"]["public"]["phase"] == "rewards"
-        assert rank_of(model, vocabulary, explored[0]) == 1
-        assert all(macro["fight"] is not None for macro in run["macros"] for step in macro["steps"]
-                   if not step["forced"] and not step.get("explored"))
-        # Recorded with the policy's own log-probability of the action, at its temperature and at 1.
-        assert replayed_gap(model, vocabulary, [run]) < 1e-4
-        validate_run(run, on_policy=True)
-    from main.data.shards import samples as training_samples
-    assert sum(item.explored for item in training_samples([run])) == 1
-    # The sampling processes explore as the runner alone does.
-    with samplers(exploring, lambda: Rewarding(4, 2), engines=5, processes=3) as pool:
-        runs = read(collect_round(pool, exploring, seeds, tmp_path / "round"))
-    for run in runs:
-        assert len(explored_steps(run)) == 1 and rank_of(model, vocabulary, explored_steps(run)[0]) == 1
-    assert replayed_gap(model, vocabulary, runs) < 1e-4
-    # Not sampling, at rate 0, or in a phase left out, nothing outside is explored.
-    assert not explored_steps(exploring.run(Rewarding(4, 2), "Ironclad", "greedy", sample=False))
-    plain = exploring.variant(explore_outside=0.0)
-    run = plain.run(Rewarding(4, 2), "Ironclad", "plain")
-    assert "explore_outside" not in run and not explored_steps(run)
-    other = exploring.variant(explore_outside={"map": 1.0})
-    assert not explored_steps(other.run(Rewarding(4, 2), "Ironclad", "map-only"))
-
-
 def top_of(model, vocabulary, frame):
     """The candidate the network likes most among the frame's legal ones."""
     return next(c["candidate_ref"] for c in frame["legal"]["candidates"]
                 if rank_of(model, vocabulary, dict(frame=frame, candidate_ref=c["candidate_ref"])) == 0)
-
-
-def test_a_run_takes_the_priors_proposal_outside_fights_where_it_is_not_the_policys_most_likely(tmp_path):
-    from main.data.shards import samples as training_samples
-    from main.play.digests import explored_mark
-
-    learner, _, seeds = setup_round({"combat": 0.5, "other": 0.8})
-    model, vocabulary = learner.model, learner.vocabulary
-    torch.manual_seed(1)
-    prior = PolicyNetwork(ModelConfig.tiny()).eval()  # other weights, the same vocabulary
-    asking = RolloutRunner(model, vocabulary, version=learner.policy_version, precision="no", ascension=0,
-                           temperatures={"combat": 0.5, "other": 0.8}, explore_prior=1.0, prior=prior)
-
-    def checked(runs, prior=prior):
-        """How many decisions outside fights took the prior's proposal; each that did is
-        the prior's most likely and not the policy's, each that did not is where they agree."""
-        proposed = 0
-        for run in runs:
-            assert run["explore_prior"]["rewards"] == 1.0
-            for macro in run["macros"]:
-                for step in macro["steps"]:
-                    if macro["fight"] is not None or step["forced"]:
-                        assert not step.get("explored")
-                        continue
-                    frame = step["frame"]
-                    if step.get("explored"):
-                        assert step["explored_by"] == "prior"
-                        assert step["candidate_ref"] == top_of(prior, vocabulary, frame) != top_of(model, vocabulary, frame)
-                        proposed += 1
-                    else:
-                        assert top_of(prior, vocabulary, frame) == top_of(model, vocabulary, frame)
-        return proposed
-
-    runs = [asking.run(Rewarding(4, 2), "Ironclad", f"prior-{index}") for index in range(8)]
-    proposed = checked(runs)
-    assert proposed > 0
-    # Recorded with the policy's own log-probabilities, as any explored decision.
-    assert replayed_gap(model, vocabulary, runs) < 1e-4
-    for run in runs:
-        validate_run(run, on_policy=True)
-    assert sum(item.explored for run in runs for item in training_samples([run])) == proposed
-    # The digests the advantages read tell the prior's proposals apart.
-    marks = [explored_mark(macro["steps"]) for run in runs for macro in run["macros"] if macro["fight"] is None]
-    assert marks.count("prior") == proposed and set(marks) <= {"prior", False}
-    assert explored_mark([{"explored": True}, {}]) is True
-    # The sampling processes ask the prior's network in the collecting process, as the runner alone does.
-    with pytest.raises(ValueError, match="prior network"):
-        with samplers(asking, lambda: Rewarding(4, 2), engines=2, processes=1) as pool:
-            collect_round(pool, asking, seeds, tmp_path / "missing")
-    with Samplers(lambda: Rewarding(4, 2), model, vocabulary, engines=5, processes=3, prior=prior) as pool:
-        played = read(collect_round(pool, asking, seeds, tmp_path / "round"))
-    assert checked(played) > 0 and replayed_gap(model, vocabulary, played) < 1e-4
-    # Not sampling, or at rate 0, the prior proposes nothing.
-    assert not explored_steps(asking.run(Rewarding(4, 2), "Ironclad", "greedy", sample=False))
-    plain = asking.variant(explore_prior=0.0)
-    run = plain.run(Rewarding(4, 2), "Ironclad", "prior-0")
-    assert "explore_prior" not in run and not explored_steps(run)
-    # A prior that agrees with the policy proposes nothing: the draw stands, or with the
-    # policy's own exploration as well the decision explores by its rule.
-    same = deepcopy(model)
-    agreeing = asking.variant(prior=same)
-    assert checked([agreeing.run(Rewarding(4, 2), "Ironclad", f"same-{index}") for index in range(4)], same) == 0
-    both = agreeing.variant(explore_outside=1.0)
-    for index in range(4):
-        explored = explored_steps(both.run(Rewarding(4, 2), "Ironclad", f"both-{index}"))
-        assert len(explored) == 1 and "explored_by" not in explored[0] and rank_of(model, vocabulary, explored[0]) == 1
-
-
-def test_a_priors_proposal_is_never_the_policys_most_likely_nor_a_discard():
-    from main.network.policy import Choice
-
-    learner, _, _ = setup_round()
-    runner = RolloutRunner(learner.model, learner.vocabulary, explore_prior={"map": 1.0})
-    frame = {"public": {"phase": "map"}, "legal": {"candidates": [
-        {"candidate_ref": "c0", "verb": "MOVE_TO_NODE"}, {"candidate_ref": "c1", "verb": "MOVE_TO_NODE"},
-        {"candidate_ref": "c2", "verb": "DISCARD_POTION"}]}}
-    drawn = [-0.02, -4.0, -5.0]
-    drew = Choice("c1", -4.0, log_probs=drawn)
-
-    class Proposing:
-        def __init__(self, ref):
-            self.ref = ref
-
-        def choose(self, frame, *, sample, temperature):
-            assert not sample
-            return Choice(self.ref)
-
-    choice = runner.explore_by_prior(frame, drew, 0.5, Proposing("c1"))
-    # The draw was the proposal already, yet it is the prior's: explored, at the policy's own log-probability.
-    assert choice.explored and choice.explored_by == "prior" and choice.candidate_ref == "c1"
-    assert choice.log_prob == -4.0 and choice.log_probs == drawn
-    for proposal in ("c0", "c2"):
-        assert runner.explore_by_prior(frame, drew, 0.5, Proposing(proposal)) is drew
-    assert runner.explore_by_prior(dict(frame, public={"phase": "event"}), drew, 0.5, Proposing("c1")) is drew
-    assert runner.explore_by_prior(frame, drew, 0.5, None) is drew
-
-
-def test_exploring_outside_fights_takes_the_second_or_another_candidate_never_the_first_nor_a_discard():
-    import math
-    from main.network.policy import Choice
-    from main.play.rollout import outside_rates
-
-    learner, _, _ = setup_round()
-    runner = RolloutRunner(learner.model, learner.vocabulary, explore_outside={"map": 1.0})
-    frame = {"public": {"phase": "map"}, "legal": {"candidates": [
-        {"candidate_ref": "c0", "verb": "MOVE_TO_NODE"}, {"candidate_ref": "c1", "verb": "MOVE_TO_NODE"},
-        {"candidate_ref": "c2", "verb": "MOVE_TO_NODE"}, {"candidate_ref": "c3", "verb": "DISCARD_POTION"},
-        {"candidate_ref": "c4", "verb": "MOVE_TO_NODE"}]}}
-    drawn = [-0.02, -4.0, -6.0, -3.0, -9.0]
-    drew = Choice("c0", -0.02, log_probs=drawn)
-    taken = [runner.explore_outside_fights(frame, drew, 0.5) for _ in range(400)]
-    counts = {ref: sum(choice.candidate_ref == ref for choice in taken) for ref in ("c0", "c1", "c2", "c3", "c4")}
-    # Half the time the second most likely, which is not the discard; otherwise one of the rest.
-    assert counts["c0"] == counts["c3"] == 0 and counts["c2"] > 0 and counts["c4"] > 0
-    assert 0.55 < counts["c1"] / 400 < 0.8
-    choice = next(choice for choice in taken if choice.candidate_ref == "c2")
-    assert choice.explored and choice.log_prob == -6.0 and choice.log_probs == drawn
-    scaled = [0.5 * value for value in drawn]
-    assert choice.base_log_prob == pytest.approx(scaled[2] - math.log(sum(math.exp(v) for v in scaled)))
-    # Another phase, or a frame whose only other candidate is a discard, keeps the draw.
-    assert runner.explore_outside_fights(dict(frame, public={"phase": "event"}), drew, 0.5) is drew
-    lone = {"public": {"phase": "map"}, "legal": {"candidates": frame["legal"]["candidates"][:1] + [
-        frame["legal"]["candidates"][3]]}}
-    assert runner.explore_outside_fights(lone, Choice("c0", -0.1, log_probs=[-0.1, -2.4]), 0.5).candidate_ref == "c0"
-    with pytest.raises(ValueError, match="distribution"):
-        runner.explore_outside_fights(frame, Choice("c0", -0.02), 0.5)
-    # The rates: one for every phase, or by phase; phases at 0 are left out.
-    assert set(outside_rates(0.05)) == {"map", "rewards", "card_reward", "event", "rest_site", "shop", "treasure",
-                                        "card_select", "bundle_select", "crystal_sphere"}
-    assert outside_rates({"map": 0.1, "event": 0.0}) == {"map": 0.1} and outside_rates(0.0) == {}
-    for wrong in (-0.1, 1.5, {"combat": 0.1}, {"map": True}):
-        with pytest.raises(ValueError, match="outside fights"):
-            outside_rates(wrong)

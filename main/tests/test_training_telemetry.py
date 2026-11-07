@@ -1,19 +1,15 @@
 """Telemetry records real optimizer steps as they are made, without changing training."""
 
-import json
 import copy
 import time
-from dataclasses import asdict
-import random
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from main.commands import vocabulary_for
+from main.play.testing import vocabulary_for
 from main.network.config import ModelConfig, TrainConfig
 from main.env.control import is_policy_frame
-from main.learn.history import TrainingHistory
 from main.learn.loader import batches
 from main.data.shards import samples
 from main.network.model import PolicyNetwork
@@ -104,70 +100,6 @@ def test_per_update_metrics_match_epoch_aggregate_without_changing_weights():
         assert actual[name] == pytest.approx(expected[name])
     for a, b in zip(learner.model.parameters(), baseline.model.parameters()):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
-
-
-def test_bootstrap_writes_visible_updates_before_epoch_completion(tmp_path):
-    learner, runs = setup_learner()
-    writer = TrainingHistory(tmp_path, "bootstrap", asdict(learner.config))
-    epochs = []
-
-    def stop_after_update(metrics, *, epoch, stage):
-        writer.append_update(metrics, round=epoch, stage=stage)
-        assert stage == "bootstrap" and epoch == 1 and not epochs
-        raise KeyboardInterrupt
-
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            learner.bootstrap(runs, on_update=stop_after_update, on_epoch=lambda *args: epochs.append(args))
-        # The update is on disk before the epoch ends: its record and the status.
-        (row,) = [json.loads(line) for line in (tmp_path / "updates.jsonl").read_text().splitlines()]
-        status = json.loads((tmp_path / "status.json").read_text())
-        assert row["metrics"]["updates"] == learner.updates == 1 and status["updates"] == 1
-        assert (status["state"], row["record_type"]) == ("updating", "update")
-        assert not (tmp_path / "history.jsonl").exists() or not (tmp_path / "history.jsonl").read_text()
-        assert row["metrics"]["accuracy_decisions"] > 0
-        assert 0 <= row["metrics"]["accuracy"] <= 1
-    finally:
-        writer.close()
-
-
-def test_update_counter_survives_epoch_boundaries():
-    learner, runs = setup_learner()
-    # Simulate the counter restored from a checkpoint.
-    learner.updates = 30
-    events = []
-    random.seed(2)
-    learner.bootstrap(runs, epochs=2, on_update=lambda metrics, **context: events.append((metrics["updates"], context["epoch"])))
-    assert events[0] == (31, 1)
-    assert {epoch for _, epoch in events} == {1, 2}
-    assert [step for step, _ in events] == list(range(31, learner.updates + 1))
-
-
-def test_an_update_limit_stops_in_the_middle_of_an_epoch_and_reports_it():
-    learner, runs = setup_learner()
-    random.seed(2)
-    whole = learner.bootstrap(runs, epochs=1)[-1]["updates"]
-    assert whole > 2 and "update_limit" not in learner.bootstrap(runs, epochs=1)[-1]
-
-    learner, runs = setup_learner()
-    events, epochs = [], []
-    random.seed(2)
-    # Without an epoch budget the limit is what ends the run, one update into the second epoch.
-    metrics = learner.bootstrap(
-        runs, epochs=None, max_updates=whole + 1,
-        on_update=lambda metrics, **context: events.append((metrics["updates"], context["epoch"])),
-        on_epoch=lambda epoch, metrics: epochs.append((epoch, metrics["updates"], metrics.get("update_limit"))))
-    assert learner.updates == whole + 1
-    assert [step for step, _ in events] == list(range(1, whole + 2))
-    assert epochs == [(1, whole, None), (2, whole + 1, whole + 1)]
-    assert metrics[-1]["update_limit"] == whole + 1 and learner.policy_version == 2
-
-    # A limit an epoch reaches exactly ends the run there, whatever epochs were asked for.
-    learner, runs = setup_learner()
-    random.seed(2)
-    assert len(learner.bootstrap(runs, epochs=3, max_updates=whole)) == 1 and learner.updates == whole
-    with pytest.raises(ValueError, match="at least one update"):
-        learner.bootstrap(runs, max_updates=0)
 
 
 def test_a_pass_counts_what_its_microbatches_computed_over_as_they_are_and_padded():

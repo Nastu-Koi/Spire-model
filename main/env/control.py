@@ -6,7 +6,6 @@ from main.env.treasure_rule import RULE_VERSION as TREASURE_RULE, collection_can
 
 CONTROL_VERSION = "public-control-v1"
 EVENT_RULE = "single-event-without-usable-potion-v1"
-REWARD_RULE = "claim-free-rewards-v1"
 
 
 def controller_for(phase, candidates):
@@ -51,26 +50,4 @@ def environment_action(frame):
     if actor == "event_controller":
         candidate = next(c for c in candidates if c["verb"] == "CHOOSE_EVENT_OPTION")
         return dict(actor=actor, candidate_ref=candidate["candidate_ref"], rule=EVENT_RULE)
-    return None
-
-
-def free_reward(frame):
-    """The action that takes gold, a relic, or a potion the belt has room for from a reward
-    screen, or None when none is waiting.
-
-    It is not part of the shared split above. The demonstrations were rebuilt as if these
-    had been claimed before the card choice, and show such a reward on screen only where a
-    person left it; a rollout started with `claim_rewards` claims them the same way, so
-    that the policy meets the reward screens it was trained on. Cards, removals, linked
-    sets, a potion the belt has no room for, and leaving stay with the policy.
-    """
-    if frame["public"]["phase"] != "rewards":
-        return None
-    contents = {entity["ref"]: entity.get("content_id") or "" for entity in frame["public"]["entities"]
-                if entity.get("entity_type") == "reward"}
-    takes = [c for c in frame["legal"]["candidates"] if c["verb"] == "TAKE_REWARD"]
-    for prefix in ("GoldReward", "RELIC.", "POTION."):
-        for candidate in takes:
-            if contents.get(candidate["source_refs"][0], "").startswith(prefix):
-                return dict(actor="reward_controller", candidate_ref=candidate["candidate_ref"], rule=REWARD_RULE)
     return None

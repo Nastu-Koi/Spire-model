@@ -14,6 +14,8 @@ from main.data.index import INDEX
 from main.env.protocol import CHARACTERS, ProtocolError
 from main.play.rollout import RolloutRunner
 from main.env.saves import FightTracker
+from main.tests import journeys
+from main.tests.journeys import Journey
 from main.tests.test_sampling import Fighting, setup_round
 
 TEMPERATURES = {"combat": 0.5, "other": 0.8}
@@ -108,35 +110,35 @@ class Scripted:
     """What the engines of the command line are replaced with in the test."""
 
     def __init__(self, root=None):
-        self.engine = Fighting(4, 2)
+        self.engine = Journey(4, 2)
 
     def __getattr__(self, name):
         return getattr(self.engine, name)
 
 
-def test_evaluate_writes_full_runs(tmp_path, monkeypatch, capsys):
+def test_evaluate_writes_each_runs_summary_and_the_report(tmp_path, monkeypatch, capsys):
     from main import commands as cli_module
 
-    assert main(["smoke", "--output", str(tmp_path / "smoke")]) == 0
-    checkpoint = tmp_path / "smoke/checkpoint"
+    checkpoint = journeys.checkpoint(tmp_path / "policy")
     seeds = tmp_path / "seeds.json"
-    seeds.write_text(json.dumps({c: [f"{c}-cli"] for c in CHARACTERS}))
+    seeds.write_text(json.dumps({c: [f"{c}-cli", f"{c}-two"] for c in CHARACTERS}))
     monkeypatch.setattr(cli_module, "CliEngine", Scripted)
     capsys.readouterr()
-    # Evaluation keeps every run with every frame beside its journal, and no index.
+    # An evaluation keeps each run's summary, no frames and no journal, and its report.
     assert main(["evaluate", "--checkpoint", str(checkpoint), "--seeds", str(seeds), "--output", str(tmp_path / "eval"),
-                 "--workers", "2"]) == 0
-    report = json.loads(capsys.readouterr().out)
-    assert report["comparable"] is True
-    runs = [json.loads(p.read_text()) for p in sorted((tmp_path / "eval").glob("*.json"))]
+                 "--workers", "2", "--limit", "1"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    report = json.loads((tmp_path / "eval" / "report.json").read_text())
+    assert report["comparable"] is True and shown["checkpoint"] == str(checkpoint)
+    runs = [json.loads(p.read_text()) for p in sorted((tmp_path / "eval").glob("*.json")) if p.name != "report.json"]
     assert len(runs) == 5 and all(run["source"] == "evaluation" and run["iteration"] is None for run in runs)
-    assert all("steps" in macro for run in runs for macro in run["macros"])
-    assert len(list((tmp_path / "eval").glob("*.jsonl"))) == 5 and not (tmp_path / "eval" / INDEX).exists()
+    assert not any("macros" in run for run in runs) and all("climb" in run and "ledger" in run for run in runs)
+    assert not list((tmp_path / "eval").glob("*.jsonl")) and not (tmp_path / "eval" / INDEX).exists()
     # An evaluation can play another ascension than the checkpoint was trained at.
     assert main(["evaluate", "--checkpoint", str(checkpoint), "--seeds", str(seeds), "--output", str(tmp_path / "a3"),
-                 "--workers", "2", "--ascension", "3"]) == 0
-    assert json.loads(capsys.readouterr().out)["ascensions"] == [3]
-    runs = [json.loads(p.read_text()) for p in sorted((tmp_path / "a3").glob("*.json"))]
+                 "--workers", "2", "--ascension", "3", "--limit", "1"]) == 0
+    assert json.loads((tmp_path / "a3" / "report.json").read_text())["ascensions"] == [3]
+    runs = [json.loads(p.read_text()) for p in sorted((tmp_path / "a3").glob("*.json")) if p.name != "report.json"]
     assert {(run["ascension"], run["contract"]["fixed_ascension"]) for run in runs} == {(3, 3)}
 
 

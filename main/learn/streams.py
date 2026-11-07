@@ -1,17 +1,16 @@
 """The streams of sampled decisions an update reads: their share weights, a stream's
 batches, several streams joined into one batch.
 
-- **Share weights.** Within a stream every (character, phase) group weighs the same, as
-  the groups of demonstrations do, up to a cap on what one decision of a small group
-  may weigh (`buffer_weights`); or every decision alike. A stream's share weights add
-  up to one.
+- **Share weights.** Within a stream every (character, phase) group weighs the same, up
+  to a cap on what one decision of a small group may weigh (`buffer_weights`); or every
+  decision alike. A stream's share weights add up to one.
 - **Streams.** A stream is the sampled runs of a directory that have an advantage
   (`priced`), read by feeder processes of its own (`batches`), at least two
   (`stream_feeders`): one feeder decoding its next shards would stall its stream, and
   a joint batch with it. Several streams make one logical batch, each giving its part
   (`sizes`); a stream that ends before the pass does begins anew (`Joint`).
 
-The act groups' composition of these, a stream per wave at the waves' shares, is
+A round's composition of these, a stream per wave at the waves' shares, is
 `main/learn/batches.py`.
 """
 
@@ -25,9 +24,8 @@ from main.learn import advantage
 from main.learn.loader import stream
 
 # What one sampled decision may weigh before its advantage, in even shares of its
-# stream (1 / its decisions). Demonstrations have tens of thousands of macro-actions in
-# their smallest group; a round has phases that occur a few times in a thousand runs,
-# and an equal share for such a group would hand a single decision the weight of
+# stream (1 / its decisions). A round has phases that occur a few times in a thousand
+# runs, and an equal share for such a group would hand a single decision the weight of
 # several batches.
 WEIGHT_CAP = 10.0
 # Feeder processes each stream of an update has at least.
@@ -164,8 +162,7 @@ def batches(learner, shards, weights, size, window, feeders):
 def priced(directory):
     """The sampled runs of a directory that have an advantage (`main/learn/advantage.py`),
     as a `RunShards` over the directory, and their advantage table. A run without one (a
-    segment of act groups that reached its cut with nothing finished from its save, or
-    one of a uniform group left out) is left out."""
+    segment of a uniform group left out) is left out."""
     table = advantage.read([directory])
     ids = {run for run, _ in table}
     rows = [row for row in read_index(directory) if row["run_id"] in ids]

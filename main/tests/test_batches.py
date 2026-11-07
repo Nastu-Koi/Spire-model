@@ -1,5 +1,5 @@
-"""The advantage file of a wave, and the batches of an update of act groups: the
-waves' share weights, their shares of a batch, their streams."""
+"""The advantage file of a wave, and the batches of an update: the waves' share weights,
+their shares of a batch, their streams."""
 
 import gzip
 import json
@@ -9,36 +9,34 @@ import pytest
 from main.learn import advantage
 from main.learn import batches as awr, streams
 from main.learn.advantage import FILE
-from main.data import shards
 from main.data.shards import RunShards, group_weights, samples
 from main.env.protocol import CHARACTERS
-from main.play.groups import sample_groups, wave_summary
-from main.play.sampling import Samplers
+from main.iterate import WAVE
+from main.play.groups import wave_summary
 from main.tests.journeys import learner
-from main.tests.test_groups import BOUNDARIES, engine, runner
+from main.tests.test_groups import play_round
 
 
 def test_a_waves_advantages_are_kept_beside_it_with_what_made_them(tmp_path):
     policy = learner()
-    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
-    with Samplers(engine, policy.model, policy.vocabulary, engines=4, processes=2) as pool:
-        sample_groups(pool, runner(policy), seeds, tmp_path / "groups", n=2, m=2, boundaries=BOUNDARIES)
-    directory = tmp_path / "groups" / "act1"
+    play_round(policy, tmp_path / "round")
+    directory = tmp_path / "round" / WAVE
     shards = sorted(path.read_bytes() for path in (directory / "accepted").iterdir())
-    # The samples of a wave are every decision of its segments, fights included.
+    # The samples of a wave are every decision of its runs kept with frames.
     items = samples(next(RunShards(directory).windows(8)))
     places = {}
     for entry in items:
         places.setdefault(entry.run_id, []).append(entry.index)
-    assert len(places) == wave_summary(directory)["written"] == 10
-    assert all(place and sorted(place) == list(range(len(place))) for place in places.values())
+    assert len(places) == wave_summary(directory)["written"] == len(CHARACTERS)
+    # Each run's decisions by their place among its macro-actions: the fights' are kept without frames.
+    assert all(place and len(set(place)) == len(place) for place in places.values())
     runs = {run: [(index, 0.1 * index, 0.5 - 0.1 * index) for index in sorted(place)] for run, place in places.items()}
-    identity = dict(kind="act-groups", ridge=1.0)
+    identity = dict(kind="ppo-gae", lam=0.99)
     header = advantage.write(directory, identity, runs)
-    assert (header["format"], header["kind"], header["ridge"]) == ("rollout-advantages-v1", "act-groups", 1.0)
-    assert (header["runs"], header["decisions"], header["advantage"]["n"]) == (10, len(items), len(items))
+    assert (header["format"], header["kind"], header["lam"]) == ("rollout-advantages-v1", "ppo-gae", 0.99)
+    assert (header["runs"], header["decisions"], header["advantage"]["n"]) == (len(CHARACTERS), len(items), len(items))
     assert advantage.header(directory) == header and advantage.current(directory, identity)
-    assert not advantage.current(directory, dict(identity, ridge=2.0))
+    assert not advantage.current(directory, dict(identity, lam=0.9))
     table = advantage.read([directory])
     run = next(iter(places))
     assert set(table) == {(entry.run_id, entry.index) for entry in items}

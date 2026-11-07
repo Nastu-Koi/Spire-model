@@ -631,12 +631,7 @@ class PolicyNetwork(nn.Module):
         log-probability at the decision's temperature [decisions, slots] (−inf off its
         legal slots): drawn from the scores divided by
         `temperature` (one number, or one per decision), or the most likely slot
-        when not sampling. A decision whose `explore` row marks slots is drawn among
-        those alone, at their relative odds; one with a `rank` of 0 or more takes the
-        legal slot of that place in the policy's order, with no draw. Either way its
-        log-probability is still the whole distribution's for the slot taken (what the
-        policy itself would have drawn it with), so that what is explored is the action
-        and not the record.
+        when not sampling.
         """
         batch = decisions.batch
         hidden = self.hidden(batch)
@@ -648,14 +643,7 @@ class PolicyNetwork(nn.Module):
         temperature = torch.as_tensor(temperature, dtype=scores.dtype, device=scores.device)
         log_probs = (scores / temperature.view(-1, 1)).log_softmax(-1)
         if sample:
-            weights = log_probs.exp()
-            explore = decisions.explore & decisions.masks
-            weights = torch.where(explore.any(-1, keepdim=True), weights.masked_fill(~explore, 0), weights)
-            slots = torch.multinomial(weights, 1).squeeze(1)
-            rank = decisions.rank.to(slots.device)
-            # Illegal slots score -inf and sort last; a rank names a legal slot (`prepare_decisions`).
-            ranked = log_probs.argsort(-1, descending=True).gather(1, rank.clamp_min(0).unsqueeze(1)).squeeze(1)
-            slots = torch.where(rank >= 0, ranked, slots)
+            slots = torch.multinomial(log_probs.exp(), 1).squeeze(1)
         else:
             slots = log_probs.argmax(-1)
         at = slots.unsqueeze(1)

@@ -7,7 +7,7 @@ import pytest
 
 from main.network.checkpoint import load_model, save_checkpoint
 from main.cli import parser
-from main.commands import vocabulary_for
+from main.play.testing import vocabulary_for
 from main.network.config import ModelConfig, TrainConfig
 from main.data.shards import validate_run
 from main.network.model import PolicyNetwork
@@ -132,7 +132,7 @@ def test_default_rollout_is_a0_and_old_rewards_are_not_sampled_data():
 
 def test_checkpoint_keeps_explicit_difficulty_and_rejects_implicit_migration(tmp_path):
     assert TrainConfig().ascension == 0
-    assert parser().parse_args(["inspect"]).ascension == 0
+    assert parser().parse_args(["evaluate", "--checkpoint", "c", "--seeds", "s", "--output", "o"]).ascension is None
     model, vocabulary = tiny_policy()
     path = tmp_path / "old"
     save_checkpoint(path, model, vocabulary,

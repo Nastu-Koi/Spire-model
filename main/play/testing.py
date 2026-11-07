@@ -274,3 +274,12 @@ def demonstration(character="Ironclad", seed="demo", count=10, select=5):
         "contract": engine.contract,
         "macros": [m for m in macros if any(not s["forced"] for s in m["steps"])],
     }
+
+
+def vocabulary_for(runs, config):
+    """A vocabulary of the frames of `runs`' policy macro-actions: what a test's tiny network reads."""
+    from main.data.shards import policy_macros
+    from main.encoding.vocabulary import Vocabulary
+
+    frames = (s["frame"] for r in runs for m in policy_macros(r) for s in m["steps"])
+    return Vocabulary.from_frames(frames, config)

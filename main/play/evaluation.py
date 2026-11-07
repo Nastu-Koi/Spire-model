@@ -1,9 +1,8 @@
-"""Evaluation reports: the win rates of played runs, two evaluations of the same seeds
-set against each other, and the tables of the held-out NLL."""
+"""Evaluation reports: the win rates of played runs, and two evaluations of the same seeds
+set against each other."""
 
 import json
 import math
-from collections import defaultdict
 from pathlib import Path
 
 from main.env.protocol import CHARACTERS
@@ -258,44 +257,4 @@ def compare_evaluations(directories, head=60):
             seeds_per_character=head,
             **paired_comparison({key: value for key, value in first.items() if value["index"] < head},
                                 {key: value for key, value in second.items() if value["index"] < head}))
-    return report
-
-
-def _nll_tables(groups):
-    def total(entries):
-        nll = sum(entry["nll"] for entry in entries)
-        macros = sum(entry["macros"] for entry in entries)
-        branches = sum(entry["branches"] for entry in entries)
-        return {"nll": nll, "macros": macros, "branches": branches,
-                "nll_per_macro": nll / macros if macros else None,
-                "nll_per_branch": nll / branches if branches else None}
-
-    by_character, by_phase = defaultdict(list), defaultdict(list)
-    for name, entry in groups.items():
-        character, phase = name.split("/", 1)
-        by_character[character].append(entry)
-        by_phase[phase].append(entry)
-    per_macro = [entry["nll"] / entry["macros"] for entry in groups.values() if entry["macros"]]
-    per_branch = [entry["nll"] / entry["branches"] for entry in groups.values() if entry["branches"]]
-    return {
-        "groups": {name: total([entry]) for name, entry in sorted(groups.items())},
-        "characters": {name: total(entries) for name, entries in sorted(by_character.items())},
-        "phases": {name: total(entries) for name, entries in sorted(by_phase.items())},
-        "all": total(list(groups.values())),
-        "equal_group_nll_per_macro": sum(per_macro) / len(per_macro) if per_macro else None,
-        "equal_group_nll_per_branch": sum(per_branch) / len(per_branch) if per_branch else None,
-    }
-
-
-def nll_report(groups):
-    """The tables of what `Learner.evaluate_bootstrap` returns: every character/phase
-    group, then the characters, the phases and the whole, each as the NLL per
-    macro-action and per decision (`nll_per_branch`). `equal_group_nll_per_macro` is
-    the mean of the groups' per-macro NLL: the training loss weighs every group the
-    same, so this is the number it is set against. Groups named `A0/...` are the
-    ascension-0 subset and form tables of their own under `a0`."""
-    report = _nll_tables({name: entry for name, entry in groups.items() if not name.startswith("A0/")})
-    a0 = {name[3:]: entry for name, entry in groups.items() if name.startswith("A0/")}
-    if a0:
-        report["a0"] = _nll_tables(a0)
     return report

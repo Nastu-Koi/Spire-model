@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from main.commands import vocabulary_for
+from main.play.testing import vocabulary_for
 from main.network.config import ModelConfig, TrainConfig
 from main.data.shards import microbatches, samples
 from main.learn.loader import batches

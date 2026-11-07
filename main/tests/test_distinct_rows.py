@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import torch
 
-from main.commands import vocabulary_for
+from main.play.testing import vocabulary_for
 from main.data.shards import samples
 from main.encoding.batch import collate
 from main.env.control import is_policy_frame

@@ -1,15 +1,14 @@
-"""What the advantages of a round of act groups need of each decision, taken as a
-segment is handed over (`main/learn/groups.py`).
+"""What the advantages of a round need of each decision, taken as a segment is handed over
+(`main/learn/segments.py`).
 
 A wave's digest (`FILE`, beside its shards) holds a line for each segment the wave
 wrote: its run id, group, character, outcome and ascension, and for each of its
-policy macro-actions what the advantages compare and regress on (`FIELDS`): the
-macro-action's place in the segment, its frame as the segments compare it, the
-candidates chosen, where the player stands and what they have, whether it was
-explored or forked, and the frame's phase (a digest written before it was kept has
-none: its decisions read as of no phase). The sampling process takes it from the frames it decodes to
-write the segment's shard line anyway (`rollout.packed_line`); the advantages read
-it instead of decoding every frame of the round a second time.
+policy macro-actions what the advantages compare (`FIELDS`): the macro-action's place in
+the segment, its frame as the segments compare it, the candidates chosen, where the
+player stands and what they have, whether it was in a fight, and the frame's phase. The
+sampling process takes it from the frames it decodes to write the segment's shard line
+anyway (`rollout.packed_line`); the advantages read it instead of decoding every frame of
+the round a second time.
 """
 
 import gzip
@@ -18,11 +17,9 @@ import json
 from main.env.protocol import fingerprint
 
 FILE = "decisions.jsonl.gz"
-# A decision's entries in its digest, in order: the state summary's raw numbers, so
-# that the features fitted on them (`learn.features.summary`) can change without a
-# round sampled again.
+# A decision's entries in its digest, in order.
 FIELDS = ("index", "key", "action", "act", "floor", "hp", "max_hp", "gold", "deck", "relics", "potions",
-          "fight", "explored", "forked", "phase")
+          "fight", "phase")
 STATE = ("hp", "max_hp", "gold", "deck", "relics", "potions")
 # What the state counts, by entity type: the cards count only in the deck.
 STATE_COUNTS = {"card": "deck", "relic": "relics", "potion": "potions"}
@@ -57,16 +54,7 @@ def decision(index, macro, frame):
     act, floor, state = where(frame)
     steps = macro["steps"]
     return [index, frame_key(frame), [step["candidate_ref"] for step in steps], act, floor,
-            *(state[key] for key in STATE), macro.get("fight") is not None,
-            explored_mark(steps), any(bool(step.get("forked")) for step in steps), frame["public"].get("phase")]
-
-
-def explored_mark(steps):
-    """A macro-action's `explored` field: false, true, or the name of who proposed its
-    explored candidate (`RolloutRunner.explore_prior`: "prior")."""
-    if not any(step.get("explored") for step in steps):
-        return False
-    return next((step["explored_by"] for step in steps if step.get("explored_by")), True)
+            *(state[key] for key in STATE), macro.get("fight") is not None, frame["public"].get("phase")]
 
 
 def frameless(run):
