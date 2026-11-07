@@ -175,7 +175,7 @@ class RolloutRunner:
         precision="no",
         version=0,
         max_steps=10000,
-        max_fight_steps=600,
+        max_fight_steps=300,
         timeout=30,
         ascension=0,
         claim_rewards=False,
