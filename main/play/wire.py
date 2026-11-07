@@ -18,7 +18,7 @@ fields are those of the new tokens and programs, and whose rows say where every 
 import numpy as np
 import torch
 
-from main.encoding.batch import Fields, ProgramGroup, Rows, TableBatch, program_items
+from main.encoding.batch import Fields, ProgramGroup, Rows, TableBatch, on_device, program_items
 from main.encoding.fields import row_digest
 from main.network.model import EncoderTables
 from main.network.policy import Decisions
@@ -222,21 +222,28 @@ def _joined(buffers, lengths, device, moves=None):
     """The fields of every message, each field's values together: the tensor and the
     bounds of the fields in it. `lengths` is [messages, fields]; `moves` what to add
     to the values of each message's field."""
-    buffer = torch.from_numpy(np.concatenate(buffers)).to(device)
+    buffer = on_device(np.concatenate(buffers), device)
     by_message, by_field = lengths.ravel(), lengths.T.ravel()
     bounds = np.concatenate(([0], np.cumsum(lengths.sum(0))))
     if len(buffers) > 1:
         # Messages arrive one after another; place the pieces field after field.
         source = (np.cumsum(by_message) - by_message).reshape(lengths.shape).T.ravel()
         shift = source - (np.cumsum(by_field) - by_field)
-        repeats = torch.from_numpy(by_field).to(device)
+        repeats = on_device(by_field, device)
         index = torch.arange(len(buffer), device=device) + torch.repeat_interleave(
-            torch.from_numpy(shift).to(device), repeats, output_size=len(buffer))
+            on_device(shift, device), repeats, output_size=len(buffer))
         buffer = buffer[index]
         if moves is not None:
             buffer = buffer.long() + torch.repeat_interleave(
-                torch.from_numpy(moves.T.ravel()).to(device), repeats, output_size=len(buffer))
+                on_device(np.ascontiguousarray(moves.T.ravel()), device), repeats, output_size=len(buffer))
     return (buffer.long() if moves is not None else buffer), bounds
+
+
+def _host_field(messages, headers, index):
+    """One field of every message, read from the host buffers (what `unpack` sends up)."""
+    starts = headers[:, :index].sum(1)
+    return np.concatenate([message[1][start:start + count]
+                           for message, start, count in zip(messages, starts, headers[:, index])]).astype(np.int64)
 
 
 def _mask(rows, width):
@@ -313,7 +320,7 @@ def unpack(messages, tables):
         ))
     # Every message padded its actions to a width of its own.
     slots = _mask(
-        torch.from_numpy(np.repeat(headers[:, -2], counts[:, OBSERVATIONS])).to(device),
+        on_device(np.repeat(headers[:, -2], counts[:, OBSERVATIONS]), device),
         int(widths[-2]))
     batch = TableBatch(
         Fields(
@@ -336,6 +343,7 @@ def unpack(messages, tables):
         field(GLOBAL.index("token_rows")),
         field(GLOBAL.index("new_token_rows")),
         tables,
+        host_lengths=_host_field(messages, headers, GLOBAL.index("lengths")),
     )
     legal = _padded(slots, field(GLOBAL.index("legal")).bool())
     return Decisions(batch, legal), sorted(

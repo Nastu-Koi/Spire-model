@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -10,7 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from main.env.clock import Laps
 from main.network.attention import Attention, flex_relation_biases, relation_bias, relation_biases
-from main.encoding.batch import Fields, TableBatch, collate
+from main.encoding.batch import Fields, TableBatch, collate, on_device
 from main.network.config import ModelConfig
 from main.encoding.representation import Observation
 
@@ -294,11 +295,18 @@ PAD_BUCKETS = (64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 409
 # 20M model: ~3 GB at this bound); a wider pass is bound by the GPU, not the host, so
 # eager costs it nothing a graph would save.
 GRAPH_PAIRS = 1 << 24
-# The widest network whose sampling passes are graphed. A pass of the 20M model is bound by
-# the host launching its small kernels, which a graph replays at once; one of the 450M model
-# is bound by the GPU, where the graph's bucketed shapes cost more than the launches it
-# saves (the global layers 27 ms a pass graphed, 18 ms eager on the real tokens only).
+# The widest network whose sampling passes are graphed on a padded batch (`GraphedStack`).
+# A pass of the 20M model is bound by the host launching its small kernels; one of the 450M
+# model does more work than its padding to buckets can afford (the global layers 27 ms a pass
+# graphed so, 18 ms eager on the real tokens only), and is graphed on the packed layout
+# instead (`PackedStack`): no padding to speak of, and the launches of 32 layers (some 15 ms
+# of the host's time a pass) are one replay.
 GRAPH_MAX_WIDTH = 512
+# The packed layout: a pass's decisions end to end in sequences of `PACK_WIDTH` tokens, as
+# many as they fill (`pack_rows`), and a graph for each bucket of that number. A pass that
+# does not fit runs eagerly on its real tokens.
+PACK_WIDTH = 256
+PACK_ROWS = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32)
 
 
 def bucket(count, buckets):
@@ -361,6 +369,85 @@ class GraphedStack:
         return graph, inputs, out
 
 
+def pack_rows(lengths, width=PACK_WIDTH):
+    """First fit, longest first, of sequences of `lengths` (host integers) into rows of
+    `width` tokens: the row and the offset of every sequence, and the rows used; None if
+    one is longer than a row."""
+    rows = np.empty(len(lengths), dtype=np.int64)
+    offsets = np.empty(len(lengths), dtype=np.int64)
+    used = []
+    for index in np.argsort(-np.asarray(lengths), kind="stable"):
+        length = int(lengths[index])
+        if length > width:
+            return None
+        row = next((r for r, filled in enumerate(used) if filled + length <= width), len(used))
+        if row == len(used):
+            used.append(0)
+        rows[index], offsets[index] = row, used[row]
+        used[row] += length
+    return rows, offsets, len(used)
+
+
+class PackedStack:
+    """The global layers of a sampling pass as CUDA graphs on the packed layout
+    (`PolicyNetwork._packed`), one per bucket of rows (`PACK_ROWS`) and precision.
+
+    The graphs share their inputs: one buffer each for the hidden states, the valid cells
+    and every layer's bias, at the largest bucket's size, each graph reading the front of
+    it; a pass writes its inputs there and replays (`inputs`, `__call__`). A graph of its
+    own inputs would keep a copy of every layer's bias, some 67 MB a row in BF16. Passes
+    replay one after another on one stream, so nothing writes a graph's inputs or output
+    while it runs: the next pass's writes are queued behind it."""
+
+    def __init__(self, layers, model):
+        self.layers, self.model = layers, model  # layers(hidden, valid, biases) -> hidden
+        self.graphs, self.buffers = {}, {}
+
+    def inputs(self, rows, dtype):
+        """The input buffers of a pass of `rows` sequences at the current precision:
+        hidden [rows, width, hidden], valid [rows, width] and biases [layers, rows, heads,
+        width, width] in `dtype`."""
+        config, width = self.model.config, PACK_WIDTH
+        key = torch.is_autocast_enabled()
+        if key not in self.buffers:
+            most, device = PACK_ROWS[-1], self.model.device
+            self.buffers[key] = (
+                torch.zeros(most * width * config.hidden_size, device=device),
+                torch.zeros(most * width, dtype=torch.bool, device=device),
+                torch.zeros(config.layers * most * config.num_heads * width * width, dtype=dtype, device=device))
+        hidden, valid, biases = self.buffers[key]
+        if biases.dtype != dtype:
+            raise ValueError("A packed pass's biases are of one dtype at one precision")
+        return (hidden[:rows * width * config.hidden_size].view(rows, width, config.hidden_size),
+                valid[:rows * width].view(rows, width),
+                biases[:config.layers * rows * config.num_heads * width * width].view(
+                    config.layers, rows, config.num_heads, width, width))
+
+    def __call__(self, hidden, valid, biases):
+        """Replay the graph of inputs from `inputs`, captured the first time; returns its
+        output, valid until the next replay."""
+        key = (hidden.shape[0], torch.is_autocast_enabled())
+        entry = self.graphs.get(key)
+        if entry is None:
+            entry = self.graphs[key] = self._capture(hidden, valid, list(biases.unbind(0)))
+        graph, out = entry
+        graph.replay()
+        return out
+
+    def _capture(self, hidden, valid, biases):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            # Warm the kernels of this shape outside the capture.
+            for _ in range(2):
+                self.layers(hidden, valid, biases)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = self.layers(hidden, valid, biases)
+        return graph, out
+
+
 class PolicyNetwork(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
@@ -408,11 +495,13 @@ class PolicyNetwork(nn.Module):
         """Run the global layers of a sampling pass (no gradient, evaluation mode, on
         the GPU) as CUDA graphs (`GraphedStack`), the batch padded to bucketed shapes.
         Training and replay are untouched: they take the eager layers as before. A
-        network wider than `GRAPH_MAX_WIDTH` is not graphed."""
-        if not enabled or self.config.hidden_size > GRAPH_MAX_WIDTH:
+        network wider than `GRAPH_MAX_WIDTH` is graphed on the packed layout instead
+        (`PackedStack`)."""
+        if not enabled:
             self._graphs = None
         elif self._graphs is None:
-            self._graphs = GraphedStack(self._layers)
+            self._graphs = (PackedStack(self._layers, self) if self.config.hidden_size > GRAPH_MAX_WIDTH
+                            else GraphedStack(self._layers))
         return self
 
     def _graphing(self, tokens):
@@ -466,11 +555,16 @@ class PolicyNetwork(nn.Module):
         laps = Laps()
         tokens = self._entities(batch)
         laps("network_encoder")
+        graphing = self._graphing(tokens)
+        if graphing and isinstance(self._graphs, PackedStack):
+            packed = self._packed(batch, tokens, laps)
+            if packed is not None:
+                return packed
         rows, pad, total = len(batch.lengths), batch.pad, tokens.shape[0]
         lengths = batch.lengths
         # A graphed pass pads the batch to a bucketed shape: the rows added hold one
         # valid token each, so that their attention stays finite; they are dropped after.
-        shape = graph_shape(rows, pad) if self._graphing(tokens) else None
+        shape = graph_shape(rows, pad) if graphing and isinstance(self._graphs, GraphedStack) else None
         graphed = shape is not None
         if graphed:
             padded_rows, padded_pad = shape
@@ -506,6 +600,48 @@ class PolicyNetwork(nn.Module):
                 hidden = block(hidden, valid, bias, slots)
         hidden = self.final_norm(hidden)
         hidden = hidden.new_zeros((rows_ * pad_, hidden.shape[-1])).index_copy_(0, slots, hidden).view(rows_, pad_, -1)
+        laps("network_layers")
+        return hidden
+
+    def _packed(self, batch, tokens, laps):
+        """The global layers of a sampling pass on the packed layout, replayed as a CUDA
+        graph (`PackedStack`): [observations, pad, hidden] as `_hidden` returns it, or None
+        when the pass does not pack (no host lengths, a decision longer than a row, more
+        rows than the largest bucket). Several decisions share a sequence; a cell attends to
+        the cells of its own decision only, which the bias says (−inf elsewhere), so every
+        decision's states are those of a pass of its own."""
+        lengths = batch.host_lengths
+        packing = None if lengths is None else pack_rows(lengths)
+        if packing is None:
+            return None
+        row_of, offset_of, used = packing
+        sequences = bucket(used, PACK_ROWS)
+        if sequences is None:
+            return None
+        device, width, size = tokens.device, PACK_WIDTH, self.config.hidden_size
+        count, total = len(lengths), tokens.shape[0]
+        row = torch.repeat_interleave(torch.arange(count, device=device), batch.lengths, output_size=total)
+        position = torch.arange(total, device=device) - (batch.lengths.cumsum(0) - batch.lengths)[row]
+        row_of, offset_of = on_device(row_of, device), on_device(offset_of, device)
+        cells = row_of[row] * width + offset_of[row] + position  # every token's cell in the layout
+        autocast = torch.is_autocast_enabled(device.type)
+        dtype = torch.get_autocast_dtype(device.type) if autocast else self.relation[0].weight.dtype
+        hidden, valid, biases = self._graphs.inputs(sequences, dtype)
+        hidden.view(-1, size).zero_().index_copy_(0, cells, tokens)
+        segment = torch.full((sequences * width,), -1, dtype=torch.long, device=device)
+        segment = segment.index_copy_(0, cells, row).view(sequences, width)
+        valid.copy_(segment >= 0)
+        # An empty cell attends to itself alone, so that its attention stays finite.
+        allowed = ((segment[:, :, None] == segment[:, None, :]) & valid[:, None, :]) \
+            | torch.eye(width, dtype=torch.bool, device=device)
+        observation, query, key, role = batch.relations.unbind(-1)
+        edges = torch.stack([row_of[observation], offset_of[observation] + query, offset_of[observation] + key, role],
+                            dim=1)
+        relation_biases(list(self.relation), edges, valid, dtype=dtype, allowed=allowed, out=biases)
+        laps("network_layout")
+        real = self._graphs(hidden, valid, biases).view(-1, size).index_select(0, cells)
+        pad = batch.pad
+        hidden = real.new_zeros((count * pad, size)).index_copy_(0, row * pad + position, real).view(count, pad, size)
         laps("network_layers")
         return hidden
 

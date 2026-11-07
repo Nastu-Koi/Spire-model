@@ -102,6 +102,8 @@ class DistillSamplers(sampling.Samplers):
             start = end
         self._timing.passes += 1
         self._timing.decisions += len(tagged)
+        # Answered here, the pass waited for: nothing is left for `_finish`.
+        return []
 
 
 def sample_round(samplers, runner, seeds, directory):

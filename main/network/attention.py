@@ -34,7 +34,7 @@ def relation_bias(table, edges, valid):
 BIAS_ELEMENTS = 1 << 26
 
 
-def relation_biases(tables, edges, valid, *, dtype=None, elements=BIAS_ELEMENTS):
+def relation_biases(tables, edges, valid, *, dtype=None, elements=BIAS_ELEMENTS, allowed=None, out=None):
     """The biases of several layers' tables at once, equal in value to `relation_bias`
     of each: the tables are looked up side by side, so that a pass makes a few
     scatters and fills instead of one of each per layer. Returns a list, one
@@ -43,7 +43,12 @@ def relation_biases(tables, edges, valid, *, dtype=None, elements=BIAS_ELEMENTS)
     With `dtype` (the attention's, under autocast) the dense bias is built in that
     dtype from the start, sparing a pass that converts it: a pair with one relation
     gets the same rounded value, one with several has their sum rounded in that dtype
-    rather than in FP32, within one unit of its last place."""
+    rather than in FP32, within one unit of its last place.
+
+    `allowed` ([sequences, tokens, tokens]) replaces the mask of padded keys: the pairs
+    that may attend, every other one −inf (several decisions packed in one sequence,
+    `model.pack_rows`). `out` ([tables, sequences, heads, tokens, tokens]) is the buffer to
+    build in, whatever it held."""
     sequences, tokens = valid.shape
     pairs = sequences * tokens * tokens
     heads = tables[0].embedding_dim
@@ -56,17 +61,21 @@ def relation_biases(tables, edges, valid, *, dtype=None, elements=BIAS_ELEMENTS)
         cells = (sequence * heads * tokens + query) * tokens + key
         planes = torch.arange(heads, device=edges.device) * tokens * tokens
     biases = []
+    excluded = ~valid[None, :, None, None, :] if allowed is None else ~allowed[None, :, None]
     for start in range(0, len(tables), chunk):
         part = tables[start:start + chunk]
         weight = torch.cat([table.weight for table in part], dim=1) if len(part) > 1 else part[0].weight
-        bias = weight.new_zeros((len(part), sequences, heads, tokens, tokens), dtype=dtype or weight.dtype)
+        if out is None:
+            bias = weight.new_zeros((len(part), sequences, heads, tokens, tokens), dtype=dtype or weight.dtype)
+        else:
+            bias = out[start:start + len(part)].zero_()
         if edges.numel():
             layers = torch.arange(len(part), device=edges.device) * sequences * heads * tokens * tokens
             targets = cells[:, None, None] + layers[None, :, None] + planes[None, None, :]
             values = F.embedding(role, weight, padding_idx=0).to(bias.dtype)
             # In place into the fresh buffer: one pass over the dense bias fewer.
             bias.view(-1).index_add_(0, targets.reshape(-1), values.reshape(-1))
-        bias = bias.masked_fill_(~valid[None, :, None, None, :], -float("inf"))
+        bias = bias.masked_fill_(excluded, -float("inf"))
         biases.extend(bias.unbind(0))
     return biases
 

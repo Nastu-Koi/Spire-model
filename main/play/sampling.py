@@ -25,7 +25,7 @@ for the wave's shards (`main/play/groups.py`) as it ends; nothing of a round sta
 memory for whatever learns from it.
 """
 
-from collections import Counter
+from collections import Counter, deque
 from functools import partial
 import gc
 import multiprocessing
@@ -46,6 +46,7 @@ from main.encoding.representation import forget, observation
 from main.play import digests
 from main.play.fights import handed_records
 from main.play.rollout import FULL_RUNS, RolloutRunner, packed_line, play, precision_context
+from main.encoding.batch import on_device
 from main.play.wire import WIDTHS, Sent, pack, tables, unpack
 
 
@@ -57,6 +58,9 @@ def _width(entry):
 # A sampling process says something whenever a decision or a run is ready. Silence
 # this long is checked against the processes being alive.
 SILENCE_SECONDS = 60
+# While a pass runs on the GPU, how often the collecting process looks for decisions to
+# prepare the next one from, and whether the pass is done.
+POLL_SECONDS = 0.001
 # What a round's decisions are counted under (`Samplers.channels`): the policy's network,
 # which takes every decision, inside fights and outside them.
 POLICY = "policy"
@@ -310,6 +314,18 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
         os._exit(status)
 
 
+class _Pass:
+    """A pass of the network on its way (`Samplers._launch`): the processes it answers, how
+    many decisions it carries, its choices on their way to pinned host memory, and the event
+    that says they are there (None: they are)."""
+
+    def __init__(self, asked, count, host, event, sample):
+        self.asked, self.count, self.host, self.event, self.sample = asked, count, host, event, sample
+
+    def done(self):
+        return self.event is None or self.event.query()
+
+
 class _Timing:
     """The collecting process's account of one round, and the sampling processes'."""
 
@@ -362,6 +378,8 @@ class Samplers:
         self._timing = _Timing()
         # The encoder's output for what the processes have sent, during a round (`wire`).
         self._tables = None
+        # During a round: answers the launched passes the GPU is done with (`_collect`).
+        self._settle = None
         processes = min(processes, engines)
         context = multiprocessing.get_context("fork")
         self.taken = context.Value("i", 0)
@@ -440,7 +458,7 @@ class Samplers:
         finally:
             # Rows of the weights this round sampled with; between rounds the memory is
             # the trainer's.
-            self._tables = None
+            self._tables = self._settle = None
 
     def _collect(self, runner, jobs, sample, on_run, layout):
         self.model.eval()
@@ -463,11 +481,33 @@ class Samplers:
         summaries = [None] * len(jobs)
         timing = self._timing = _Timing()
         began = clock.totals()
-        while active:
-            waited = time.monotonic()
-            ready = wait(list(active.values()), timeout=SILENCE_SECONDS)
-            timing.waiting += time.monotonic() - waited
-            if not ready:
+        # Passes launched and not yet answered, oldest first: the next pass is prepared and
+        # launched while the GPU still runs the one before (`_launch`, `_finish`).
+        pending = deque()
+
+        def settle():
+            # Answer the passes the GPU is done with: their processes go on at once, also
+            # in the middle of preparing the next pass (`_launch`).
+            while pending and pending[0].done():
+                self._finish(pending.popleft())
+
+        self._settle = settle
+        while active or pending:
+            settle()
+            ready = []
+            if active:
+                waited = time.monotonic()
+                connections = list(active.values())
+                if pending:
+                    # Take what becomes ready while the GPU works; answer the pass once it
+                    # is done if nothing does.
+                    ready = wait(connections, timeout=0)
+                    while not ready and not pending[0].done():
+                        ready = wait(connections, timeout=POLL_SECONDS)
+                else:
+                    ready = wait(connections, timeout=SILENCE_SECONDS)
+                timing.waiting += time.monotonic() - waited
+            if not ready and not pending:
                 # A process that died without its last word would be waited for forever.
                 dead = [index for index in active if not self.samplers[index].is_alive()]
                 if dead:
@@ -500,7 +540,11 @@ class Samplers:
                 except EOFError:
                     raise RuntimeError(f"Sampling process {index} exited without finishing") from None
             if asked:
-                self._answer(runner, asked, sample)
+                pending.extend(self._answer(runner, asked, sample))
+            # Every pass but the one just launched is answered: by now the GPU has it done,
+            # or is about to.
+            while len(pending) > (1 if asked else 0):
+                self._finish(pending.popleft())
         timing.seconds = time.monotonic() - timing.started
         timing.collecting = clock.since(began)
         return summaries
@@ -519,15 +563,15 @@ class Samplers:
         return self._timing.report()
 
     def _answer(self, runner, asked, sample):
-        """Answer the processes asking, counting their decisions. With a
-        `bias_budget` they are answered in passes of at most that many rows × width², the
-        widest last: a pass's relation biases are every global layer's [rows, heads, width,
-        width] at once, and one state of some 600 tokens would widen every row of its pass.
-        A process's decisions stay in one pass, since it waits for one answer."""
+        """Launch the passes that answer the processes asking, counting their decisions;
+        returns them, for `_finish`. With a `bias_budget` they are answered in passes of at
+        most that many rows × width², the widest last: a pass's relation biases are every
+        global layer's [rows, heads, width, width] at once, and one state of some 600 tokens
+        would widen every row of its pass. A process's decisions stay in one pass, since it
+        waits for one answer."""
         self.channels[POLICY] += sum(len(entries) for _, entries in asked)
         if self.bias_budget is None:
-            self._answer_pass(runner, asked, sample)
-            return
+            return [self._launch(runner, asked, sample)]
         passes, current, rows, widest = [], [], 0, 0
         for item in sorted(asked, key=lambda item: max(map(_width, item[1]), default=0)):
             wide = max(map(_width, item[1]), default=0)
@@ -540,40 +584,61 @@ class Samplers:
         if len(passes) > 1:
             self.split["passes"] += 1
             self.split["widest"] = max(self.split["widest"], widest)
-        for part in passes:
-            self._answer_pass(runner, part, sample)
+        return [self._launch(runner, part, sample) for part in passes]
 
-    def _answer_pass(self, runner, asked, sample):
-        """Choose for the decisions of several sampling processes in one pass of the
-        network. Each process sent a list of (job, packed decision, temperature)."""
-        timing, began = self._timing, time.monotonic()
+    def _launch(self, runner, asked, sample):
+        """Launch one pass of the network for the decisions of several sampling processes:
+        each sent a list of (job, packed decision, temperature). Nothing here waits for the
+        GPU: the decisions go up and the choices come back by queued copies (`wire.on_device`,
+        pinned host memory), so the pass before this one may still be running. Returns the
+        pass, for `_finish` to answer."""
+        timing = self._timing
         tagged = [entry for _, entries in asked for entry in entries]
         network = self.model
         started = time.monotonic()
         decisions, unregistered = unpack([entry[1] for entry in tagged], self._tables)
         self.vocabulary.report(unregistered)
         unpacked = time.monotonic()
+        timing.unpacking += unpacked - started
+        if self._settle is not None:
+            # `_finish` accounts its own time.
+            self._settle()
+            unpacked = time.monotonic()
         with torch.no_grad(), precision_context(network, runner.precision):
-            chosen = network.choose(
-                decisions, sample=sample, distributions=sample,
-                temperature=torch.tensor([entry[2] for entry in tagged], dtype=torch.float32, device=network.device))
+            temperatures = on_device(torch.tensor([entry[2] for entry in tagged], dtype=torch.float32), network.device)
+            chosen = network.choose(decisions, sample=sample, distributions=sample, temperature=temperatures)
             # One transfer for the whole pass: (slot, log-probability, at temperature 1) rows,
             # and when sampling every slot's log-probability after them, which the
             # update's KL may take for its reference's (`main/learn/grpo.py`).
-            with clock.timed("readback"):
-                columns = [column.float().unsqueeze(1) for column in chosen[:3]]
-                table = torch.cat(columns + [chosen[3].float()] if sample else columns, dim=1).cpu().numpy()
-        rows = [row[:3].tolist() for row in table]
-        drawn = [row[3:] for row in table] if sample else None
-        unpacking, choosing = unpacked - started, time.monotonic() - unpacked
+            columns = [column.float().unsqueeze(1) for column in chosen[:3]]
+            table = torch.cat(columns + [chosen[3].float()] if sample else columns, dim=1)
+            if table.is_cuda:
+                host = torch.empty(table.shape, dtype=table.dtype, pin_memory=True)
+                host.copy_(table, non_blocking=True)
+                event = torch.cuda.Event()
+                event.record()
+            else:
+                host, event = table, None
+        timing.choosing += time.monotonic() - unpacked
+        return _Pass(asked, len(tagged), host, event, sample)
+
+    def _finish(self, launched):
+        """Answer the processes of a launched pass once its choices are on the host."""
+        timing = self._timing
+        waited = time.monotonic()
+        with clock.timed("readback"):
+            if launched.event is not None:
+                launched.event.synchronize()
+            table = launched.host.numpy()
         chose = time.monotonic()
+        timing.choosing += chose - waited
+        rows = [row[:3].tolist() for row in table]
+        drawn = [row[3:] for row in table] if launched.sample else None
         start = 0
-        for connection, entries in asked:
+        for connection, entries in launched.asked:
             end = start + len(entries)
             connection.send((rows[start:end], None if drawn is None else drawn[start:end]))
             start = end
         timing.passes += 1
-        timing.decisions += len(tagged)
-        timing.unpacking += unpacking
-        timing.choosing += choosing
+        timing.decisions += launched.count
         timing.sending += time.monotonic() - chose

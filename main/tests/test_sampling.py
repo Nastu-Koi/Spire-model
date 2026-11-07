@@ -620,6 +620,60 @@ def test_the_graphed_global_layers_choose_as_the_eager_ones_do():
         assert model._graphs is None
 
 
+def test_sequences_pack_first_fit_longest_first_into_rows():
+    from main.network.model import pack_rows
+
+    rows, offsets, used = pack_rows(np.array([100, 200, 60, 150, 50]), width=256)
+    assert used == 3
+    # Longest first, each into the first row it fits: 200 opens row 0, 150 opens row 1,
+    # 100 joins row 1, 60 fits neither and opens row 2, 50 joins row 0.
+    placed = sorted(zip(rows.tolist(), offsets.tolist(), [100, 200, 60, 150, 50]))
+    assert placed == [(0, 0, 200), (0, 200, 50), (1, 0, 150), (1, 150, 100), (2, 0, 60)]
+    assert pack_rows(np.array([300]), width=256) is None
+
+
+def test_a_wide_networks_packed_graphs_choose_as_the_eager_pass_does(monkeypatch):
+    """A network wider than `GRAPH_MAX_WIDTH` replays its sampling passes as CUDA graphs on
+    the packed layout: several decisions share a sequence, each attending to its own cells
+    only. The greedy choices are the eager pass's, the log-probabilities within rounding;
+    a graph per bucket of rows, inputs shared between them."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA graphs need a GPU")
+    import main.network.model as network_model
+
+    monkeypatch.setattr(network_model, "GRAPH_MAX_WIDTH", 0)
+    model, vocabulary = build(FRAMES)
+    model.eval().to("cuda")
+    first = prepare_decisions(vocabulary, FRAMES[:3])
+    second = prepare_decisions(vocabulary, FRAMES[3:])
+    with torch.no_grad():
+        model.graphed(False)
+        arrived = crossed(model, first, second)[0]
+        assert arrived.batch.host_lengths.tolist() == arrived.batch.lengths.tolist()
+        plain = model.choose(arrived, sample=False)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            half = model.choose(arrived, sample=False)
+        model.graphed(True)
+        assert isinstance(model._graphs, network_model.PackedStack)
+        packed = model.choose(arrived, sample=False)
+        assert len(model._graphs.graphs) == 1
+        assert torch.equal(plain[0], packed[0]) and torch.allclose(plain[1], packed[1], atol=1e-4)
+        again = model.choose(arrived, sample=False)
+        assert len(model._graphs.graphs) == 1 and torch.allclose(packed[1], again[1], atol=1e-6)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            half_packed = model.choose(arrived, sample=False)
+        assert len(model._graphs.graphs) == 2
+        assert torch.equal(half[0], half_packed[0]) and torch.allclose(half[1], half_packed[1], atol=1e-2)
+        # Another pass replays the graph of its bucket on its own inputs.
+        alone = crossed(model, prepare_decisions(vocabulary, FRAMES[:1]))[0]
+        model.graphed(False)
+        expected = model.choose(alone, sample=False)
+        model.graphed(True)
+        found = model.choose(alone, sample=False)
+        assert torch.equal(expected[0], found[0]) and torch.allclose(expected[1], found[1], atol=1e-4)
+        model.graphed(False)
+
+
 class Drinking(Fighting):
     """A fighting engine whose fight offers a potion once: using it is a decision of
     its own that changes nothing else."""

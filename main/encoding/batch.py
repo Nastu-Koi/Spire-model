@@ -6,6 +6,7 @@ worker processes while the GPU is busy with the previous batch.
 
 from dataclasses import dataclass, field as dataclass_field, fields
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -25,6 +26,12 @@ def _move(value, device):
     if isinstance(value, Packed):
         return value.to(device)
     return value
+
+
+def on_device(array, device):
+    """A host array (numpy or tensor) on `device`, the copy queued rather than waited for
+    (`_move`): the collecting process prepares a pass while the one before still runs."""
+    return _move(torch.from_numpy(array) if isinstance(array, np.ndarray) else array, device)
 
 
 def given(values, device, dtype=torch.float32):
@@ -117,6 +124,9 @@ class Batch(Packed):
     # Where `tokens` holds each distinct row once (`collate(distinct=True)`): the row of
     # every token. None: one row per token.
     token_index: torch.Tensor | None = dataclass_field(default=None, kw_only=True)
+    # `lengths` on the host (numpy), for what lays out a pass before the device has it;
+    # None where nobody kept them.
+    host_lengths: object = dataclass_field(default=None, kw_only=True)
 
 
 @dataclass
@@ -257,4 +267,5 @@ def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=Fal
         _long(actions, width),
         sorted(set(vocabulary.unregistered()) - before),
         token_index=token_index,
+        host_lengths=np.array([len(obs.tokens) for obs in observations], dtype=np.int64),
     )
