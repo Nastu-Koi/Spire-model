@@ -82,9 +82,10 @@ python -m main --device cuda iterate --checkpoint <起点检查点> --config con
 ```
 
 - 断点续跑：重跑同一条命令即可（`--iterations` 可加大）。`--checkpoint` 与 `--seed-root` 是运行身份（记在输出目录的 `iterate.json`），不能换；其余参数可以改，从剩下的步骤生效。同一输出目录不能同时被两个进程写。
-- 一轮的种类由轮号定：前 `--warmup` 轮（默认 4）是预训练轮；之后每个循环 `--outside-rounds` 轮局外轮（默认 15）接 `--fight-rounds` 轮战斗轮（默认 5）。第 1 步的 `--iterations` 要等于 `--warmup`，预训练轮之后的第一轮要求价值网络已经存在；预训练轮的数据在第一个局外轮的清理里删掉。
+- 一轮的种类由轮号定：前 `--warmup` 轮（默认 4）是预训练轮；之后每个循环 `--outside-rounds` 轮局外轮（默认 15）接 `--fight-rounds` 轮战斗轮（默认 5），给了 `--joint` 时每轮都是合并轮。第 1 步的 `--iterations` 要等于 `--warmup`，预训练轮之后的第一轮要求价值网络已经存在；预训练轮的数据在第一个局外轮的清理里删掉。
 - 局外轮：每角色 `--runs-per-character` 局（默认 192，`--characters` 限定角色，默认五个），全部在 `--ascension`（默认 9）上打；局外按温度抽、战斗 greedy；GAE 的 λ 是 `--lam`（0.99）；一遍裁剪目标（`--clip` 0.2，`--kl` 0.1）。循环里最后一个局外轮另记每场战斗的入场存档。
-- 战斗轮：从那些入场存档挑 `--fight-groups` 场（默认 600，普通、精英、Boss 2:4:5），每场续打 8 条（Boss 16 条）到战斗结束；代价按固定药价与按敌血的死亡价；优势默认按逐决策回报，`--no-fight-reward-to-go` 改为段回报减组均值；更新不算 KL。
+- 战斗轮：从那些入场存档挑 `--fight-groups` 场（默认 600，普通、精英、Boss 2:4:5），每场续打 8 条（Boss 16 条）到战斗结束；代价按固定药价与按敌血的死亡价；优势默认按逐决策回报，`--no-fight-reward-to-go` 改为段回报减组均值；更新的 KL 系数是 `--fight-kl`，默认 0。
+- 合并轮（`--joint`）：一轮先打整局（同局外轮）并记下每场战斗的入场存档，再从本轮的入场存档挑 `--fight-groups` 场战斗组续打（同战斗轮），然后一遍更新同时学局外与战斗决策：局外决策的 KL 系数是 `--kl`，战斗决策的是 `--fight-kl`（不给时等于 `--kl`）；最后拟合价值网络。`--outside-rounds` 与 `--fight-rounds` 不起作用；每 `--archive-every` 轮（默认 5）留一个归档。每轮配 200 场战斗组时，局外与战斗数据的比例与 3 + 1、15 + 5 的交替相同。
 - 学习率：`--learning-rates <json>` 给这次运行自己的四组学习率，不给时沿用检查点的。`--batch`（默认 1024）是一个优化器步的宏动作数，必须是 profile 逻辑批的整数倍。`--config` 只换采样温度，其余训练设置必须与检查点一致。
 - 价值网络：`--value-vocabulary <检查点>` 让它用那个检查点的词表与尺寸读帧（例如接着另一次运行的版本 3 价值网络），`--value-config <profile>` 是它的训练 profile（不给时同 `--config`）；两者在 `iterate` 与 `value-pretrain` 里要给得一样。`value-pretrain --value-init <另一运行的 value/current.pt>` 从那个网络起步、只做校准。门槛：留出解释方差不低于 `--gate`（0.1），且比状态摘要的最小二乘线高 `--margin`（0.03）。
 - 种子：由 `--seed-root` 与轮号派生；`--exclude-seeds` 默认列出开发集（含 2000 局与 Defect 500 局两份）、最终测试集与两个 A0–A5 战斗评估集的种子文件（`main/cli.py` 的 `EXCLUDED_SEEDS`），给了这个参数就替换整份默认列表；检查点记下的训练种子也会避开。
@@ -95,14 +96,14 @@ python -m main --device cuda iterate --checkpoint <起点检查点> --config con
 
 ```
 iterate.json               运行身份：起点检查点与种子根
-groups/round-N/            每轮：整局轮的 run/，战斗轮的 fight-groups/ 与指向所挑那一轮的链接；清理后只留摘要
+groups/round-N/            每轮：整局轮的 run/，战斗轮的 fight-groups/ 与指向所挑那一轮的链接，合并轮的 run/ 与 fight-groups/；清理后只留摘要
 seeds/                     每轮的种子与难度
 state.json                 每轮各步的结果
 value-pretrain.json        价值网络的预训练报告
 status.json、history.jsonl、updates.jsonl   状态、每轮一行、每次更新一行
 ```
 
-检查点在 `--checkpoints`（默认 `checkpoints/` 加 `--output` 在 `runs/` 下的相对路径，`checkpoints/` 不入库，`checkpoints/INDEX.md` 记来源与评估）：`current/` 是最新的策略，`iteration-NNNN/` 是每段局外轮的最后一轮，`fights/iteration-NNNN/` 是每段战斗轮的最后一轮（循环末的检查点就是它），`value/current.pt` 是价值网络（`pretrained.pt` 是预训练刚结束时的）。
+检查点在 `--checkpoints`（默认 `checkpoints/` 加 `--output` 在 `runs/` 下的相对路径，`checkpoints/` 不入库，`checkpoints/INDEX.md` 记来源与评估）：`current/` 是最新的策略，`iteration-NNNN/` 是每段局外轮的最后一轮（合并轮时是每 `--archive-every` 轮一个），`fights/iteration-NNNN/` 是每段战斗轮的最后一轮（交替时循环末的检查点就是它），`value/current.pt` 是价值网络（`pretrained.pt` 是预训练刚结束时的）。
 
 ## 蒸馏
 

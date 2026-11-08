@@ -23,7 +23,8 @@ is learned with
   policy that played the round, its distributions are those the decisions were drawn
   from, kept as they were sampled (`Choice.log_probs`, `Replay.reference`), and it is not
   run at all (`Reference.recorded`). It keeps the drift of a policy learning from its own
-  samples in check.
+  samples in check. κ may be one for every decision or one for each source (the wave a
+  sample came from, `with_advantages`): a microbatch is of one source, and takes its κ.
 - **No division by the group's spread.** Returns are ±1 and groups are small: a group
   of one win in four would be magnified.
 
@@ -32,7 +33,8 @@ trainer sums Σ w_i L_i on the scale of behavior cloning (`trainer.Learner.fit`)
 
 What it saw is tallied by the sign of the advantage too (`RATIO_KINDS`): how many, how
 many with a ratio above `OVER`, and the largest ratio. A decision with a negative
-advantage is the one a large ratio pushes with its whole size.
+advantage is the one a large ratio pushes with its whole size. With a κ for each source,
+the summary tells the sources apart as well.
 """
 
 import math
@@ -72,21 +74,34 @@ def combine(first, second, maxima=MAXIMA):
 class Clipped:
     """The clipped-ratio objective with a KL to `reference`, a frozen policy network
     of the same vocabulary, or with None to the distributions the decisions were drawn
-    from (`Replay.reference`). It is what `trainer.Learner.fit(objective=)` calls for
-    every microbatch, and it keeps what it saw of each batch until `take`."""
+    from (`Replay.reference`). `kl` is the KL's coefficient κ, or {source: κ}: each
+    microbatch's by the source of its samples. It is what `trainer.Learner.fit(objective=)`
+    calls for every microbatch, and it keeps what it saw of each batch until `take`."""
 
     def __init__(self, reference, *, clip=CLIP, kl=KL):
         if not 0 < clip < 1:
             raise ValueError("The clip ε is in (0, 1)")
-        if kl < 0:
+        if any(value < 0 for value in (kl.values() if isinstance(kl, dict) else [kl])):
             raise ValueError("The KL coefficient is not negative")
-        self.reference, self.clip, self.kl = reference, clip, kl
+        self.reference, self.clip, self.kl = reference, clip, dict(kl) if isinstance(kl, dict) else kl
         if reference is not None:
             reference.eval().requires_grad_(False)
         # Tallies (`TALLY`) since the last flush and over everything, kept on the
         # device: reading them would make the host wait for the step (`flush`, `means`).
         self._seen = self._all = None
         self._samples = self._samples_all = 0
+        # With a κ for each source, the tallies over everything by source.
+        self._sources = {}
+
+    def coefficient(self, micro):
+        """κ of a microbatch: the one κ, or its source's."""
+        if not isinstance(self.kl, dict):
+            return self.kl
+        sources = {item.source for item in micro}
+        if len(sources) != 1 or not sources <= set(self.kl):
+            raise ProtocolError(f"A microbatch of the sources {sorted(map(str, sources))} has no one KL "
+                                f"coefficient of {sorted(self.kl)}")
+        return self.kl[sources.pop()]
 
     def __call__(self, learner, prepared, micro):
         """(loss, entropy at temperature 1, accuracy counts) of every macro-action of a
@@ -97,12 +112,13 @@ class Clipped:
             raise ProtocolError(f"Sampled decision {(item.run_id, item.index)} has no temperature, log-probability "
                                 "or advantage; a clipped update needs all three")
         model = learner.model
+        coefficient = self.coefficient(micro)
         prepared = prepared.to(model.device)
         temperatures = given([item.temperature for item in micro], model.device)
-        if self.kl and self.reference is None and prepared.reference is None:
+        if coefficient and self.reference is None and prepared.reference is None:
             raise ProtocolError("A decision kept no distribution it was drawn from; the KL needs a reference policy")
         with precision_context(model, learner.config.precision):
-            if not self.kl:
+            if not coefficient:
                 # No KL: the reference is not run, and its KL is reported as 0.
                 log_prob, entropy, accuracy = model.replay(prepared, with_accuracy=True, temperatures=temperatures)
                 kl = torch.zeros_like(log_prob)
@@ -120,7 +136,7 @@ class Clipped:
         ratio = log_ratio.exp()
         bounded = ratio.clamp(1 - self.clip, 1 + self.clip)
         pushed = ratio * advantage
-        loss = -torch.minimum(pushed, bounded * advantage) + self.kl * kl.float()
+        loss = -torch.minimum(pushed, bounded * advantage) + coefficient * kl.float()
         with torch.no_grad():
             # Clipped: the bound is the smaller term, so the ratio no longer moves it.
             clipped = ((bounded * advantage < pushed) & (advantage != 0)).sum()
@@ -136,6 +152,10 @@ class Clipped:
         self._all = combine(self._all, tally)
         self._samples += len(micro)
         self._samples_all += len(micro)
+        if isinstance(self.kl, dict):
+            source = micro[0].source
+            kept, count = self._sources.get(source, (None, 0))
+            self._sources[source] = (combine(kept, tally), count + len(micro))
         return loss, entropy, accuracy
 
     def flush(self):
@@ -163,8 +183,12 @@ class Clipped:
         return self.means(*self.flush())
 
     def summary(self):
-        """The same over everything seen."""
-        return dict(self.means(self._all, self._samples_all), samples=self._samples_all)
+        """The same over everything seen; with a κ for each source, by source too (`sources`)."""
+        found = dict(self.means(self._all, self._samples_all), samples=self._samples_all)
+        if isinstance(self.kl, dict):
+            found["sources"] = {source: dict(self.means(tally, count), samples=count)
+                                for source, (tally, count) in sorted(self._sources.items())}
+        return found
 
 
 def with_advantages(table, source, scale):

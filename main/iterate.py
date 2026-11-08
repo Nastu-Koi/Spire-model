@@ -21,14 +21,21 @@ One network takes every decision, outside fights and inside them. Its rounds tak
   `fight_reward_to_go` a decision is credited with the cost from it on (`main/learn/fight_groups.py`).
   The policy takes one pass over the fight groups, saved as the policy and archived under `fights/`.
 
+With `joint` the rounds after the pretraining are all **joint** rounds instead, the outside's and
+the fights' in one: the whole runs of an outside round, its fights' entry saves recorded; fight
+groups of those fights, in the same round's directory; the GAE of the outside decisions and the
+fight groups' advantages; one pass over both waves, each with its own KL coefficient (`fight_kl`,
+`kl` by default) and the fights' at their own token budget; the value network's pass. The archive
+of every `archive_every`-th joint round's update is kept.
+
 The records are written under one output directory, the policies under a checkpoints directory of
 the run's own (`checkpoints_for`), and every step is skipped when its result is already there: an
 interrupted run goes on from the step it was in. What an interrupted step left is moved under
 `interrupted/` and removed at the round's cleanup.
 
-    groups/round-N/            the rounds: the run wave `run`, a fight round's `fight-groups`
-                               (and a link to the outside round it picks from); after the cleanup
-                               only the summaries
+    groups/round-N/            the rounds: the run wave `run`, a fight or joint round's
+                               `fight-groups` (a fight round's with a link to the outside round it
+                               picks from); after the cleanup only the summaries
     seeds/                     the seeds of each round
     state.json                 what every round's steps came to
     value-pretrain.json        the value network's pretraining
@@ -37,7 +44,8 @@ interrupted run goes on from the step it was in. What an interrupted step left i
 and in the checkpoints directory
 
     current/, iteration-NNNN/  the policy after its update of round N (an outside round's archive
-                               is kept only at the end of a turn)
+                               is kept only at the end of a turn, a joint round's every
+                               `archive_every` rounds)
     fights/iteration-NNNN/     the policy after a fight round's update
     value/current.pt           the value network (`pretrained.pt`: as the pretraining left it)
 """
@@ -60,7 +68,7 @@ import torch
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS, ProtocolError
 from main.env.seeds import excluded_seeds, round_ascensions, round_seeds
-from main.learn import advantage, batches, clipped, costs, grpo, streams
+from main.learn import advantage, batches, clipped, costs, grpo
 from main.learn.fight_groups import advantages as fight_advantages, describe as describe_prices
 from main.learn.history import TrainingHistory
 from main.learn.segments import RETURNS, read_waves
@@ -84,9 +92,12 @@ WAVE = "run"
 KIND = "ppo-gae"
 NO_ACT = 4  # an act no run reaches: a job plays to the run's end
 # Whose a round is (`Settings.turn`).
-PRETRAIN, OUTSIDE, FIGHTS = "pretrain", "outside", "fights"
-# The fight groups: how many of each kind are picked, and the size of a boss's group.
+PRETRAIN, OUTSIDE, FIGHTS, JOINT = "pretrain", "outside", "fights", "joint"
+# The fight decisions' KL coefficient in a fight round unless `fight_kl` gives one.
 FIGHT_KL = 0.0
+# A joint round's update is archived to stay every this many rounds (`Settings.keeps_archive`).
+ARCHIVE_EVERY = 5
+# The fight groups: how many of each kind are picked, and the size of a boss's group.
 FIGHT_SHARES = {"normal": 2, "elite": 4, "boss": 5}
 FIGHT_KIND_SIZE = {"boss": 16}
 FIGHT_TOKEN_BUDGET = 122880  # the fight update's packing, never above the profile's own
@@ -132,6 +143,9 @@ class Settings:
     fight_group_kind_size: dict = field(default_factory=lambda: dict(FIGHT_KIND_SIZE))
     fight_group_shares: dict = field(default_factory=lambda: dict(FIGHT_SHARES))
     fight_reward_to_go: bool = True
+    joint: bool = False  # every round after the pretraining a joint round, not outside and fight rounds by turns
+    fight_kl: float | None = None  # the fight decisions' KL coefficient: `kl` in a joint round, FIGHT_KL in a fight round
+    archive_every: int = ARCHIVE_EVERY  # a joint round's archive stays every this many rounds
     value_vocabulary: str | None = None  # a checkpoint whose vocabulary and sizes the value network reads in
     value_config: str | None = None  # the value network's training profile; `config` without it
 
@@ -146,8 +160,12 @@ class Settings:
             raise ValueError("At least one pretraining and one outside round; fight rounds 0 or more")
         if not 0 <= self.lam <= 1:
             raise ValueError("GAE's λ is in [0, 1]")
-        if type(self.fight_groups) is not int or self.fight_groups < (1 if self.fight_rounds else 0):
-            raise ValueError("Fight rounds need fight groups: a number of fights")
+        if type(self.fight_groups) is not int or self.fight_groups < (1 if self.fight_rounds or self.joint else 0):
+            raise ValueError("Fight and joint rounds need fight groups: a number of fights")
+        if self.fight_kl is not None and self.fight_kl < 0:
+            raise ValueError("The fight decisions' KL coefficient is not negative")
+        if type(self.archive_every) is not int or self.archive_every < 1:
+            raise ValueError("A joint round's archive stays every one or more rounds")
         shares = self.fight_group_shares
         if set(shares) != set(fight_waves.SHARES) or not sum(shares.values()) > 0 or any(v < 0 for v in shares.values()):
             raise ValueError("fight_group_shares: a share for each of normal, elite and boss, not all 0")
@@ -171,23 +189,46 @@ class Settings:
             self.ascensions = window
 
     def turn(self, iteration):
-        """Whose round `iteration` is: the pretraining's, then the outside's and the fights' by turns."""
+        """Whose round `iteration` is: the pretraining's, then the outside's and the fights' by turns,
+        or with `joint` the joint rounds'."""
         if iteration < self.warmup:
             return PRETRAIN
+        if self.joint:
+            return JOINT
         place = (iteration - self.warmup) % (self.outside_rounds + self.fight_rounds)
         return OUTSIDE if place < self.outside_rounds else FIGHTS
 
     def entries_round(self, iteration):
-        """The round whose fights a fight round picks its groups from: its turn's last outside round.
-        None for a round of another turn."""
-        if self.turn(iteration) != FIGHTS:
+        """The round whose fights a fight or joint round picks its groups from: a fight round's
+        turn's last outside round, a joint round itself. None for a round of another turn."""
+        turn = self.turn(iteration)
+        if turn == JOINT:
+            return iteration
+        if turn != FIGHTS:
             return None
         place = (iteration - self.warmup) % (self.outside_rounds + self.fight_rounds)
         return iteration - place + self.outside_rounds - 1
 
     def records_entries(self, iteration):
-        """Whether a round records its fights' entry saves: the last outside round before fights."""
-        return self.turn(iteration) == OUTSIDE and self.turn(iteration + 1) == FIGHTS
+        """Whether a round records its fights' entry saves: the last outside round before fights, a
+        joint round."""
+        turn = self.turn(iteration)
+        return turn == JOINT or (turn == OUTSIDE and self.turn(iteration + 1) == FIGHTS)
+
+    def fight_coefficient(self, turn):
+        """The fight decisions' KL coefficient in a round of `turn`: `fight_kl`, or by default
+        `kl` in a joint round and FIGHT_KL in a fight round."""
+        if self.fight_kl is not None:
+            return self.fight_kl
+        return self.kl if turn == JOINT else FIGHT_KL
+
+    def keeps_archive(self, iteration):
+        """Whether the archive of round `iteration`'s update stays: a turn's last, or every
+        `archive_every`-th joint round."""
+        turn = self.turn(iteration)
+        if turn == JOINT:
+            return (iteration - self.warmup + 1) % self.archive_every == 0
+        return turn != self.turn(iteration + 1)
 
     def fight_group_sizes(self):
         """The fight groups' size by kind (`fight_groups.group_size`)."""
@@ -541,6 +582,14 @@ class Driver:
             summary = {key: value for key, value in recorded.items() if key != "fight_groups"}
             write_summary(directory, dict(summary, iteration=iteration, entries_from=source.name))
             summary = groups_summary(directory)
+        summary = self.play_fight_groups(iteration, directory, summary)
+        return dict(games=0, win_rate=None, seconds=0.0, entries_from=summary["entries_from"],
+                    fight_groups=fight_groups_result(summary["fight_groups"], directory, settings))
+
+    def play_fight_groups(self, iteration, directory, summary):
+        """The round's fight groups, of the fights its directory's run wave recorded, played now
+        unless they are there; returns the round's summary."""
+        settings = self.settings
         if not summary.get("fight_groups"):
             with self.samplers() as pool:
                 summary = fight_waves.sample_fight_groups(
@@ -549,8 +598,16 @@ class Driver:
                     size=settings.fight_group_sizes(), priority=settings.fight_group_priority,
                     shares=settings.fight_group_shares)
             self.release()
-        return dict(games=0, win_rate=None, seconds=0.0, entries_from=summary["entries_from"],
-                    fight_groups=fight_groups_result(summary["fight_groups"], directory, settings))
+        return summary
+
+    def sample_joint_fights(self, iteration):
+        """A joint round's fight groups, of the fights its own whole runs recorded, in its directory."""
+        directory = self.groups / f"round-{iteration}"
+        summary = groups_summary(directory)
+        if summary is None or not summary.get("fight_entries"):
+            raise ProtocolError(f"Joint round {iteration} has no whole runs with fight entries to pick from")
+        summary = self.play_fight_groups(iteration, directory, summary)
+        return fight_groups_result(summary["fight_groups"], directory, self.settings)
 
     def advantages(self, iteration):
         """Every outside decision's V, read before this round has taught the value network anything,
@@ -601,28 +658,36 @@ class Driver:
 
     def update(self, iteration):
         """One pass over an outside round by the clipped objective (`grpo.group_update`), the KL to the
-        distributions the decisions were drawn from."""
+        distributions the decisions were drawn from; over a joint round's run wave and fight groups
+        alike, each wave at its own KL coefficient, the fight groups at the fight token budget."""
         settings, learner, directory = self.settings, self.learner, self.groups / f"round-{iteration}"
         archived = self.policy / f"iteration-{iteration:04d}"
         saved = self._saved_update(iteration, archived)
         if saved is not None:
             return saved
         summary = groups_summary(directory)
-        waves = {WAVE: directory / WAVE}
+        joint = settings.turn(iteration) == JOINT
+        waves = {WAVE: directory / WAVE, **({fight_waves.WAVE: directory / fight_waves.WAVE} if joint else {})}
         macros = batches.priced_macros(waves)
         accumulate = accumulation(settings, learner.config)
         shares = batches.wave_shares(macros)
-        updates = batches.pass_updates(macros, streams.sizes(learner.config.logical_batch_size, shares)[WAVE])
+        # At the decisions' shares a pass of ⌈ΣN / B⌉ logical batches sees every wave about once.
+        updates = batches.pass_updates(macros, learner.config.logical_batch_size)
         started = time.monotonic()
         told = lambda update: self.history.append_update(  # noqa: E731
-            update, round=iteration, stage="groups", policy_version=learner.policy_version)
+            update, round=iteration, stage=JOINT if joint else "groups", policy_version=learner.policy_version)
         # The policy in hand played the round: its recorded distributions are the reference.
-        recorded = bool(summary.get("distributions")) and policy_digest(learner.model) == summary["policy_digest"]
+        recorded = (bool(summary.get("distributions")) and policy_digest(learner.model) == summary["policy_digest"]
+                    and (not joint or bool(summary["fight_groups"].get("distributions"))))
         anchored = self.policy / "current" if (self.policy / "current").exists() else Path(settings.checkpoint)
         reference = clipped.Reference.recorded() if recorded else clipped.Reference.load(anchored, self.device)
-        metrics = grpo.group_update(learner, waves, reference, clip=settings.clip, kl=settings.kl, updates=updates,
+        kl, budgets = settings.kl, None
+        if joint:
+            kl = {WAVE: settings.kl, fight_waves.WAVE: settings.fight_coefficient(JOINT)}
+            budgets = {fight_waves.WAVE: min(FIGHT_TOKEN_BUDGET, learner.config.token_budget)}
+        metrics = grpo.group_update(learner, waves, reference, clip=settings.clip, kl=kl, updates=updates,
                                     window_shards=settings.window_shards, shares=shares, on_update=told,
-                                    accumulate=accumulate)
+                                    accumulate=accumulate, budgets=budgets)
         del reference
         self.release()
         done = metrics["groups"]
@@ -640,6 +705,9 @@ class Driver:
             reference=str(anchored), reference_recorded=recorded, greedy_fights=summary.get("greedy_fights", False),
             passes=[dict(kl=seen["kl"], clip_fraction=seen["clip_fraction"],
                                           ratio_mean=seen["ratio_mean"], loss=metrics["loss"])])
+        if joint:
+            result.update(fight_advantages=self.entry(iteration)["fight_advantages"], unrun=done["unrun"],
+                          budgets=done["budgets"])
         self._save(iteration, result, directory / WAVE, archived)
         return result
 
@@ -671,7 +739,8 @@ class Driver:
                                                                                            learner.config.token_budget))
         try:
             metrics = grpo.group_update(learner, {fight_waves.WAVE: wave}, clipped.Reference.recorded(),
-                                        clip=settings.clip, kl=FIGHT_KL, window_shards=settings.window_shards,
+                                        clip=settings.clip, kl=settings.fight_coefficient(FIGHTS),
+                                        window_shards=settings.window_shards,
                                         on_update=told, accumulate=accumulation(settings, learner.config))
         finally:
             learner.config = profile
@@ -688,13 +757,14 @@ class Driver:
         return result
 
     def prune_archives(self, iteration):
-        """An evaluation reads the policy as a turn of its ended: the archives of earlier rounds within
-        a turn go."""
+        """An evaluation reads the policy as a turn of its ended, or every `archive_every` joint
+        rounds: the archives of earlier rounds within a turn go, and the joint rounds' between
+        (`Settings.keeps_archive`)."""
         freed = 0
         for directory in (self.policy, self.fight_policy):
             for archive in directory.glob("iteration-*"):
                 number = int(archive.name.split("-")[1])
-                if number < iteration and self.settings.turn(number) == self.settings.turn(number + 1):
+                if number < iteration and not self.settings.keeps_archive(number):
                     freed += self.remove(archive)
         return freed
 
@@ -730,24 +800,41 @@ class Driver:
     def iterate(self, iteration):
         settings, started = self.settings, time.monotonic()
         turn = settings.turn(iteration)
+        begun = self.entry(iteration).get("settings")
+        if begun is not None and begun.get("turn") != turn and set(self.entry(iteration)) - {"settings"}:
+            raise ValueError(f"Round {iteration} was begun as a {begun.get('turn')} round, not a {turn} one: "
+                             "finish it with the settings it was begun with")
         self.record(iteration, "settings", dict(asdict(settings), turn=turn))
         sampled = self.step(iteration, "sample", self.sample)
         metrics = dict(turn=turn, games=sampled["games"], win_rate=sampled["win_rate"], sample_seconds=sampled["seconds"])
         if sampled.get("entries_from"):
             metrics["entries_from"] = sampled["entries_from"]
+        if turn == JOINT:
+            fought = self.step(iteration, "fight_sample", self.sample_joint_fights)
         if turn != PRETRAIN:
             self.open_values()
-        if turn == OUTSIDE:
+        if turn in (OUTSIDE, JOINT):
             priced = self.step(iteration, "advantages", self.advantages)
+            if turn == JOINT:
+                fights_priced = self.step(iteration, "fight_advantages", self.price_fights)
             if "update" not in self.entry(iteration):
                 self.begin(iteration, "update")
                 self.record(iteration, "update", self.update(iteration))
             update = self.entry(iteration)["update"]
             seen = update["seen"]
+            # A joint round's KL, clip and ratio of the outside decisions, its fights' apart.
+            outside = seen["sources"][WAVE] if turn == JOINT else seen
             metrics.update(explained=priced["explained"], gae_std=priced["gae_std"], monte_carlo_std=priced["monte_carlo_std"],
                            policy_updated=True, pass_updates=update["pass_updates"], loss=update["loss"],
-                           entropy=update.get("entropy"), kl=seen["kl"], clip_fraction=seen["clip_fraction"],
-                           ratio_mean=seen["ratio_mean"], update_seconds=update["seconds"])
+                           entropy=update.get("entropy"), kl=outside["kl"], clip_fraction=outside["clip_fraction"],
+                           ratio_mean=outside["ratio_mean"], update_seconds=update["seconds"])
+            if turn == JOINT:
+                fights = seen["sources"][fight_waves.WAVE]
+                metrics.update(fight_between_share=fights_priced["between_share"],
+                               fight_return_mean=fights_priced["return_mean"], fight_kl=fights["kl"],
+                               fight_clip_fraction=fights["clip_fraction"], fight_ratio_mean=fights["ratio_mean"],
+                               fight_loss=update["losses"].get(fight_waves.WAVE),
+                               fight_sample_seconds=fought["seconds"], fight_prices=prices_digest())
             fitted = self.step(iteration, "value", self.fit_value)
             metrics.update(value_mse=fitted["mse"], value_seconds=fitted["seconds"])
         if turn == FIGHTS:

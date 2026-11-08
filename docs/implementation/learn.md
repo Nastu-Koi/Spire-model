@@ -12,13 +12,13 @@
 | `value.py` | 价值网络（`Critic`、`Values`：读值、拟合、存取）、GAE（`gae`）、解释方差（`explained`）、预训练与门槛（`pretrain`、`run_pretrain`） |
 | `streams.py` | 采样数据的流：份额上限后的组权重（`buffer_weights`）、有优势的对局（`priced`）、一路的批（`batches`）与读取进程数（`stream_feeders`）、几路合成一批（`sizes`、`Joint`） |
 | `batches.py` | 一轮各波的份额与一遍的更新次数（`wave_shares`、`pass_updates`、`priced_macros`、`priced_waves`） |
-| `clipped.py` | 裁剪目标：温度化策略的裁剪比值加对参考策略的 KL（`Clipped`；`Reference` 是载入的参考策略连同它的词表摘要，或采样时记下的分布；`with_advantages` 给一路的样本挂上优势） |
-| `grpo.py` | 一遍更新（`group_update`）：各波的流按份额合成批，按裁剪目标更新；局外轮与战斗轮都用它 |
+| `clipped.py` | 裁剪目标：温度化策略的裁剪比值加对参考策略的 KL，κ 可按来源（波）分别给（`Clipped`；`Reference` 是载入的参考策略连同它的词表摘要，或采样时记下的分布；`with_advantages` 给一路的样本挂上优势） |
+| `grpo.py` | 一遍更新（`group_update`）：各波的流按份额合成批，按裁剪目标更新，κ 与 token 预算可按波给；局外轮、战斗轮与合并轮都用它 |
 | `costs.py` | 战斗代价：由一场战斗的战况按求解器的记账算代价（`cost`）与回报（`fight_return`）；战斗的 HP 去向（`relief`）；价格对象（`Prices`，固定价 `FIXED`；按敌血定死亡价的 `ByEnemies`、`death_price`） |
 | `fight_groups.py` | 战斗组的优势：段的回报按传入的价格由战况现算，共享前缀上用分叉树，其后按段回报减组均值或逐决策回报；剔掉全组同结果的组；头里按战斗种类记组内诊断 |
 | `fight_report.py` | 战斗评估的报表：分种类的平均代价、净掉血、死亡率、用药、危急帧（`summary`），与求解器逐场的差距（`gap`），行为差异表（`behavior`），同一个集的两次打法逐场比较（`paired_plays`），对人类战斗集的逐场表（`human_table`） |
 | `history.py` | 逐更新遥测（`updates.jsonl`）、逐轮汇总（`history.jsonl`）、状态（`status.json`）与输出目录的写锁 |
-| `../iterate.py` | 训练驱动：预训练轮、局外轮、战斗轮的步骤，可断点续跑 |
+| `../iterate.py` | 训练驱动：预训练轮、局外轮、战斗轮、合并轮的步骤，可断点续跑 |
 | `../distill.py` | 蒸馏：源网络采样、学生拟合源的分布、留出打分与收尾衰减 |
 
 ## 数据供给
@@ -69,25 +69,27 @@
 
 ## 批与份额
 
-`grpo.group_update` 把一轮的每一波当作一路（流），每个逻辑批按份额从各路取样本（`streams.sizes` 取整后加起来等于批大小）；`streams.priced` 只取有优势的段（剔掉的全组同结果的组的段没有）。主线每次更新只有一波：局外轮是 `run`，战斗轮是 `fight-groups`。
+`grpo.group_update` 把一轮的每一波当作一路（流），每个逻辑批按份额从各路取样本（`streams.sizes` 取整后加起来等于批大小）；`streams.priced` 只取有优势的段（剔掉的全组同结果的组的段没有）。局外轮的更新只有 `run` 一波，战斗轮只有 `fight-groups` 一波，合并轮两波都有。
 
 - **份额权重**（`streams.buffer_weights`）：一波里按（角色，阶段）组等权、组内平分，单个决策不超过均匀份额的 `streams.WEIGHT_CAP` 倍（10；只出现几次的阶段按上限给，让出的份额分给其余组），整波之和为 1。战斗决策多，按组等权时每条分到的权重低于它在决策里的占比。
 - **尺度**。一波的组权重乘它占全部决策数的比例 N_波 / ΣN，训练器按 ΣN / B 缩放，所以一条决策每进一次批的权重都是 1/B。份额默认按各波的决策数（`batches.wave_shares`）。
-- **一遍**。`pass_updates` 给出 ⌈ΣN / B⌉ 个逻辑批（局外轮把它作为 `updates` 传入）；不给 `updates` 时最大的一路走完一遍为止（战斗轮）。别的路用完了从头再来（`streams.Joint`）。
+- **一遍**。`pass_updates` 给出 ⌈ΣN / B⌉ 个逻辑批（局外轮与合并轮把它作为 `updates` 传入，B 是 profile 的逻辑批）；不给 `updates` 时最大的一路走完一遍为止（战斗轮）。别的路用完了从头再来（`streams.Joint`）。
+- **按波的 token 预算**。`budgets={波: token 数}` 让这一波的微批按自己的预算打包（`streams.batches` 改的是该路配置副本的 `token_budget`，`shards.microbatches` 按它拆），其余波按 profile 的。合并轮给 `fight-groups` 取 `FIGHT_TOKEN_BUDGET` 与 profile 的较小者，与战斗轮相同。一个微批只来自一路，训练器按 `micro[0].source` 记形状。
 - **读取进程**：每一路有自己的读取进程，数量按该路在批里的份额定：⌈份额 × profile 的 `loader_feeders`⌉、至少 2 个（`streams.stream_feeders`）；每个读取进程带 `loader_workers` 个打包进程。一路只有一个读取进程时，它解码下一批分片的间隙整条路停住。每一路的窗口是 `window_shards // 路数` 个分片（至少 1）。
 - 每个样本按所在的路改记来源，训练器按来源分别报告损失。更新记录的 `waves.<波>.samples` 是这一遍里该波进批的样本数，`decisions` 是 ΣN。
 
 ## 裁剪目标
 
-`grpo.group_update(learner, waves, reference, *, clip, kl, updates, window_shards, on_update, shares, accumulate)`，目标本身（`Clipped`）与参考（`Reference`）在 `clipped.py`。每个宏动作的损失：
+`grpo.group_update(learner, waves, reference, *, clip, kl, updates, window_shards, on_update, shares, accumulate, budgets)`，目标本身（`Clipped`）与参考（`Reference`）在 `clipped.py`。每个宏动作的损失：
 
 L = −min(r·A, clip(r, 1 − ε, 1 + ε)·A) + κ·KL
 
 - **优化温度化的策略**。宏动作按它记下的温度 T（`Sample.temperature`）从 π_T 抽出；r = π_θ,T(a) / π_old,T(a)，π_old,T(a) 是采样时记的 `old_log_prob`。宏动作的比值按整个宏动作算（各步之和）；宏动作几乎都只有一个决策。对数比值先截在 ±20，防止溢出。缺温度、对数概率或优势的样本报错。
 - **裁剪**。比值在优势推的方向上越过 1 ± ε 后不再推；`clip_fraction` 是裁剪项起作用（A ≠ 0）的比例。A = 0 的宏动作没有策略梯度。
-- **κ = 0 时 A = 0 的宏动作不跑**。它的损失恒为零、没有梯度：`group_update` 把各波 A = 0 的（局，序号）交给加载器（`skip`），打包时这些样本仍在原来的逻辑批里、不建 Replay（`loader.pack` 把它们作为最后一份、Replay 为 None），训练器跳过它们的前向与反传、计入 `unrun`（`Learner.fit`）。逻辑批的成员、每步的样本与权重、损失尺度都不变，每一步的梯度只差求和顺序（`test_without_a_kl_the_zero_advantage_samples_stay_in_their_batches_unrun_and_change_nothing`）。不跑的样本不进这一遍的损失、熵、正确率与 `Clipped` 的统计（`seen.zero_share` 因此为 0；各波的 `<波>_zero_share` 仍按全部样本算）。战斗轮约 24–30% 的决策 A = 0（全组选了同一动作的分叉树前缀为主）。
+- **κ 按波给**。`kl` 是一个数，或 `{波: κ}`（必须恰好列出全部波）。`Clipped` 按微批取 κ：一个微批只来自一波（样本的 `source` 是波名，`with_advantages`），取那一波的；微批里来源不止一种或不在表里时报错。κ = 0 的微批不跑参考、KL 记 0。给表时 `Clipped.summary()` 另按波记 `sources.<波>`（`ratio_mean`、`clip_fraction`、`kl`、`zero_share`、各类比值与 `samples`）；只给一个数时没有这一项。
+- **κ = 0 的波里 A = 0 的宏动作不跑**。它的损失恒为零、没有梯度：`group_update` 把 κ = 0 的各波 A = 0 的（局，序号）交给加载器（`skip`），打包时这些样本仍在原来的逻辑批里、不建 Replay（`loader.pack` 把它们作为最后一份、Replay 为 None），训练器跳过它们的前向与反传、计入 `unrun`（`Learner.fit`）。逻辑批的成员、每步的样本与权重、损失尺度都不变，每一步的梯度只差求和顺序（`test_without_a_kl_the_zero_advantage_samples_stay_in_their_batches_unrun_and_change_nothing`）。不跑的样本不进这一遍的损失、熵、正确率与 `Clipped` 的统计（`seen.zero_share` 因此为 0；各波的 `<波>_zero_share` 仍按全部样本算）。战斗轮约 24–30% 的决策 A = 0（全组选了同一动作的分叉树前缀为主）。
 - **KL**。宏动作内各决策在合法动作上的 KL(π_θ,T ‖ π_ref,T) 之和，精确计算。`Reference.recorded()`：参考就是采这一轮的策略，`prepare_replay` 把各步记下的 `log_probs` 按槽位排成 `Replay.reference`（非合法槽位 −inf），`Clipped` 拿它当 π_ref,T，不载参考模型、不做参考前向；记下的分布与 `old_log_prob` 出自同一次采样前向，与训练端现算的差是跨批噪声。`Reference.load(检查点)` 载入一份冻结的策略，同批前向一次、不求导，词表必须与当前策略相同。κ = 0 时不跑参考、KL 记 0。
-- **驱动怎么用**：局外轮 κ = `--kl`（默认 0.1），轮的 summary 说每段都记了分布（`distributions`）且策略摘要等于采样时的（`policy_digest`）时用 `recorded()`，否则载入 `current/`（没有时是起点检查点）作参考，更新记录的 `reference_recorded` 说是哪一种。战斗轮 κ = 0（`iterate.FIGHT_KL`）。
+- **驱动怎么用**：局外轮 κ = `--kl`（默认 0.1），轮的 summary 说每段都记了分布（`distributions`）且策略摘要等于采样时的（`policy_digest`）时用 `recorded()`，否则载入 `current/`（没有时是起点检查点）作参考，更新记录的 `reference_recorded` 说是哪一种。战斗轮 κ = `Settings.fight_coefficient`：`--fight-kl`，不给时 0（`iterate.FIGHT_KL`）。合并轮 κ = `{run: --kl, fight-groups: --fight-kl，不给时 --kl}`；`recorded()` 另要求战斗组那一波也记了分布（`fight_groups.distributions`）。
 - **比值按优势的符号记**。`ratio_mean` 把所有样本混在一起，一个比值到 e^20 的样本就能把均值抬到上万。`Clipped` 另按 A < 0 与 A > 0 分记条数（`ratio_samples_<类>`）、比值超过 `OVER`（10）的条数（`ratio_over_<类>`）和最大比值（`ratio_max_<类>`，没有这类样本时为 null）；最大值跨微批取最大、不求和（`clipped.MAXIMA`、`combine`）。只有 A < 0 的样本，比值越大推得越重：r·A 比裁剪项小，min 取它。
 - 熵按温度 1 报。每次更新记 `ratio_mean`、`clip_fraction`、`kl`、`zero_share`（A = 0 的比例）与各波的 `<波>_loss`、`<波>_zero_share`；`history.jsonl` 记一遍的均值。
 
@@ -161,27 +163,28 @@ L = −min(r·A, clip(r, 1 − ε, 1 + ε)·A) + κ·KL
 
 ## 训练驱动
 
-`main/iterate.py` 的 `Driver`，命令 `iterate`。轮 N（从 0 起）属于哪一种由 `Settings.turn(N)` 定：N < `warmup` 是预训练轮；之后以 `outside_rounds + fight_rounds` 为一个循环，前 `outside_rounds` 轮是局外轮，其余是战斗轮。每轮依次做下表里属于它那种的步骤：
+`main/iterate.py` 的 `Driver`，命令 `iterate`。轮 N（从 0 起）属于哪一种由 `Settings.turn(N)` 定：N < `warmup` 是预训练轮；之后 `joint` 时每轮都是合并轮，否则以 `outside_rounds + fight_rounds` 为一个循环，前 `outside_rounds` 轮是局外轮，其余是战斗轮。每轮依次做下表里属于它那种的步骤（合并轮的顺序是 `sample`、`fight_sample`、`advantages`、`fight_advantages`、`update`、`value`、`cleanup`）：
 
 | 步骤 | 轮 | 做什么 | 写到 |
 | --- | --- | --- | --- |
-| `sample` | 预训练、局外 | 一轮整局（`sample_runs`，[play 整局轮](play.md#整局轮)）：每角色 `runs_per_character` 局，局外按温度、战斗 greedy；循环里最后一个局外轮（`records_entries`）另记战况与入场存档。没完成的局按 `Settings.quarantine`（2%，不是命令行参数）容忍，超出则这一步失败 | `groups/round-N/run/`，种子在 `seeds/iteration-NNNN.json`，难度在 `seeds/iteration-NNNN-ascensions.json` |
+| `sample` | 预训练、局外、合并 | 一轮整局（`sample_runs`，[play 整局轮](play.md#整局轮)）：每角色 `runs_per_character` 局，局外按温度、战斗 greedy；循环里最后一个局外轮与每个合并轮（`records_entries`）另记战况与入场存档。没完成的局按 `Settings.quarantine`（2%，不是命令行参数）容忍，超出则这一步失败 | `groups/round-N/run/`，种子在 `seeds/iteration-NNNN.json`，难度在 `seeds/iteration-NNNN-ascensions.json` |
 | `sample` | 战斗 | 在轮目录里建 `run` → `../round-M/run` 的链接（M 是这个循环最后一个局外轮，`entries_round`），抄来它的 summary 并记 `entries_from`，再采战斗组（`fight_groups.sample_fight_groups`，[play 战斗组](play.md#战斗组)）；失败段同样按 2% 核对 | `groups/round-N/fight-groups/` |
-| `advantages` | 局外 | [局外轮的优势](#局外轮的优势) | `run/advantages.json.gz` |
-| `update` | 局外 | 一遍[裁剪目标](#裁剪目标)，κ = `kl` | 检查点目录的 `current/`、`iteration-NNNN/` |
-| `value` | 局外 | 价值网络在这一轮上拟合一遍并保存 | `value/current.pt` |
-| `fight_advantages` | 战斗 | [战斗组的优势](#战斗组的优势)，价格 `iterate.PRICES` | `fight-groups/advantages.json.gz` |
-| `fight_update` | 战斗 | 一遍裁剪目标，κ = 0（不跑参考，A = 0 的决策不跑，记 `unrun`）；批的 `token_budget` 取 `FIGHT_TOKEN_BUDGET` 与 profile 的较小者 | 检查点目录的 `current/`、`fights/iteration-NNNN/` |
-| `cleanup` | 局外、战斗 | 见下 | 记下释放的空间 |
+| `fight_sample` | 合并 | 从本轮自己的 `run` 记下的战斗采战斗组（`sample_joint_fights`，同战斗轮的 `play_fight_groups`），不建链接；失败段按 2% 核对 | `groups/round-N/fight-groups/` |
+| `advantages` | 局外、合并 | [局外轮的优势](#局外轮的优势) | `run/advantages.json.gz` |
+| `fight_advantages` | 战斗、合并 | [战斗组的优势](#战斗组的优势)，价格 `iterate.PRICES` | `fight-groups/advantages.json.gz` |
+| `update` | 局外、合并 | 一遍[裁剪目标](#裁剪目标)，κ = `kl`。合并轮两波一起：κ 按波（`run` 取 `kl`，`fight-groups` 取 `fight_coefficient`），`fight-groups` 的 `token_budget` 取 `FIGHT_TOKEN_BUDGET` 与 profile 的较小者 | 检查点目录的 `current/`、`iteration-NNNN/` |
+| `value` | 局外、合并 | 价值网络在这一轮的整局上拟合一遍并保存 | `value/current.pt` |
+| `fight_update` | 战斗 | 一遍裁剪目标，κ = `fight_coefficient`（默认 0：不跑参考，A = 0 的决策不跑，记 `unrun`）；批的 `token_budget` 取 `FIGHT_TOKEN_BUDGET` 与 profile 的较小者 | 检查点目录的 `current/`、`fights/iteration-NNNN/` |
+| `cleanup` | 局外、战斗、合并 | 见下 | 记下释放的空间 |
 
 - 预训练轮之后的第一轮开始前要有 `value/current.pt`，否则报错并提示先跑 `value-pretrain`（`open_values`）。驱动不看预训练是否过了门槛。
-- **设置**（`Settings`，命令行见 `--help`）：起点检查点、`config`（profile：换掉检查点的采样温度，其余训练设置必须与检查点一致，学习率另由 `learning_rates` 给）、`runs_per_character`（192）、`characters`（默认五个）、`seed_root`、`exclude_seeds`、`workers`（64）与 `processes`、`max_steps`（10000）、`engine_root`、`ascensions`（命令行的 `--ascension a` 给 [a, a]，默认 9）、`batch`（1024，必须是 profile 逻辑批的整数倍）、`window_shards`（8）、`learning_rates`、`clip`（0.2）、`kl`（0.1）、`warmup`（4）、`lam`（0.99）、`outside_rounds`（15）、`fight_rounds`（5）、`fight_groups`（600）、`fight_reward_to_go`（真）、`value_vocabulary`、`value_config`。不在命令行上的：`quarantine`（0.02）、`fight_group_size`（8）、`fight_group_priority`（0.5）、`fight_group_kind_size`（`{boss: 16}`）、`fight_group_shares`（普通、精英、Boss 2:4:5，`FIGHT_SHARES`）。每轮的设置连同它属于哪种记进 `state.json`。
+- **设置**（`Settings`，命令行见 `--help`）：起点检查点、`config`（profile：换掉检查点的采样温度，其余训练设置必须与检查点一致，学习率另由 `learning_rates` 给）、`runs_per_character`（192）、`characters`（默认五个）、`seed_root`、`exclude_seeds`、`workers`（64）与 `processes`、`max_steps`（10000）、`engine_root`、`ascensions`（命令行的 `--ascension a` 给 [a, a]，默认 9）、`batch`（1024，必须是 profile 逻辑批的整数倍）、`window_shards`（8）、`learning_rates`、`clip`（0.2）、`kl`（0.1）、`warmup`（4）、`lam`（0.99）、`outside_rounds`（15）、`fight_rounds`（5）、`fight_groups`（600）、`fight_reward_to_go`（真）、`joint`（假）、`fight_kl`（None：合并轮取 `kl`，战斗轮取 0）、`archive_every`（5）、`value_vocabulary`、`value_config`。不在命令行上的：`quarantine`（0.02）、`fight_group_size`（8）、`fight_group_priority`（0.5）、`fight_group_kind_size`（`{boss: 16}`）、`fight_group_shares`（普通、精英、Boss 2:4:5，`FIGHT_SHARES`）。每轮的设置连同它属于哪种记进 `state.json`。
 - **采样种子**：由 `seed_root` 与轮号派生（`env.seeds.round_seeds`，十六位十六进制，每角色等量）；避开 `exclude_seeds` 的文件（命令行默认 `cli.EXCLUDED_SEEDS`：开发集、开发集 2000、最终测试集、Defect 500 与两个战斗评估集的种子）和检查点记下的训练种子（`env.seeds.excluded_seeds`），按原样、按游戏读法（O 作 0、I 作 1）和按 `split_group` 三种写法核对。每局的难度由 `round_ascensions` 在 `ascensions` 窗口里分配（窗口是一个数时全都是它）。
-- **轮的记录**：`sample` 记局数、失败数、结果、通关率、决策数与各阶段的数、秒数、通道（`channels`：网络这一轮答了多少决策）、前向拆分（`split`）、策略版本与摘要、采集进程计时；战斗轮记 `entries_from` 与 `fight_groups`（组数、段数、写出与失败数、结果、挑选的账、决策数、战况数、秒数、采集进程计时）。`update` 记策略路径与版本、更新数、优化器步数（`pass_updates`）、`batch`、`accumulate`、损失、正确率、熵、份额与每批样本数、各波的进批情况、梯度范数、秒数与等批秒数（`wait_share`）、微批形状、`clip`、`kl`、`seen`（裁剪目标的统计）、参考与 `reference_recorded`、`greedy_fights`。`value` 记均方误差、步数与累计步数。`fight_advantages` 记组数、回报均值、组间方差占比、组内方差、全同组与剔除、树的覆盖、`kinds` 与 `reward_to_go`。
-- **检查点**：`--checkpoints`，默认 `checkpoints/` 加 `--output` 在 `runs/` 下的相对路径（`network.checkpoint.checkpoints_for`）；输出不在 `runs/` 下时必须给出，也不能放进 `runs/`。`state.json` 记下它（`checkpoints`），续跑给了别的目录就报错；记有更新而检查点目录里没有 `current/` 时报错（否则会从起点检查点载入，丢掉已做的更新）。每次更新后存 `current/` 并按轮归档：局外轮到 `iteration-NNNN/`，战斗轮到 `fights/iteration-NNNN/`（硬链接，`archive_checkpoint`）。检查点的 `progress` 记轮号、这次更新的记录、`advantage`（固定写 `act-groups`，沿用旧检查点的取值）与累积的训练种子（`training_seeds`）。
-- **归档的去留**（`prune_archives`，清理步做）：一个归档所在的轮与下一轮属于同一种时删掉，所以留下的是每段局外轮与每段战斗轮的最后一轮，以及正在做的这一轮。一个循环末的检查点是 `fights/iteration-NNNN/`（含这个循环全部的局外与战斗更新）。
-- **清理**（`cleanup`，局外轮与战斗轮做，预训练轮不做）：删掉到这一轮为止各轮 `run` 与 `fight-groups` 两波的分片（`accepted/`）、索引、优势、决策摘要、入场存档（`fights/`）、战况（`fights.jsonl`）与 `picks.json`，留 `summary.json`、`quarantine/` 与轮目录的 `metadata/`；下一个战斗轮还要挑的那一轮的入场存档与战况不删，经战斗轮的链接也不删。预训练轮的分片在第一个局外轮的清理里删掉，所以 `value-pretrain` 要在那之前跑。输出目录下的 `interrupted/` 整个删。
-- **断点续跑**：重跑同一条命令（`--iterations` 可加大）。每一步落盘后才记入 `state.json`，已记下的步骤跳过；被打断的步骤留下的目录移到 `interrupted/` 后重做（这一轮的清理把它删掉）；被打断的整局轮整轮重采，被打断的战斗组按 `picks.json` 接着打剩下的段。策略更新已保存而未记入时不会再更新一次：只认这次运行自己的 `current/`，其元数据的轮号与更新记录对得上就沿用（`_saved_update`）。SIGTERM 与 Ctrl+C 一样结束正在进行的步骤，`status.json` 记下停在哪一步。输出目录的 `iterate.json` 记运行身份（`format`、起点检查点的绝对路径、`seed_root`），续跑与它不符就报错，要换只能用新输出目录；其余设置可以在两次运行之间改，从剩下的步骤生效。同一输出目录不能同时被两个进程写（`.training.lock`）。
+- **轮的记录**：`sample` 记局数、失败数、结果、通关率、决策数与各阶段的数、秒数、通道（`channels`：网络这一轮答了多少决策）、前向拆分（`split`）、策略版本与摘要、采集进程计时；战斗轮记 `entries_from` 与 `fight_groups`（组数、段数、写出与失败数、结果、挑选的账、决策数、战况数、秒数、采集进程计时）；合并轮的 `fight_sample` 记同样的这些。`update` 记策略路径与版本、更新数、优化器步数（`pass_updates`）、`batch`、`accumulate`、损失、正确率、熵、份额与每批样本数、各波的进批情况、梯度范数、秒数与等批秒数（`wait_share`）、微批形状、`clip`、`kl`、`seen`（裁剪目标的统计）、参考与 `reference_recorded`、`greedy_fights`；合并轮的 `kl` 是按波的表，`seen.sources` 按波记统计，另记 `fight_advantages`、`unrun` 与 `budgets`。`value` 记均方误差、步数与累计步数。`fight_advantages` 记组数、回报均值、组间方差占比、组内方差、全同组与剔除、树的覆盖、`kinds` 与 `reward_to_go`。
+- **检查点**：`--checkpoints`，默认 `checkpoints/` 加 `--output` 在 `runs/` 下的相对路径（`network.checkpoint.checkpoints_for`）；输出不在 `runs/` 下时必须给出，也不能放进 `runs/`。`state.json` 记下它（`checkpoints`），续跑给了别的目录就报错；记有更新而检查点目录里没有 `current/` 时报错（否则会从起点检查点载入，丢掉已做的更新）。每次更新后存 `current/` 并按轮归档：局外轮与合并轮到 `iteration-NNNN/`，战斗轮到 `fights/iteration-NNNN/`（硬链接，`archive_checkpoint`）。检查点的 `progress` 记轮号、这次更新的记录、`advantage`（固定写 `act-groups`，沿用旧检查点的取值）与累积的训练种子（`training_seeds`）。
+- **归档的去留**（`prune_archives`，清理步做，按 `Settings.keeps_archive`）：交替时一个归档所在的轮与下一轮属于同一种就删掉，所以留下的是每段局外轮与每段战斗轮的最后一轮，以及正在做的这一轮；一个循环末的检查点是 `fights/iteration-NNNN/`（含这个循环全部的局外与战斗更新）。合并轮只留 (N − `warmup` + 1) 是 `archive_every` 倍数的轮，以及正在做的这一轮；启动脚本的评估间隔取它的倍数。
+- **清理**（`cleanup`，局外轮、战斗轮与合并轮做，预训练轮不做）：删掉到这一轮为止各轮 `run` 与 `fight-groups` 两波的分片（`accepted/`）、索引、优势、决策摘要、入场存档（`fights/`）、战况（`fights.jsonl`）与 `picks.json`，留 `summary.json`、`quarantine/` 与轮目录的 `metadata/`；下一个战斗轮还要挑的那一轮的入场存档与战况不删，经战斗轮的链接也不删；合并轮的入场存档本轮用完即删。预训练轮的分片在第一个局外轮的清理里删掉，所以 `value-pretrain` 要在那之前跑。输出目录下的 `interrupted/` 整个删。
+- **断点续跑**：重跑同一条命令（`--iterations` 可加大）。每一步落盘后才记入 `state.json`，已记下的步骤跳过；被打断的步骤留下的目录移到 `interrupted/` 后重做（这一轮的清理把它删掉）；被打断的整局轮整轮重采，被打断的战斗组按 `picks.json` 接着打剩下的段。策略更新已保存而未记入时不会再更新一次：只认这次运行自己的 `current/`，其元数据的轮号与更新记录对得上就沿用（`_saved_update`）。SIGTERM 与 Ctrl+C 一样结束正在进行的步骤，`status.json` 记下停在哪一步。输出目录的 `iterate.json` 记运行身份（`format`、起点检查点的绝对路径、`seed_root`），续跑与它不符就报错，要换只能用新输出目录；其余设置可以在两次运行之间改，从剩下的步骤生效；只是已开始的一轮必须按它开始时的种类做完，改了模式（`joint`、`outside_rounds`、`fight_rounds`）使这一轮换了种类时报错。同一输出目录不能同时被两个进程写（`.training.lock`）。
 - **采样进程**：驱动加载策略后、第一次更新之前 fork 一组（`workers` 个引擎；`processes` 个进程，默认等于引擎数），整个运行的各轮都用它，前向按 `bias_budget(网络配置)` 拆分。每轮结束后它们的引擎退出、进程留下（`Samplers.rest`），训练期只留进程、不留引擎。原因见 [play](play.md#采样进程分工)。
 - 采样、策略更新、价值网络在同一个进程里轮流用 GPU，每步结束归还显存缓存（`release`）；全局层是同一个被编译的函数，各步的梯度模式、精度和模块不同，所以驱动放宽编译器对同一函数变体数的上限（`COMPILED_VARIANTS`），否则后出现的运行方式一直不被编译。
 
@@ -202,12 +205,13 @@ L = −min(r·A, clip(r, 1 − ε, 1 + ε)·A) + κ·KL
 
 ## 遥测
 
-`updates.jsonl` 每次成功更新后写入：损失、正确率、策略熵、裁剪前梯度范数、各组学习率、耗时（`duration_seconds`，从上一步结束算起）与其中阻塞在取批上的秒数（`wait_seconds`，等读取进程的时间；两者之差是训练进程自己的时间）、宏动作数，各波的损失与零优势比例，裁剪目标的比值均值、裁剪比例、KL 与按符号的比值统计，按路（`sources`）的加权损失、权重、样本数与加权熵，以及 `round` 与 `stage`（`groups` 为局外更新，`fights` 为战斗更新）。更新记录的 `wait_share` 是一遍的等批占比（Σ等批 / Σ耗时）：占比高说明更新阶段卡在读取端。同一条更新记录的 `shapes` 按来源合计这一遍微批的形状：微批数、行数、真实 token 数与补齐后的 token 数（行数 × 长度桶）、注意力对数（每行长度的平方和）与补齐后的对数（行数 × 长度桶²）；真实与补齐之比就是全局层花在补齐上的份额。
+`updates.jsonl` 每次成功更新后写入：损失、正确率、策略熵、裁剪前梯度范数、各组学习率、耗时（`duration_seconds`，从上一步结束算起）与其中阻塞在取批上的秒数（`wait_seconds`，等读取进程的时间；两者之差是训练进程自己的时间）、宏动作数，各波的损失与零优势比例，裁剪目标的比值均值、裁剪比例、KL 与按符号的比值统计，按路（`sources`）的加权损失、权重、样本数与加权熵，以及 `round` 与 `stage`（`groups` 为局外更新，`fights` 为战斗更新，`joint` 为合并轮的更新）。更新记录的 `wait_share` 是一遍的等批占比（Σ等批 / Σ耗时）：占比高说明更新阶段卡在读取端。同一条更新记录的 `shapes` 按来源合计这一遍微批的形状：微批数、行数、真实 token 数与补齐后的 token 数（行数 × 长度桶）、注意力对数（每行长度的平方和）与补齐后的对数（行数 × 长度桶²）；真实与补齐之比就是全局层花在补齐上的份额。
 
-`history.jsonl` 每轮一行：`turn`、局数与通关率、采样秒数；局外轮另有 `explained`、`gae_std`、`monte_carlo_std`、更新的步数、损失、熵、KL、裁剪比例、比值均值、更新秒数、价值网络的 `value_mse` 与秒数；战斗轮另有组间方差占比、回报均值、更新的步数、损失、熵、裁剪比例、比值均值、采样与更新秒数、价格摘要（`fight_prices`）。`status.json` 是最近写入的状态（`running`、`updating`、`completed`、`interrupted`、`failed`，带轮与步骤），不能证明进程仍存活。
+`history.jsonl` 每轮一行：`turn`、局数与通关率、采样秒数；局外轮另有 `explained`、`gae_std`、`monte_carlo_std`、更新的步数、损失、熵、KL、裁剪比例、比值均值、更新秒数、价值网络的 `value_mse` 与秒数；战斗轮另有组间方差占比、回报均值、更新的步数、损失、熵、裁剪比例、比值均值、采样与更新秒数、价格摘要（`fight_prices`）。合并轮有局外轮的全部各项（`kl`、`clip_fraction`、`ratio_mean` 只算局外决策），另有战斗决策的 `fight_kl`、`fight_clip_fraction`、`fight_ratio_mean`、`fight_loss`，以及组间方差占比、回报均值、战斗组采样秒数与价格摘要。`status.json` 是最近写入的状态（`running`、`updating`、`completed`、`interrupted`、`failed`，带轮与步骤），不能证明进程仍存活。
 
 ## 已知的坑
 
 - 局外轮的 KL 参考平时是采样时记下的分布；轮里有段没记分布、或手里的策略摘要与轮的 `policy_digest` 不同时，驱动退回载入一份完整的参考检查点（450M 要多占一份显存），更新记录的 `reference_recorded` 为假。
-- 战斗轮不算 KL：一遍里比值漂出窗口的样本被裁掉，但没有东西把策略拉回采样时的分布。
+- 战斗轮默认不算 KL：一遍里比值漂出窗口的样本被裁掉，但没有东西把策略拉回采样时的分布。
+- 合并轮的战斗决策有 KL，A = 0 的也要跑（战斗轮约 24–30% 不跑），战斗那部分的更新相应变慢。
 - 预训练轮的数据在第一个局外轮的清理里删掉，之后不能再重跑 `value-pretrain`。

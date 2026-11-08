@@ -1,5 +1,6 @@
-"""The training's rounds: their turns, the advantages and the death's price, and a whole run of
-pretraining, outside and fight rounds on synthetic engines that goes on from where it stopped."""
+"""The training's rounds: their turns, the advantages and the death's price, and whole runs of
+pretraining, outside and fight rounds, or of joint rounds, on synthetic engines that go on from
+where they stopped."""
 
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 import main.iterate
 from main.env.protocol import CHARACTERS
 from main.env.seeds import round_seeds
-from main.iterate import FIGHTS, OUTSIDE, PRETRAIN, PRICES, Driver, Settings, bias_budget
+from main.iterate import FIGHT_KL, FIGHTS, JOINT, OUTSIDE, PRETRAIN, PRICES, Driver, Settings, bias_budget
 from main.learn import costs
 from main.learn.value import gae, run_pretrain
 from main.network.config import ModelConfig
@@ -28,12 +29,30 @@ def test_rounds_take_turns_after_the_pretraining():
     settings = Settings(checkpoint="none", warmup=20, outside_rounds=15, fight_rounds=5)
     assert [settings.entries_round(i) for i in (174, 175, 179, 180)] == [None, 174, 174, None]
     assert settings.records_entries(174) and not settings.records_entries(173) and not settings.records_entries(179)
+    # A turn's last round keeps its archive, the others' go.
+    settings = Settings(checkpoint="none", warmup=2, outside_rounds=3, fight_rounds=2)
+    assert [i for i in range(2, 12) if settings.keeps_archive(i)] == [4, 6, 9, 11]
+    assert settings.fight_coefficient(FIGHTS) == FIGHT_KL == 0.0
+
+
+def test_joint_rounds_follow_the_pretraining_each_its_own_fights():
+    settings = Settings(checkpoint="none", warmup=2, outside_rounds=3, fight_rounds=2, joint=True, archive_every=3)
+    assert [settings.turn(i) for i in range(7)] == [PRETRAIN] * 2 + [JOINT] * 5
+    assert [settings.entries_round(i) for i in range(5)] == [None, None, 2, 3, 4]
+    assert [i for i in range(7) if settings.records_entries(i)] == [2, 3, 4, 5, 6]
+    assert [i for i in range(2, 12) if settings.keeps_archive(i)] == [4, 7, 10]
+    # The fight decisions' KL is the outside's unless given.
+    assert settings.fight_coefficient(JOINT) == settings.kl == 0.1
+    assert Settings(checkpoint="none", joint=True, kl=0.2).fight_coefficient(JOINT) == 0.2
+    given = Settings(checkpoint="none", joint=True, fight_kl=0.05)
+    assert given.fight_coefficient(JOINT) == given.fight_coefficient(FIGHTS) == 0.05
 
 
 def test_settings_refuse_what_cannot_be_run():
     for wrong in (dict(characters=[]), dict(characters=["Defect", "Defect"]), dict(warmup=0), dict(lam=1.5),
                   dict(fight_groups=0), dict(fight_group_shares={"normal": 1}), dict(fight_group_kind_size={"boss": 1}),
-                  dict(clip=1.0), dict(ascensions=[9])):
+                  dict(clip=1.0), dict(ascensions=[9]), dict(joint=True, fight_rounds=0, fight_groups=0),
+                  dict(fight_kl=-0.1), dict(archive_every=0)):
         with pytest.raises(ValueError):
             Settings(checkpoint="none", **wrong)
     assert Settings(checkpoint="none", fight_rounds=0, fight_groups=0).fight_rounds == 0
@@ -96,6 +115,14 @@ def read(path):
     return json.loads(Path(path).read_text())
 
 
+def run_pretrain_rounds(world, **changes):
+    """The two pretraining rounds and the value network's pretraining on them."""
+    driver(world, **changes).run(2)
+    report = run_pretrain(world.output, world.checkpoints, str(world.checkpoint), None, rounds=2, wave="run",
+                          held_out=1, check_every=1, passes=1, patience=1, gate=-9, margin=-9, say=lambda _: None)
+    assert report["passed"]
+
+
 def test_pretraining_outside_and_fight_rounds_run_and_go_on_from_where_they_stopped(world):
     # The pretraining's rounds: whole runs of the start policy, nothing learned.
     state = driver(world).run(2)
@@ -146,3 +173,45 @@ def test_a_round_avoids_the_seeds_kept_apart(world, tmp_path):
     state = driver(world, exclude_seeds=[str(apart)]).run(1)
     played = read(world.output / "seeds/iteration-0000.json")
     assert kept not in played["Ironclad"] and state["iterations"]["0"]["complete"]
+
+
+def test_joint_rounds_learn_the_outside_and_the_fights_in_one_update_and_go_on_from_where_they_stopped(
+        world, monkeypatch):
+    run_pretrain_rounds(world, joint=True)
+    # Rounds 2 and 3: whole runs, fight groups of their own fights, one update of both waves.
+    state = driver(world, joint=True, archive_every=2).run(4)
+    for number in (2, 3):
+        joint = state["iterations"][str(number)]
+        assert joint["settings"]["turn"] == JOINT and joint["sample"]["fight_entries"]
+        assert joint["fight_sample"]["segments"] > 0 and joint["fight_advantages"]["decisions"] > 0
+        assert joint["advantages"]["decisions"] > 0 and joint["value"]["steps"] > 0 and joint["complete"]
+        update = joint["update"]
+        assert set(update["waves"]) == {"run", "fight-groups"} and update["reference_recorded"]
+        assert all(wave["samples"] > 0 for wave in update["waves"].values())
+        assert update["kl"] == {"run": 0.1, "fight-groups": 0.1} and update["unrun"] == 0
+        assert set(update["seen"]["sources"]) == {"run", "fight-groups"}
+        assert update["decisions"] == joint["advantages"]["decisions"] + joint["fight_advantages"]["decisions"]
+        assert not (world.output / f"groups/round-{number}/fight-groups/accepted").exists()
+    assert groups_summary(world.output / "groups/round-2")["fight_groups"]["written"] > 0
+    # Every second joint round's archive stays (round 3), the latest until the next cleanup; none under fights/.
+    assert not (world.checkpoints / "iteration-0002").exists() and (world.checkpoints / "iteration-0003").is_dir()
+    assert not (world.checkpoints / "fights").exists()
+    history = [json.loads(line) for line in (world.output / "history.jsonl").read_text().splitlines()]
+    assert [entry["metrics"]["turn"] for entry in history] == [PRETRAIN, PRETRAIN, JOINT, JOINT]
+    assert {"fight_kl", "fight_clip_fraction", "fight_between_share", "kl"} <= set(history[-1]["metrics"])
+
+    # Cut off after round 4's update was recorded: it goes on with the value network's pass.
+    def cut(*_):
+        raise RuntimeError("cut")
+    with monkeypatch.context() as patched:
+        patched.setattr(Driver, "fit_value", cut)
+        with pytest.raises(RuntimeError, match="cut"):
+            driver(world, joint=True, archive_every=2).run(5)
+    begun = read(world.output / "state.json")["iterations"]["4"]
+    assert "update" in begun and "value" not in begun
+    # A round begun as joint is finished as one.
+    with pytest.raises(ValueError, match="begun as a joint round"):
+        driver(world).run(5)
+    state = driver(world, joint=True, archive_every=2).run(5)
+    assert state["iterations"]["4"]["update"] == begun["update"] and state["iterations"]["4"]["complete"]
+    assert read(world.checkpoints / "current/manifest.json")["progress"]["iteration"] == 4

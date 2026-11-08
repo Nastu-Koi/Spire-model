@@ -16,19 +16,27 @@ from main.learn.clipped import CLIP, KL, Clipped, with_advantages
 
 
 def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, window_shards=8, on_update=None,
-                 weight_cap=streams.WEIGHT_CAP, shares=None, accumulate=1):
+                 weight_cap=streams.WEIGHT_CAP, shares=None, accumulate=1, budgets=None):
     """One pass over a round's waves with the clipped objective (`Clipped`): every logical
     batch draws from each wave's decisions in proportion to `shares` (each wave's share of
     the round's decisions by default, `batches.wave_shares`) at the wave's capped share
     weights (`streams.buffer_weights`, by phase group); `reference` is the frozen policy
     network the KL is to (`Reference`), or `Reference.recorded()`: the distributions the
-    decisions were drawn from. `waves` maps a wave's name to its directory. `updates` sets
-    the pass in logical batches (`batches.pass_updates` sees every wave about once at the
-    default shares); without it the largest wave does. Every `accumulate` logical batches
-    make one optimizer step (`trainer.Learner.fit`). Returns the pass's metrics, with
-    `groups`: what each wave drew from and what the objective saw."""
+    decisions were drawn from. `waves` maps a wave's name to its directory. `kl` is the KL's
+    coefficient, or {wave: κ}. `budgets` ({wave: tokens}) packs a wave's microbatches to a
+    token budget of its own, the profile's for the others. `updates` sets the pass in
+    logical batches (`batches.pass_updates` sees every wave about once at the default
+    shares); without it the largest wave does. Every `accumulate` logical batches make one
+    optimizer step (`trainer.Learner.fit`). Returns the pass's metrics, with `groups`: what
+    each wave drew from and what the objective saw."""
     if not waves:
         raise ValueError("An update needs at least one wave")
+    if isinstance(kl, dict) and set(kl) != set(waves):
+        raise ValueError("A KL coefficient for every wave, nothing else")
+    if budgets is not None and not set(budgets) <= set(waves):
+        raise ValueError("Token budgets are of the update's waves")
+    coefficients = dict(kl) if isinstance(kl, dict) else dict.fromkeys(waves, kl)
+    budgets = budgets or {}
     if reference.vocabulary_digest is not None and reference.vocabulary_digest != learner.vocabulary.digest:
         raise ProtocolError("The reference policy has another vocabulary than the policy it anchors")
     config = learner.config
@@ -44,10 +52,10 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
     feeders = streams.stream_feeders(config, shares)
     # Without a KL a decision whose advantage is 0 has a loss of 0 and no gradient: it stays in
     # its batch, unpacked and never run (`loader.pack`, `trainer.Learner.fit`).
-    skips = {name: (frozenset(key for key, value in table.items() if value == 0) if not kl else None)
+    skips = {name: (frozenset(key for key, value in table.items() if value == 0) if not coefficients[name] else None)
              for name, (_, table) in data.items()}
     parts = {name: (streams.batches(learner, shards, streams.buffer_weights(shards.source_counts, weight_cap),
-                                    counts[name], window, feeders[name], skips[name]),
+                                    counts[name], window, feeders[name], skips[name], budgets.get(name)),
                     with_advantages(table, name, shards.macros / total))
              for name, (shards, table) in data.items()}
     joint = streams.Joint(parts, primary, updates)
@@ -71,10 +79,12 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
                     data=extent(shards))
 
     metrics["groups"] = dict(
-        clip=clip, kl=kl, shares=shares, sizes=counts, decisions=total, accumulate=accumulate,
+        clip=clip, kl=dict(kl) if isinstance(kl, dict) else kl, shares=shares, sizes=counts, decisions=total,
+        accumulate=accumulate,
         unrun=sum(len(skip) for skip in skips.values() if skip),
         batch=config.logical_batch_size * accumulate,
         waves={name: wave(name, shards) for name, (shards, _) in data.items()},
         losses={name: metrics["sources"].get(name, {}).get("loss") for name in waves},
-        weight_cap=weight_cap or None, phase_weights="group", seen=objective.summary())
+        weight_cap=weight_cap or None, phase_weights="group", seen=objective.summary(),
+        **({"budgets": dict(budgets)} if budgets else {}))
     return metrics

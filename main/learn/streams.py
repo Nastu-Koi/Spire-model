@@ -153,10 +153,12 @@ class Joint:
                     batches.close()
 
 
-def batches(learner, shards, weights, size, window, feeders, skip=None):
+def batches(learner, shards, weights, size, window, feeders, skip=None, token_budget=None):
     """A stream of logical batches of `size` samples of `shards`, begun anew each call; the
-    samples `skip` names are in their batches unpacked (`loader.pack`)."""
-    part = replace(learner.config, logical_batch_size=size, loader_feeders=feeders)
+    samples `skip` names are in their batches unpacked (`loader.pack`). `token_budget`, when
+    given, packs its microbatches in place of the profile's (`shards.microbatches`)."""
+    part = replace(learner.config, logical_batch_size=size, loader_feeders=feeders,
+                   **({} if token_budget is None else dict(token_budget=token_budget)))
     return lambda: stream(shards, learner.vocabulary, part, window_shards=window, shuffle=True, weights=weights,
                           skip=skip)
 

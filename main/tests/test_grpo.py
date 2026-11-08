@@ -185,3 +185,80 @@ def test_without_a_kl_the_zero_advantage_samples_stay_in_their_batches_unrun_and
             # The same gradient up to the order of its sums.
             assert float((left_step[name] - gradient).norm()) <= 1e-4 * float(gradient.norm()) + 1e-10, name
     assert any(g is not None and g.abs().max() > 0 for step in ran_steps for g in step.values())
+
+
+def drifted(reference):
+    with torch.no_grad():
+        for parameter in reference.parameters():
+            parameter.add_(0.05 * torch.randn_like(parameter))
+
+
+def test_a_kl_coefficient_for_each_source_is_its_microbatchs_own():
+    """κ by source: a microbatch takes its source's, the same objective as that one κ for every
+    decision; a source at κ = 0 needs no reference at all; the summary tells the sources apart."""
+    learner, reference, prepared, items = setup()
+    drifted(reference)
+    moved = [replace(item, advantage=1.0 if index % 2 else -1.0) for index, item in enumerate(items)]
+    run, fights = [replace(item, source="run") for item in moved], [replace(item, source="fights") for item in moved]
+    one, by_source = Clipped(reference, clip=0.2, kl=0.01), Clipped(reference, clip=0.2, kl=dict(run=0.01, fights=0.0))
+    assert torch.allclose(one(learner, prepared, moved)[0], by_source(learner, prepared, run)[0])
+    assert by_source(learner, prepared, fights)[0].shape == (len(items),)
+    assert "sources" not in one.summary()
+    sources = by_source.summary()["sources"]
+    assert set(sources) == {"run", "fights"} and sources["run"]["samples"] == sources["fights"]["samples"] == len(items)
+    assert sources["run"]["kl"] > 0 and sources["fights"]["kl"] == 0.0
+    assert by_source.summary()["kl"] == pytest.approx(sources["run"]["kl"] / 2)
+    # At κ = 0 the reference is not asked for: no recorded distribution, no frozen network.
+    recorded = Clipped(None, clip=0.2, kl=dict(run=0.01, fights=0.0))
+    recorded(learner, prepared, fights)
+    with pytest.raises(ProtocolError, match="distribution"):
+        recorded(learner, prepared, run)
+
+
+def test_a_microbatch_of_no_one_known_source_is_refused():
+    learner, reference, prepared, items = setup()
+    objective = Clipped(reference, clip=0.2, kl=dict(run=0.01, fights=0.0))
+    mixed = [replace(item, source="run" if index % 2 else "fights") for index, item in enumerate(items)]
+    with pytest.raises(ProtocolError, match="KL coefficient"):
+        objective(learner, prepared, mixed)
+    with pytest.raises(ProtocolError, match="KL coefficient"):
+        objective(learner, prepared, [replace(item, source="other") for item in items])
+    with pytest.raises(ValueError):
+        Clipped(reference, kl=dict(run=-0.1))
+
+
+def test_an_update_skips_and_packs_each_wave_by_its_own_coefficient_and_budget(monkeypatch):
+    """`group_update` with κ and a token budget by wave: the zero-advantage decisions of a wave
+    at κ = 0 are left unrun, those of a wave with a KL are run; a wave with a budget of its own
+    packs to it, the others to the profile's."""
+    from main.learn import batches, grpo, streams
+
+    tables = {"run": {("a", 0): 0.0, ("a", 1): 0.5}, "fight-groups": {("b", 0): 0.0, ("b", 1): -0.5}}
+    shards = {name: SimpleNamespace(macros=2, source_counts={("Defect", "combat", "rollout"): 2})
+              for name in tables}
+    monkeypatch.setattr(batches, "priced_waves", lambda waves: {name: (shards[name], tables[name]) for name in waves})
+    monkeypatch.setattr(grpo, "extent", lambda wave: {})
+    made = {}
+
+    def stream(learner, wave, weights, size, window, feeders, skip=None, token_budget=None):
+        name = next(key for key, value in shards.items() if value is wave)
+        made[name] = dict(skip=skip, token_budget=token_budget)
+        return lambda: iter(())
+    monkeypatch.setattr(streams, "batches", stream)
+    seen = {}
+
+    def fit(joint, *, total, on_update, objective, accumulate):
+        seen.update(kl=objective.kl)
+        return dict(sources={}, loss=0.0)
+    learner = SimpleNamespace(config=SimpleNamespace(logical_batch_size=4, loader_feeders=2), fit=fit,
+                              vocabulary=SimpleNamespace(digest="d"))
+    reference = SimpleNamespace(model=None, vocabulary_digest=None)
+    metrics = grpo.group_update(learner, {"run": "r", "fight-groups": "f"}, reference,
+                                kl={"run": 0.1, "fight-groups": 0.0}, budgets={"fight-groups": 1000})
+    assert made["run"] == dict(skip=None, token_budget=None)
+    assert made["fight-groups"] == dict(skip=frozenset({("b", 0)}), token_budget=1000)
+    assert seen["kl"] == {"run": 0.1, "fight-groups": 0.0}
+    assert metrics["groups"]["unrun"] == 1 and metrics["groups"]["budgets"] == {"fight-groups": 1000}
+    assert metrics["groups"]["kl"] == {"run": 0.1, "fight-groups": 0.0}
+    with pytest.raises(ValueError, match="every wave"):
+        grpo.group_update(learner, {"run": "r", "fight-groups": "f"}, reference, kl={"run": 0.1})

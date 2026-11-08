@@ -29,7 +29,7 @@ def parser():
     sub = p.add_subparsers(dest="command", required=True)
 
     x = sub.add_parser("iterate", help="The training's rounds: pretraining rounds, then outside and fight rounds "
-                                       "by turns (main/iterate.py); goes on from where it stopped")
+                                       "by turns, or joint rounds (main/iterate.py); goes on from where it stopped")
     x.add_argument("--output", required=True, help="Directory of the run's records, under runs/")
     x.add_argument("--checkpoints", help="Directory of its policies; checkpoints/ plus the output's path under runs/")
     x.add_argument("--checkpoint", required=True, help="The policy the first round starts from")
@@ -56,6 +56,12 @@ def parser():
     x.add_argument("--fight-groups", type=int, default=600)
     x.add_argument("--no-fight-reward-to-go", action="store_true",
                    help="Credit a fight's decisions with the whole fight's cost, not its cost from them on")
+    x.add_argument("--joint", action="store_true",
+                   help="Every round after the pretraining a joint round: whole runs and fight groups of their "
+                        "fights, one update of both; --outside-rounds and --fight-rounds do not apply")
+    x.add_argument("--fight-kl", type=float,
+                   help="The fight decisions' KL coefficient; by default --kl in a joint round, 0 in a fight round")
+    x.add_argument("--archive-every", type=int, default=5, help="A joint round's archive stays every this many rounds")
     x.add_argument("--value-vocabulary", help="A checkpoint whose vocabulary and sizes the value network reads in")
     x.add_argument("--value-config", help="The value network's training profile; --config without it")
 
