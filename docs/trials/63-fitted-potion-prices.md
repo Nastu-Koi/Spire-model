@@ -63,6 +63,8 @@
 
 不再拟合药价。现行主线（ppo-one）的战斗组按固定价计：7／9／11，最终 Boss 1／1／1，免费药水 0。战斗定价这一类改法由 [58](58-fight-price-gradient-agreement.md) 收掉：在同一批战斗组上只换定价，梯度一致性都没有变好。ppo-1 第 7 循环的 `prices.json` 还留在 `runs/rl-20261023/train/ppo-1/fit-prices/cycle-7/`，因为启动脚本的默认值指向它；其余各次拟合的产物随旧训练段删除。代码在仓库精简（工单 `.scratch/repo-slim/spec.md`）中删除，包括 `fit-prices` 命令、`main/play/potion_value.py` 与 `main/learn/potion_prices.py` 的拟合部分。
 
+2026-11-09 用户定 ppo-def-joint（工单 68）从第 4 循环起按 ppo-1 第 7 循环的平滑价续跑。新代码只恢复了读价表（`main/learn/potion_prices.py`、`iterate --potion-prices`），拟合不恢复，价表不重拟。
+
 ## 教训
 
 - **启动脚本里“空即关闭”的参数要写 `${VAR-默认}`**。`${VAR:-默认}` 会把传入的空值换成默认值。正式开跑后，要在 `history.jsonl` 里核对实际生效的设置，不能只看命令。

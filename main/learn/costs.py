@@ -137,9 +137,9 @@ class ByEnemies:
         return death_price(fight["enemy_hp"] / fight["enemy_peak"])
 
     def describe(self):
-        inner = self.prices
+        inner, told = self.prices, getattr(self.prices, "describe", None)
         tables = (dict(tiers=list(inner.tiers), final=list(inner.final), free=sorted(inner.free))
-                  if isinstance(inner, Prices) else type(inner).__name__)
+                  if isinstance(inner, Prices) else told() if callable(told) else type(inner).__name__)
         return dict(death=dict(near=DEATH_NEAR, slope=DEATH_SLOPE, far=DEATH_FAR), prices=tables)
 
 

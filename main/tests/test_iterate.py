@@ -11,8 +11,9 @@ import pytest
 import main.iterate
 from main.env.protocol import CHARACTERS
 from main.env.seeds import round_seeds
-from main.iterate import FIGHT_KL, FIGHTS, JOINT, OUTSIDE, PRETRAIN, PRICES, Driver, Settings, bias_budget
-from main.learn import costs
+from main.iterate import (
+    FIGHT_KL, FIGHTS, JOINT, OUTSIDE, PRETRAIN, PRICES, Driver, Settings, bias_budget, prices_digest)
+from main.learn import costs, potion_prices
 from main.learn.value import gae, run_pretrain
 from main.network.config import ModelConfig
 from main.play.groups import groups_summary
@@ -215,3 +216,14 @@ def test_joint_rounds_learn_the_outside_and_the_fights_in_one_update_and_go_on_f
     state = driver(world, joint=True, archive_every=2).run(5)
     assert state["iterations"]["4"]["update"] == begun["update"] and state["iterations"]["4"]["complete"]
     assert read(world.checkpoints / "current/manifest.json")["progress"]["iteration"] == 4
+
+    # The rounds after it cost their fights at a price table: the round's fights' digest says which.
+    table = world.output.parent / "prices.json"
+    cheaper = costs.Prices(tiers=(1.0, 1.0, 1.0))
+    table.write_text(json.dumps(potion_prices.to_json(potion_prices.Smoothed(costs.FIXED, cheaper))))
+    driver(world, joint=True, archive_every=2, potion_prices=str(table)).run(6)
+    history = [json.loads(line) for line in (world.output / "history.jsonl").read_text().splitlines()]
+    assert [entry["round"] for entry in history[-2:]] == [4, 5]
+    priced = prices_digest(costs.ByEnemies(potion_prices.load(table)))
+    assert history[-1]["metrics"]["fight_prices"] == priced != history[-2]["metrics"]["fight_prices"]
+    assert history[-2]["metrics"]["fight_prices"] == prices_digest(PRICES)

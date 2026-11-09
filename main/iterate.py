@@ -17,7 +17,8 @@ One network takes every decision, outside fights and inside them. Its rounds tak
 - **Fights** (`fight_rounds` of them): each picks `fight_groups` of the fights the turn's last
   outside round recorded and plays each several times from its entry save to the fight's end, drawn
   at the fight temperature (`main/play/fight_groups.py`). A segment's return is its fight's cost at
-  the fixed potion prices, a death priced by the enemies' HP left (`costs.ByEnemies`); with
+  the potion prices (the fixed ones, or `potion_prices`' table, `main/learn/potion_prices.py`), a
+  death priced by the enemies' HP left (`costs.ByEnemies`); with
   `fight_reward_to_go` a decision is credited with the cost from it on (`main/learn/fight_groups.py`).
   The policy takes one pass over the fight groups, saved as the policy and archived under `fights/`.
 
@@ -68,7 +69,7 @@ import torch
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS, ProtocolError
 from main.env.seeds import excluded_seeds, round_ascensions, round_seeds
-from main.learn import advantage, batches, clipped, costs, grpo
+from main.learn import advantage, batches, clipped, costs, grpo, potion_prices
 from main.learn.fight_groups import advantages as fight_advantages, describe as describe_prices
 from main.learn.history import TrainingHistory
 from main.learn.segments import RETURNS, read_waves
@@ -106,7 +107,7 @@ FIGHT_TOKEN_BUDGET = 122880  # the fight update's packing, never above the profi
 # widens every row of a pass (ticket 59). The 20M's budget (24 layers × 4 heads), scaled down by
 # a larger network's layers × heads (about 2.2e7 for the 450M).
 BIAS_BUDGET, BIAS_BASE_HEADS = 1.2e8, 24 * 4
-# The fights' cost: the fixed potion prices, a death by the enemies' HP left.
+# The fights' cost without `potion_prices`: the fixed potion prices, a death by the enemies' HP left.
 PRICES = costs.ByEnemies(costs.FIXED)
 # How many compiled variants of one function the driver's process may hold.
 COMPILED_VARIANTS = 64
@@ -143,6 +144,7 @@ class Settings:
     fight_group_kind_size: dict = field(default_factory=lambda: dict(FIGHT_KIND_SIZE))
     fight_group_shares: dict = field(default_factory=lambda: dict(FIGHT_SHARES))
     fight_reward_to_go: bool = True
+    potion_prices: str | None = None  # a price table the fights cost at (`potion_prices.load`); the fixed prices without
     joint: bool = False  # every round after the pretraining a joint round, not outside and fight rounds by turns
     fight_kl: float | None = None  # the fight decisions' KL coefficient: `kl` in a joint round, FIGHT_KL in a fight round
     archive_every: int = ARCHIVE_EVERY  # a joint round's archive stays every this many rounds
@@ -387,6 +389,8 @@ class Driver:
 
             engine = lambda: CliEngine(root=settings.engine_root)  # noqa: E731
         self.engine = engine
+        # The fights' cost, read before any round so that a table that does not load stops the run at once.
+        self.prices = costs.ByEnemies(potion_prices.load(settings.potion_prices))
         self.policy, self.groups = Path(checkpoints), self.output / "groups"
         self.fight_policy = self.policy / "fights"
         self.learner = self.history = self.values = self.value_vocabulary = None
@@ -594,7 +598,7 @@ class Driver:
             with self.samplers() as pool:
                 summary = fight_waves.sample_fight_groups(
                     pool, self.runner(iteration, greedy_fights=False), directory, settings.fight_groups,
-                    cost=partial(fight_cost, prices=PRICES), key=f"{settings.seed_root}:{iteration}",
+                    cost=partial(fight_cost, prices=self.prices), key=f"{settings.seed_root}:{iteration}",
                     size=settings.fight_group_sizes(), priority=settings.fight_group_priority,
                     shares=settings.fight_group_shares)
             self.release()
@@ -720,7 +724,7 @@ class Driver:
         return dict(found, seconds=round(time.monotonic() - began, 1), total_steps=self.values.steps)
 
     def price_fights(self, iteration):
-        return fight_groups_advantages(fight_advantages(self.groups / f"round-{iteration}", PRICES,
+        return fight_groups_advantages(fight_advantages(self.groups / f"round-{iteration}", self.prices,
                                                         drop_uniform=DROP_UNIFORM,
                                                         reward_to_go=self.settings.fight_reward_to_go))
 
@@ -834,7 +838,7 @@ class Driver:
                                fight_return_mean=fights_priced["return_mean"], fight_kl=fights["kl"],
                                fight_clip_fraction=fights["clip_fraction"], fight_ratio_mean=fights["ratio_mean"],
                                fight_loss=update["losses"].get(fight_waves.WAVE),
-                               fight_sample_seconds=fought["seconds"], fight_prices=prices_digest())
+                               fight_sample_seconds=fought["seconds"], fight_prices=prices_digest(self.prices))
             fitted = self.step(iteration, "value", self.fit_value)
             metrics.update(value_mse=fitted["mse"], value_seconds=fitted["seconds"])
         if turn == FIGHTS:
@@ -846,7 +850,7 @@ class Driver:
                            fight_ratio_mean=update["seen"]["ratio_mean"],
                            fight_sample_seconds=sampled["fight_groups"]["seconds"],
                            fight_update_seconds=update["seconds"], fight_updates=self.learner.updates,
-                           fight_prices=prices_digest())
+                           fight_prices=prices_digest(self.prices))
         if turn != PRETRAIN:
             self.step(iteration, "cleanup", self.cleanup)
         self.history.append(iteration, dict(metrics, updates=self.learner.updates),

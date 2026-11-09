@@ -56,6 +56,8 @@ def parser():
     x.add_argument("--fight-groups", type=int, default=600)
     x.add_argument("--no-fight-reward-to-go", action="store_true",
                    help="Credit a fight's decisions with the whole fight's cost, not its cost from them on")
+    x.add_argument("--potion-prices",
+                   help="A price table a fit wrote (main/learn/potion_prices.py) the fights cost at; fixed without")
     x.add_argument("--joint", action="store_true",
                    help="Every round after the pretraining a joint round: whole runs and fight groups of their "
                         "fights, one update of both; --outside-rounds and --fight-rounds do not apply")
