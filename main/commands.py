@@ -31,7 +31,8 @@ def run_iterate(args, runtime):
         learning_rates=args.learning_rates, clip=args.clip, kl=args.kl, warmup=args.warmup, lam=args.lam,
         outside_rounds=args.outside_rounds, fight_rounds=args.fight_rounds, fight_groups=args.fight_groups,
         fight_reward_to_go=not args.no_fight_reward_to_go, potion_prices=args.potion_prices, joint=args.joint,
-        fight_kl=args.fight_kl, fight_gradient=not args.no_fight_gradient, archive_every=args.archive_every,
+        fight_kl=args.fight_kl, fight_gradient=not args.no_fight_gradient, phase_weights=args.phase_weights,
+        archive_every=args.archive_every,
         value_vocabulary=args.value_vocabulary,
         value_config=args.value_config)
     state = Driver(args.output, settings, args.device, runtime=runtime,

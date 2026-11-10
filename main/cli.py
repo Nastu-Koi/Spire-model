@@ -66,6 +66,9 @@ def parser():
     x.add_argument("--no-fight-gradient", action="store_true",
                    help="With --joint: the fight decisions are not pushed by their advantages, only held at the "
                         "distributions they were drawn from by their KL (--fight-kl)")
+    x.add_argument("--phase-weights", choices=("group", "even"), default="group",
+                   help="How an update weighs a wave's decisions: every (character, phase) group the same share, "
+                        "or every decision alike")
     x.add_argument("--archive-every", type=int, default=5, help="A joint round's archive stays every this many rounds")
     x.add_argument("--value-vocabulary", help="A checkpoint whose vocabulary and sizes the value network reads in")
     x.add_argument("--value-config", help="The value network's training profile; --config without it")

@@ -69,7 +69,7 @@ import torch
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS, ProtocolError
 from main.env.seeds import excluded_seeds, round_ascensions, round_seeds
-from main.learn import advantage, batches, clipped, costs, grpo, potion_prices
+from main.learn import advantage, batches, clipped, costs, grpo, potion_prices, streams
 from main.learn.fight_groups import advantages as fight_advantages, describe as describe_prices
 from main.learn.history import TrainingHistory
 from main.learn.segments import RETURNS, read_waves
@@ -150,6 +150,9 @@ class Settings:
     # Without it a joint round's fight decisions are not pushed by their advantages: its fight groups
     # are frames the update holds at the distributions they were drawn from, by their KL alone.
     fight_gradient: bool = True
+    # How an update weighs a wave's decisions (`streams.buffer_weights`): every (character, phase) group
+    # the same share (`group`), or every decision alike (`even`), the plain policy gradient.
+    phase_weights: str = "group"
     archive_every: int = ARCHIVE_EVERY  # a joint round's archive stays every this many rounds
     value_vocabulary: str | None = None  # a checkpoint whose vocabulary and sizes the value network reads in
     value_config: str | None = None  # the value network's training profile; `config` without it
@@ -188,6 +191,8 @@ class Settings:
         if not self.fight_gradient and not (self.joint and self.fight_coefficient(JOINT) > 0):
             raise ValueError("Fight decisions without their gradient are held by a KL: joint rounds, and a "
                              "KL coefficient of theirs above 0")
+        if self.phase_weights not in streams.PHASE_WEIGHTS:
+            raise ValueError("Phase weights are `group` or `even`")
         if self.batch is not None and (type(self.batch) is not int or self.batch < 1):
             raise ValueError("An optimizer step's batch is a positive number of macro-actions")
         if self.ascensions is not None:
@@ -713,7 +718,7 @@ class Driver:
         cleared = self._fresh_momentum(iteration)
         metrics = grpo.group_update(learner, waves, reference, clip=settings.clip, kl=kl, updates=updates,
                                     window_shards=settings.window_shards, shares=shares, on_update=told,
-                                    accumulate=accumulate, budgets=budgets)
+                                    accumulate=accumulate, budgets=budgets, phase_weights=settings.phase_weights)
         del reference
         self.release()
         done = metrics["groups"]
@@ -773,7 +778,8 @@ class Driver:
             metrics = grpo.group_update(learner, {fight_waves.WAVE: wave}, clipped.Reference.recorded(),
                                         clip=settings.clip, kl=settings.fight_coefficient(FIGHTS),
                                         window_shards=settings.window_shards,
-                                        on_update=told, accumulate=accumulation(settings, learner.config))
+                                        on_update=told, accumulate=accumulation(settings, learner.config),
+                                        phase_weights=settings.phase_weights)
         finally:
             learner.config = profile
         self.release()
@@ -784,7 +790,7 @@ class Driver:
                       unrun=metrics.get("unrun", 0), loss=metrics["loss"],
                       accuracy=metrics["accuracy"], entropy=metrics.get("entropy"), seen=done["seen"],
                       grad_norm=metrics.get("grad_norm"), seconds=round(time.monotonic() - started, 1),
-                      momentum_cleared=cleared)
+                      momentum_cleared=cleared, phase_weights=done["phase_weights"])
         self.fight_policy.mkdir(parents=True, exist_ok=True)
         self._save(iteration, result, wave, archived)
         return result

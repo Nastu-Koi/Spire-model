@@ -16,11 +16,12 @@ from main.learn.clipped import CLIP, KL, Clipped, with_advantages
 
 
 def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, window_shards=8, on_update=None,
-                 weight_cap=streams.WEIGHT_CAP, shares=None, accumulate=1, budgets=None):
+                 weight_cap=streams.WEIGHT_CAP, shares=None, accumulate=1, budgets=None, phase_weights="group"):
     """One pass over a round's waves with the clipped objective (`Clipped`): every logical
     batch draws from each wave's decisions in proportion to `shares` (each wave's share of
     the round's decisions by default, `batches.wave_shares`) at the wave's capped share
-    weights (`streams.buffer_weights`, by phase group); `reference` is the frozen policy
+    weights (`streams.buffer_weights`: by phase group, or with `phase_weights` `even` every
+    decision of a wave alike, the plain policy gradient); `reference` is the frozen policy
     network the KL is to (`Reference`), or `Reference.recorded()`: the distributions the
     decisions were drawn from. `waves` maps a wave's name to its directory. `kl` is the KL's
     coefficient, or {wave: κ}. `budgets` ({wave: tokens}) packs a wave's microbatches to a
@@ -54,7 +55,8 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
     # its batch, unpacked and never run (`loader.pack`, `trainer.Learner.fit`).
     skips = {name: (frozenset(key for key, value in table.items() if value == 0) if not coefficients[name] else None)
              for name, (_, table) in data.items()}
-    parts = {name: (streams.batches(learner, shards, streams.buffer_weights(shards.source_counts, weight_cap),
+    parts = {name: (streams.batches(learner, shards,
+                                    streams.buffer_weights(shards.source_counts, weight_cap, phase_weights),
                                     counts[name], window, feeders[name], skips[name], budgets.get(name)),
                     with_advantages(table, name, shards.macros / total))
              for name, (shards, table) in data.items()}
@@ -85,6 +87,6 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
         batch=config.logical_batch_size * accumulate,
         waves={name: wave(name, shards) for name, (shards, _) in data.items()},
         losses={name: metrics["sources"].get(name, {}).get("loss") for name in waves},
-        weight_cap=weight_cap or None, phase_weights="group", seen=objective.summary(),
+        weight_cap=weight_cap or None, phase_weights=phase_weights, seen=objective.summary(),
         **({"budgets": dict(budgets)} if budgets else {}))
     return metrics

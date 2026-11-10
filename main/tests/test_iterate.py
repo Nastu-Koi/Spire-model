@@ -58,7 +58,7 @@ def test_settings_refuse_what_cannot_be_run():
                   dict(fight_kl=-0.1), dict(archive_every=0),
                   # Fight decisions without their gradient are held by a KL, in joint rounds only.
                   dict(fight_gradient=False), dict(joint=True, fight_gradient=False, fight_kl=0.0),
-                  dict(joint=True, fight_gradient=False, kl=0.0)):
+                  dict(joint=True, fight_gradient=False, kl=0.0), dict(phase_weights="uniform")):
         with pytest.raises(ValueError):
             Settings(checkpoint="none", **wrong)
     assert Settings(checkpoint="none", joint=True, fight_gradient=False, kl=0.0, fight_kl=1.0).fight_kl == 1.0
@@ -289,3 +289,14 @@ def test_a_joint_round_can_hold_its_fight_decisions_without_learning_from_them(w
     seen = update["seen"]["sources"]["fight-groups"]
     assert update["losses"]["fight-groups"] >= 0 and seen["clip_fraction"] == 0 and seen["samples"] == fights["samples"]
     assert update["waves"]["run"]["zero_share"] < 1
+
+
+def test_the_rounds_updates_weigh_every_decision_alike_when_told(world):
+    """`phase_weights` reaches the outside round's update and the fight round's, and their records."""
+    assert Settings(checkpoint="none").phase_weights == "group"
+    changes = dict(phase_weights="even")
+    run_pretrain_rounds(world, **changes)
+    state = driver(world, **changes).run(4)
+    assert state["iterations"]["2"]["update"]["phase_weights"] == "even"
+    assert state["iterations"]["3"]["fight_update"]["phase_weights"] == "even"
+

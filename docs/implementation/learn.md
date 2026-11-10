@@ -72,7 +72,7 @@
 
 `grpo.group_update` 把一轮的每一波当作一路（流），每个逻辑批按份额从各路取样本（`streams.sizes` 取整后加起来等于批大小）；`streams.priced` 只取有优势的段（剔掉的全组同结果的组的段没有）。局外轮的更新只有 `run` 一波，战斗轮只有 `fight-groups` 一波，合并轮两波都有。
 
-- **份额权重**（`streams.buffer_weights`）：一波里按（角色，阶段）组等权、组内平分，单个决策不超过均匀份额的 `streams.WEIGHT_CAP` 倍（10；只出现几次的阶段按上限给，让出的份额分给其余组），整波之和为 1。战斗决策多，按组等权时每条分到的权重低于它在决策里的占比。
+- **份额权重**（`streams.buffer_weights`）：一波里按（角色，阶段）组等权、组内平分，单个决策不超过均匀份额的 `streams.WEIGHT_CAP` 倍（10；只出现几次的阶段按上限给，让出的份额分给其余组），整波之和为 1。战斗决策多，按组等权时每条分到的权重低于它在决策里的占比。`phase_weights="even"` 时每条决策权重相同（1 / 波的决策数），上限不起作用。`grpo.group_update(phase_weights=)` 把它用在每一波上并记进 `groups.phase_weights`；驱动传 `Settings.phase_weights`（`--phase-weights group|even`，默认 `group`），局外轮、战斗轮与合并轮的更新记录都带这一项。
 - **尺度**。一波的组权重乘它占全部决策数的比例 N_波 / ΣN，训练器按 ΣN / B 缩放，所以一条决策每进一次批的权重都是 1/B。份额默认按各波的决策数（`batches.wave_shares`）。
 - **一遍**。`pass_updates` 给出 ⌈ΣN / B⌉ 个逻辑批（局外轮与合并轮把它作为 `updates` 传入，B 是 profile 的逻辑批）；不给 `updates` 时最大的一路走完一遍为止（战斗轮）。别的路用完了从头再来（`streams.Joint`）。
 - **按波的 token 预算**。`budgets={波: token 数}` 让这一波的微批按自己的预算打包（`streams.batches` 改的是该路配置副本的 `token_budget`，`shards.microbatches` 按它拆），其余波按 profile 的。合并轮给 `fight-groups` 取 `FIGHT_TOKEN_BUDGET` 与 profile 的较小者，与战斗轮相同。一个微批只来自一路，训练器按 `micro[0].source` 记形状。

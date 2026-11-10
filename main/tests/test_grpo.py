@@ -262,3 +262,39 @@ def test_an_update_skips_and_packs_each_wave_by_its_own_coefficient_and_budget(m
     assert metrics["groups"]["kl"] == {"run": 0.1, "fight-groups": 0.0}
     with pytest.raises(ValueError, match="every wave"):
         grpo.group_update(learner, {"run": "r", "fight-groups": "f"}, reference, kl={"run": 0.1})
+
+
+def test_an_update_weighs_its_decisions_by_phase_group_or_every_one_alike(monkeypatch):
+    """`group_update`'s `phase_weights`: by default every (character, phase) group of a wave has the
+    same share, so a decision of a rare phase weighs more; with `even` every decision weighs the
+    same, the plain policy gradient. The update's record says which."""
+    from main.learn import batches, grpo, streams
+
+    counts = {("Defect", "map", "rollout"): 6, ("Defect", "rest_site", "rollout"): 2}
+    shards = {name: SimpleNamespace(macros=8, source_counts=counts) for name in ("run", "fight-groups")}
+    table = {("a", index): 0.5 for index in range(8)}
+    monkeypatch.setattr(batches, "priced_waves", lambda waves: {name: (shards[name], table) for name in waves})
+    monkeypatch.setattr(grpo, "extent", lambda wave: {})
+    given = {}
+
+    def stream(learner, wave, weights, size, window, feeders, skip=None, token_budget=None):
+        given[next(key for key, value in shards.items() if value is wave)] = weights
+        return lambda: iter(())
+    monkeypatch.setattr(streams, "batches", stream)
+    learner = SimpleNamespace(config=SimpleNamespace(logical_batch_size=4, loader_feeders=2),
+                              fit=lambda joint, **options: dict(sources={}, loss=0.0),
+                              vocabulary=SimpleNamespace(digest="d"))
+    reference = SimpleNamespace(model=None, vocabulary_digest=None)
+    waves = {"run": "r", "fight-groups": "f"}
+    metrics = grpo.group_update(learner, waves, reference)
+    assert metrics["groups"]["phase_weights"] == "group"
+    for name in waves:
+        assert given[name] == {("Defect", "map", "rollout"): pytest.approx(1 / 12),
+                               ("Defect", "rest_site", "rollout"): pytest.approx(1 / 4)}
+    metrics = grpo.group_update(learner, waves, reference, phase_weights="even")
+    assert metrics["groups"]["phase_weights"] == "even"
+    for name in waves:
+        assert given[name] == {key: pytest.approx(1 / 8) for key in counts}
+    with pytest.raises(ValueError, match="Phase weights"):
+        grpo.group_update(learner, waves, reference, phase_weights="uniform")
+
