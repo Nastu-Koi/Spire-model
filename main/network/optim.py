@@ -221,6 +221,21 @@ class HybridOptimizer(torch.optim.Optimizer):
         self.state = ChainMap(self.adamw.state, self.muon.state)
 
 
+def clear_momentum(optimizer):
+    """Zero Muon's momentum buffers; returns how many there were. Muon orthogonalizes its
+    momentum, so a step is as long whatever the momentum's size: buffers left by gradients of
+    other data keep moving the matrices their way at close to the full step for a hundred-odd
+    updates, on decisions the new data has no say on. What trains next on data of another kind
+    starts from zero buffers instead: its first step is the full length along its own gradient.
+    AdamW's moments stay; an optimizer without Muon has nothing to clear."""
+    muon = getattr(optimizer, "muon", None)
+    buffers = [] if muon is None else [state["momentum_buffer"] for state in muon.state.values()
+                                       if state.get("momentum_buffer") is not None]
+    for buffer in buffers:
+        buffer.zero_()
+    return len(buffers)
+
+
 def _muon_parameter_ids(model):
     result = set()
     for name, module in model.named_modules():

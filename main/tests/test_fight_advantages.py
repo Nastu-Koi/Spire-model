@@ -267,6 +267,16 @@ def test_a_rounds_fight_groups_are_priced_as_an_update_reads_a_wave(tmp_path):
     assert dropped["drop_uniform_groups"] is True
     assert dropped["runs"] == 21 - dropped["stats"]["dropped"]["segments"]
     assert len(batches.priced(wave)[1]) == dropped["decisions"]
+    # Held, every decision is there with an advantage of 0, the uniform groups' too: an update's KL
+    # alone has a say on them. The statistics still tell the groups' returns.
+    held = advantages(directory, costs.FIXED, held=True, processes=1)
+    assert held["held"] is True and "held" not in fixed and (held["runs"], held["decisions"]) == (21, stats["decisions"])
+    assert set(batches.priced(wave)[1].values()) == {0.0} and set(batches.priced(wave)[1]) == set(table)
+    assert held["advantage"]["min"] == held["advantage"]["max"] == 0
+    assert held["stats"]["return_mean"] == fixed["stats"]["return_mean"]
+    assert held["stats"]["between_share"] == fixed["stats"]["between_share"]
+    with pytest.raises(ValueError, match="held"):
+        advantages(directory, costs.FIXED, held=True, drop_uniform=True, processes=1)
 
 
 def test_a_round_without_fight_groups_has_none_to_price(tmp_path):

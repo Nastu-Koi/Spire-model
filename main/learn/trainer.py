@@ -13,7 +13,7 @@ from main.network.checkpoint import load_model, restore_training, save_checkpoin
 from main.network.config import TrainConfig
 from main.encoding.batch import given
 from main.learn.loader import batches
-from main.network.optim import BootstrapSchedule, build_optimizer
+from main.network.optim import BootstrapSchedule, build_optimizer, clear_momentum
 from main.play.rollout import precision_context
 
 
@@ -194,6 +194,11 @@ class Learner:
             },
         )
         self.checkpoint_metadata = metadata
+
+    def clear_momentum(self):
+        """Forget the momentum of what was trained on so far (`optim.clear_momentum`), before a pass
+        over data of another kind; returns how many buffers were cleared."""
+        return clear_momentum(self.optimizer.optimizer)
 
     def _replay(self, prepared, *, with_accuracy=False):
         """Macro-action (log-prob, entropy) rows of a prepared batch, at temperature 1:

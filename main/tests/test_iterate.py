@@ -3,10 +3,12 @@ pretraining, outside and fight rounds, or of joint rounds, on synthetic engines 
 where they stopped."""
 
 import json
+import random
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 import main.iterate
 from main.env.protocol import CHARACTERS
@@ -53,9 +55,13 @@ def test_settings_refuse_what_cannot_be_run():
     for wrong in (dict(characters=[]), dict(characters=["Defect", "Defect"]), dict(warmup=0), dict(lam=1.5),
                   dict(fight_groups=0), dict(fight_group_shares={"normal": 1}), dict(fight_group_kind_size={"boss": 1}),
                   dict(clip=1.0), dict(ascensions=[9]), dict(joint=True, fight_rounds=0, fight_groups=0),
-                  dict(fight_kl=-0.1), dict(archive_every=0)):
+                  dict(fight_kl=-0.1), dict(archive_every=0),
+                  # Fight decisions without their gradient are held by a KL, in joint rounds only.
+                  dict(fight_gradient=False), dict(joint=True, fight_gradient=False, fight_kl=0.0),
+                  dict(joint=True, fight_gradient=False, kl=0.0)):
         with pytest.raises(ValueError):
             Settings(checkpoint="none", **wrong)
+    assert Settings(checkpoint="none", joint=True, fight_gradient=False, kl=0.0, fight_kl=1.0).fight_kl == 1.0
     assert Settings(checkpoint="none", fight_rounds=0, fight_groups=0).fight_rounds == 0
 
 
@@ -227,3 +233,59 @@ def test_joint_rounds_learn_the_outside_and_the_fights_in_one_update_and_go_on_f
     priced = prices_digest(costs.ByEnemies(potion_prices.load(table)))
     assert history[-1]["metrics"]["fight_prices"] == priced != history[-2]["metrics"]["fight_prices"]
     assert history[-2]["metrics"]["fight_prices"] == prices_digest(PRICES)
+
+
+def test_a_round_of_another_kind_starts_without_the_last_kinds_momentum(world, monkeypatch):
+    """Muon's momentum outlives the round that made it: carried into a round of another kind it
+    moves the decisions that round does not train. An update that follows one of another kind,
+    and a run's first, starts with the buffers cleared; one that follows its own kind keeps them."""
+    # A start policy trained with Muon, its buffers holding the gradients of whatever trained it.
+    policy = journeys.learner(optimizer="muon_adamw")
+    for parameter in policy.model.parameters():
+        parameter.grad = torch.randn_like(parameter)
+    policy.optimizer.step()
+    policy.optimizer.zero_grad()
+    random.seed(0)
+    world.checkpoint = world.root / "muon"
+    policy.save(world.checkpoint)
+    changes = dict(outside_rounds=2, fight_rounds=1)
+    run_pretrain_rounds(world, **changes)
+    carried, update = [], main.iterate.grpo.group_update
+
+    def watched(learner, *arguments, **options):
+        buffers = [state["momentum_buffer"] for state in learner.optimizer.optimizer.muon.state.values()]
+        carried.append(max(float(buffer.abs().max()) for buffer in buffers))
+        return update(learner, *arguments, **options)
+
+    monkeypatch.setattr(main.iterate.grpo, "group_update", watched)
+    # Every round by a driver of its own: what a round carries is what the policy was saved with.
+    for rounds in range(3, 8):
+        state = driver(world, **changes).run(rounds)
+    turns = [state["iterations"][str(i)]["settings"]["turn"] for i in range(2, 7)]
+    assert turns == [OUTSIDE, OUTSIDE, FIGHTS, OUTSIDE, OUTSIDE]
+    assert [value > 0 for value in carried] == [False, True, False, False, True]
+    updates = [state["iterations"][str(i)].get("update") or state["iterations"][str(i)]["fight_update"]
+               for i in range(2, 7)]
+    cleared = [found["momentum_cleared"] for found in updates]
+    assert cleared[1] == cleared[4] == 0 and cleared[0] == cleared[2] == cleared[3] > 0
+
+
+def test_a_joint_round_can_hold_its_fight_decisions_without_learning_from_them(world, monkeypatch):
+    """Without the fight decisions' gradient a joint round's fight groups are frames to hold: every
+    decision of every group, the uniform ones' too, at an advantage of 0, and the update runs them
+    all for their KL to the distributions they were drawn from."""
+    monkeypatch.setattr(main.iterate, "DROP_UNIFORM", True)
+    changes = dict(joint=True, fight_gradient=False, fight_kl=0.5)
+    run_pretrain_rounds(world, **changes)
+    joint = driver(world, **changes).run(3)["iterations"]["2"]
+    priced, update = joint["fight_advantages"], joint["update"]
+    assert priced["held"] is True and priced["dropped"] is None and "reward_to_go" not in priced
+    assert priced["decisions"] == joint["fight_sample"]["decisions"] > 0
+    assert priced["advantage"]["min"] == priced["advantage"]["max"] == 0 and priced["return_mean"] is not None
+    fights = update["waves"]["fight-groups"]
+    assert fights["samples"] > 0 and fights["zero_share"] == 1 and fights["advantage_abs"] == 0
+    assert update["kl"] == {"run": 0.1, "fight-groups": 0.5} and update["unrun"] == 0
+    # Their loss is the KL's alone: not negative, and nothing clipped.
+    seen = update["seen"]["sources"]["fight-groups"]
+    assert update["losses"]["fight-groups"] >= 0 and seen["clip_fraction"] == 0 and seen["samples"] == fights["samples"]
+    assert update["waves"]["run"]["zero_share"] < 1

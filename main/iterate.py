@@ -147,6 +147,9 @@ class Settings:
     potion_prices: str | None = None  # a price table the fights cost at (`potion_prices.load`); the fixed prices without
     joint: bool = False  # every round after the pretraining a joint round, not outside and fight rounds by turns
     fight_kl: float | None = None  # the fight decisions' KL coefficient: `kl` in a joint round, FIGHT_KL in a fight round
+    # Without it a joint round's fight decisions are not pushed by their advantages: its fight groups
+    # are frames the update holds at the distributions they were drawn from, by their KL alone.
+    fight_gradient: bool = True
     archive_every: int = ARCHIVE_EVERY  # a joint round's archive stays every this many rounds
     value_vocabulary: str | None = None  # a checkpoint whose vocabulary and sizes the value network reads in
     value_config: str | None = None  # the value network's training profile; `config` without it
@@ -182,6 +185,9 @@ class Settings:
             LearningRates.load(self.learning_rates)
         if not 0 < self.clip < 1 or self.kl < 0:
             raise ValueError("The clip ε is in (0, 1) and the KL coefficient not negative")
+        if not self.fight_gradient and not (self.joint and self.fight_coefficient(JOINT) > 0):
+            raise ValueError("Fight decisions without their gradient are held by a KL: joint rounds, and a "
+                             "KL coefficient of theirs above 0")
         if self.batch is not None and (type(self.batch) is not int or self.batch < 1):
             raise ValueError("An optimizer step's batch is a positive number of macro-actions")
         if self.ascensions is not None:
@@ -358,7 +364,9 @@ def fight_groups_advantages(head):
                 **{key: stats[key] for key in ("groups", "return_mean", "between_share", "within_variance",
                                                "uniform_groups")},
                 dropped=stats.get("dropped"), tree_share=stats["tree"]["share"],
-                branching_share=stats["tree"]["branching_share"], kinds=stats["kinds"], **({"reward_to_go": stats["reward_to_go"]} if "reward_to_go" in stats else {}))
+                branching_share=stats["tree"]["branching_share"], kinds=stats["kinds"],
+                **({"reward_to_go": stats["reward_to_go"]} if "reward_to_go" in stats else {}),
+                **({"held": True} if head.get("held") else {}))
 
 
 class _Resting:
@@ -654,6 +662,19 @@ class Driver:
             return applied["update"]
         return None
 
+    def _fresh_momentum(self, iteration):
+        """Before the update of round `iteration`: clear the policy's momentum buffers unless the
+        update before it in this run was of a round of the same turn, and return how many were
+        cleared. The momentum an outside round leaves would carry on through a fight round, and a
+        fight round's through an outside one, moving the decisions that round does not train
+        (`optim.clear_momentum`); the start checkpoint's is of whatever trained it."""
+        turns = [entry.get("settings", {}).get("turn") for number, entry in sorted(
+                     (int(number), entry) for number, entry in self.state["iterations"].items())
+                 if number < iteration and (entry.get("update") or entry.get("fight_update"))]
+        if turns and turns[-1] == self.settings.turn(iteration):
+            return 0
+        return self.learner.clear_momentum()
+
     def _save(self, iteration, result, wave, archived):
         self.learner.save(self.policy / "current", dict(runtime=self.runtime, iteration=iteration, update=result,
                                                         advantage=ADVANTAGE_KIND, training_seeds=sorted(RunShards(wave).seeds)))
@@ -689,6 +710,7 @@ class Driver:
         if joint:
             kl = {WAVE: settings.kl, fight_waves.WAVE: settings.fight_coefficient(JOINT)}
             budgets = {fight_waves.WAVE: min(FIGHT_TOKEN_BUDGET, learner.config.token_budget)}
+        cleared = self._fresh_momentum(iteration)
         metrics = grpo.group_update(learner, waves, reference, clip=settings.clip, kl=kl, updates=updates,
                                     window_shards=settings.window_shards, shares=shares, on_update=told,
                                     accumulate=accumulate, budgets=budgets)
@@ -707,6 +729,7 @@ class Driver:
             wait_share=round(metrics["wait_seconds"] / max(metrics["duration_seconds"], 1e-9), 4),
             shapes=metrics["shapes"], clip=done["clip"], kl=done["kl"], phase_weights=done["phase_weights"], seen=seen,
             reference=str(anchored), reference_recorded=recorded, greedy_fights=summary.get("greedy_fights", False),
+            momentum_cleared=cleared,
             passes=[dict(kl=seen["kl"], clip_fraction=seen["clip_fraction"],
                                           ratio_mean=seen["ratio_mean"], loss=metrics["loss"])])
         if joint:
@@ -724,9 +747,13 @@ class Driver:
         return dict(found, seconds=round(time.monotonic() - began, 1), total_steps=self.values.steps)
 
     def price_fights(self, iteration):
+        """The round's fight groups' advantages; held at 0, every group kept, without the fight
+        decisions' gradient (`Settings.fight_gradient`)."""
+        pushed = self.settings.fight_gradient
         return fight_groups_advantages(fight_advantages(self.groups / f"round-{iteration}", self.prices,
-                                                        drop_uniform=DROP_UNIFORM,
-                                                        reward_to_go=self.settings.fight_reward_to_go))
+                                                        drop_uniform=DROP_UNIFORM and pushed,
+                                                        reward_to_go=self.settings.fight_reward_to_go and pushed,
+                                                        held=not pushed))
 
     def update_fights(self, iteration):
         """One pass over a fight round's groups by the clipped objective at the distributions they were
@@ -739,6 +766,7 @@ class Driver:
         wave, started = directory / fight_waves.WAVE, time.monotonic()
         told = lambda update: self.history.append_update(  # noqa: E731
             update, round=iteration, stage="fights", policy_version=learner.policy_version)
+        cleared = self._fresh_momentum(iteration)
         profile, learner.config = learner.config, replace(learner.config, token_budget=min(FIGHT_TOKEN_BUDGET,
                                                                                            learner.config.token_budget))
         try:
@@ -755,7 +783,8 @@ class Driver:
                       pass_updates=-(-batches_made // done["accumulate"]), decisions=done["decisions"],
                       unrun=metrics.get("unrun", 0), loss=metrics["loss"],
                       accuracy=metrics["accuracy"], entropy=metrics.get("entropy"), seen=done["seen"],
-                      grad_norm=metrics.get("grad_norm"), seconds=round(time.monotonic() - started, 1))
+                      grad_norm=metrics.get("grad_norm"), seconds=round(time.monotonic() - started, 1),
+                      momentum_cleared=cleared)
         self.fight_policy.mkdir(parents=True, exist_ok=True)
         self._save(iteration, result, wave, archived)
         return result

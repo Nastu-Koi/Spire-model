@@ -360,13 +360,17 @@ def wave_advantages(wave_segments, rows, prices, drop_uniform=False, to_go=None)
     return runs, stats
 
 
-def advantages(directory, prices, drop_uniform=False, processes=None, reward_to_go=False):
+def advantages(directory, prices, drop_uniform=False, processes=None, reward_to_go=False, held=False):
     """Compute and write the advantages of the fight groups of the round in `directory`,
     their returns at `prices` (`costs.Prices`, or anything with its `price(potion, fight)`),
     the uniform groups left out with `drop_uniform`, the decisions off the tree by their
     rewards to go with `reward_to_go` (their rounds and potions decoded from the wave's
-    shards, `wave_steps`; `wave_advantages`). Made anew every time, the prices being the
-    caller's. Returns the header."""
+    shards, `wave_steps`; `wave_advantages`). With `held` every decision of every group is
+    written with an advantage of 0: an update pushes none of them and its KL alone holds
+    them where they were drawn; the statistics are the groups' all the same. Made anew
+    every time, the prices being the caller's. Returns the header."""
+    if held and drop_uniform:
+        raise ValueError("Fight groups that are held are all kept: the uniform ones are frames to hold too")
     directory = Path(directory)
     summary = groups_summary(directory)
     if summary is None or not summary.get("fight_groups"):
@@ -383,4 +387,7 @@ def advantages(directory, prices, drop_uniform=False, processes=None, reward_to_
         identity["drop_uniform_groups"] = True
     if reward_to_go:
         identity["reward_to_go"] = True
+    if held:
+        identity["held"] = True
+        runs = {run: [(index, value, 0.0) for index, value, _ in entries] for run, entries in runs.items()}
     return write(directory / WAVE, dict(identity, stats=stats), runs)

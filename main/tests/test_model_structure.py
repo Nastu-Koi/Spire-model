@@ -16,7 +16,7 @@ from main.network.config import ModelConfig, TrainConfig
 from main.data.shards import samples
 from main.learn.loader import batches
 from main.network.model import PolicyNetwork
-from main.network.optim import _adamw_groups, _muon_parameter_ids
+from main.network.optim import _adamw_groups, _muon_parameter_ids, build_optimizer, clear_momentum
 from main.play.testing import demonstration
 from main.learn.trainer import Learner
 
@@ -152,6 +152,35 @@ def test_optimizer_groups_cover_the_structure():
     assert groups["head_no_decay"] == {"query_norm.weight", "key_norm.weight"}
     assert groups["head_decay"] == {"query.weight", "key.weight"}
     assert set(groups) == {"embedding_no_decay", "backbone_decay", "backbone_no_decay", "head_decay", "head_no_decay"}
+
+
+def test_cleared_momentum_no_longer_moves_the_muon_matrices():
+    """Muon steps at full size along its momentum whatever the gradient is: on a zero gradient the
+    buffers of earlier gradients still move the matrices, and cleared they do not. AdamW's
+    state stays."""
+    torch.manual_seed(0)
+    model = PolicyNetwork(ModelConfig.tiny())
+    optimizer = build_optimizer(model, TrainConfig(weight_decay=0.0))
+    matrices = [p for group in optimizer.muon.param_groups for p in group["params"]]
+
+    def moved(gradient):
+        for parameter in model.parameters():
+            parameter.grad = gradient(parameter)
+        before = [p.detach().clone() for p in matrices]
+        optimizer.step()
+        return max(float((p.detach() - b).abs().max()) for p, b in zip(matrices, before))
+
+    assert moved(torch.randn_like) > 0
+    assert moved(torch.zeros_like) > 0
+    first_moments = {key: state["exp_avg"].clone() for key, state in optimizer.adamw.state.items()}
+    assert clear_momentum(optimizer) == len(matrices) > 0
+    assert moved(torch.zeros_like) == 0
+    assert all(float(first_moments[key].abs().max()) > 0 for key in first_moments)
+    for key, state in optimizer.adamw.state.items():
+        # One more step on a zero gradient decays AdamW's first moment by β1 and nothing else.
+        torch.testing.assert_close(state["exp_avg"], first_moments[key] * 0.9)
+    # Plain AdamW has no such buffers.
+    assert clear_momentum(build_optimizer(model, TrainConfig(optimizer="adamw"))) == 0
 
 
 def test_200m_configuration_meets_its_budget():

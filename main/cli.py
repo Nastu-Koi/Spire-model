@@ -63,6 +63,9 @@ def parser():
                         "fights, one update of both; --outside-rounds and --fight-rounds do not apply")
     x.add_argument("--fight-kl", type=float,
                    help="The fight decisions' KL coefficient; by default --kl in a joint round, 0 in a fight round")
+    x.add_argument("--no-fight-gradient", action="store_true",
+                   help="With --joint: the fight decisions are not pushed by their advantages, only held at the "
+                        "distributions they were drawn from by their KL (--fight-kl)")
     x.add_argument("--archive-every", type=int, default=5, help="A joint round's archive stays every this many rounds")
     x.add_argument("--value-vocabulary", help="A checkpoint whose vocabulary and sizes the value network reads in")
     x.add_argument("--value-config", help="The value network's training profile; --config without it")
