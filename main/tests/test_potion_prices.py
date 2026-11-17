@@ -103,3 +103,33 @@ def test_a_table_loads_by_its_path_and_the_fights_cost_says_which_it_was(tmp_pat
     assert describe_prices(costs.ByEnemies(costs.FIXED))["prices"]["tiers"] == [7.0, 9.0, 11.0]
     with pytest.raises(ValueError, match="kind of prices"):
         from_json(dict(kind="growing"))
+
+
+def test_mlp_snapshot_preserves_prices_and_fixed_special_cases(tmp_path):
+    import torch
+    from main.learn.potion_model import PotionMLP,MLPPrices,PriceVersions
+    model=PotionMLP(['POTION.FIRE_POTION'])
+    prices=MLPPrices(model,{'POTION.FIRE_POTION':10},1,{})
+    restored=from_json(json.loads(json.dumps(prices.to_json())))
+    assert restored.price('POTION.FIRE_POTION',fight())==pytest.approx(prices.price('POTION.FIRE_POTION',fight()))
+    assert 4.9-1e-8<=restored.price('POTION.FIRE_POTION',fight())<=9.1+1e-8
+    assert restored.price('POTION.FIRE_POTION',fight(act=3,kind='boss'))==1
+    assert restored.price('POTION.POTION_SHAPED_ROCK',fight())==0
+    assert PriceVersions(tmp_path).snapshot(0) is costs.FIXED
+
+
+def test_incremental_fit_is_seed_split_and_idempotent(tmp_path):
+    from main.learn.potion_model import PriceVersions,MLPPrices
+    rows=[dict(seed=f'fit-{i}',potion='POTION.FIRE_POTION',features=features(state(),'Defect',9),target=1.,policy_digest='policy-a') for i in range(16)]
+    versions=PriceVersions(tmp_path)
+    result=versions.refresh(rows,round_number=20,policy_digest='policy-a',epochs=1)
+    assert result['accepted'] and result['train']==12 and result['held']==4
+    again=PriceVersions(tmp_path)
+    assert again.version==1
+    assert again.refresh(rows,round_number=20,policy_digest='policy-a',epochs=1)==result
+    rows2=[dict(row,policy_digest='policy-b') for row in rows]
+    result2=again.refresh(rows2,round_number=40,policy_digest='policy-b',epochs=1)
+    assert result2['accepted'] and again.version==2
+    assert (tmp_path/'version-0001'/'prices.json').exists()
+    assert again.refresh([],round_number=60,policy_digest='policy-b')['accepted'] is False
+    assert PriceVersions(tmp_path).version==2

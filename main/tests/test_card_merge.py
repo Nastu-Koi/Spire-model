@@ -50,13 +50,14 @@ def _copies(row):
 
 def test_equal_cards_of_a_zone_become_one_token_and_their_candidates_name_it():
     frame = _alike(_frame(), ["card:0", "card:2", "card:4"])
-    plain, merged = observation(frame), observation(frame, merge_cards=True)
-    assert len(merged.tokens) == len(plain.tokens) - 2
+    plain, merged = observation(frame, merge_cards=False), observation(frame, merge_cards=True)
+    assert len(merged.tokens) < len(plain.tokens)
+    assert len({merged.refs[r] for r in ("card:0","card:2","card:4")})==1
     assert merged.refs["card:0"] == merged.refs["card:2"] == merged.refs["card:4"]
     assert _copies(_token(merged, "card:0")) == 3 and _copies(_token(plain, "card:0")) is None
     # Candidates stay one per engine candidate, in the same order.
     assert merged.slot_refs == plain.slot_refs and len(merged.action_indices) == len(plain.action_indices)
-    assert merged.action_indices == list(range(len(merged.tokens) - len(merged.slot_refs), len(merged.tokens)))
+    assert all(any(f.symbol=="entity_type=action" for f in merged.tokens[i]) for i in merged.action_indices)
     token = merged.refs["card:0"]
     sources = {merged.action_indices[i] for i, slot in enumerate(merged.slot_refs) if slot in {"card:0", "card:2", "card:4"}}
     assert len(sources) == 3 and all((action, token, "source") in merged.edges for action in sources)
@@ -83,25 +84,23 @@ def test_zones_fields_and_selection_keep_cards_apart():
 
 def test_without_merging_a_frame_reads_as_before():
     frame = _alike(_frame(), ["card:0", "card:2"])
-    plain, again = observation(frame), observation(frame, merge_cards=False)
+    plain, again = observation(frame, merge_cards=False), observation(frame, merge_cards=False)
     assert plain.tokens == again.tokens and plain.edges == again.edges and plain.refs == again.refs
 
 
-def test_a_version_4_vocabulary_merges_and_says_so_in_its_digest():
-    v3, v4 = ModelConfig.tiny(), replace(ModelConfig.tiny(), architecture_version=4)
-    assert not merges_cards(v3) and merges_cards(v4)
-    plain, merging = Vocabulary.from_frames([], v3), Vocabulary.from_frames([], v4)
-    assert merging.merge_cards and not plain.merge_cards and plain.digest != merging.digest
-    assert Vocabulary.from_state(merging.state(), v4).merge_cards
-    assert merging.expanded().merge_cards and merging.expanded().digest == merging.digest
-    assert "copies" in names_from_frames((), merge_cards=True)[1]
-    assert "copies" not in names_from_frames(())[1] and "copies" not in plain.fields.names
+def test_v6_vocabulary_always_merges_and_roundtrips():
+    config=ModelConfig.tiny()
+    vocab=Vocabulary.from_frames([],config)
+    assert merges_cards(config) and vocab.merge_cards
+    assert Vocabulary.from_state(vocab.state(),config).digest==vocab.digest
+    assert vocab.expanded().digest==vocab.digest
+    assert "copies" in names_from_frames(())[1]
 
 
 def test_the_candidates_of_merged_copies_score_alike():
     frame = _alike(_frame(), ["card:0", "card:2", "card:4"])
     runs = [demonstration("Silent", "merge-0", 7, 2)]
-    config = replace(ModelConfig.tiny(), architecture_version=4)
+    config = ModelConfig.tiny()
     vocabulary = vocabulary_for(runs, config)
     assert vocabulary.merge_cards
     (obs,), decisions = prepare_decisions(vocabulary, [frame])

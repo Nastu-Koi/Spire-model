@@ -4,6 +4,7 @@ entity cached by content (`entity_fields`) with a digest of that content (`row_d
 and rows packed into tensors (`field_tensors`)."""
 
 import math
+from functools import lru_cache
 from dataclasses import dataclass
 
 from main.env.protocol import ProtocolError
@@ -71,7 +72,9 @@ def fields_of(value, prefix=""):
                 )
             )
     elif isinstance(value, list):
-        for item in (
+        for (
+            item
+        ) in (
             value
         ):  # Unordered repeated fields retain multiplicity, no index embedding.
             fields.extend(
@@ -109,7 +112,9 @@ def content_digest(rows):
     """A 64-bit digest of what the network reads of rows of fields: their names, symbols
     and numbers. Python's own hash, so digests compare within one process (and the
     processes it forks) only."""
-    return hash(tuple(tuple((f.name, f.symbol, tuple(f.number)) for f in row) for row in rows))
+    return hash(
+        tuple(tuple((f.name, f.symbol, tuple(f.number)) for f in row) for row in rows)
+    )
 
 
 def row_digest(row):
@@ -143,6 +148,63 @@ def entity_fields(entity):
     return rows
 
 
+NUMBER_WIDTH = 8
+
+STABLE_FIELDS = frozenset(
+    {
+        "entity_type",
+        "content_id",
+        "character",
+        "card_type",
+        "rarity",
+        "target_type",
+        "rule_kind",
+        "component_kind",
+    }
+)
+COUNT_FIELDS = frozenset(
+    {
+        "cost",
+        "base_cost",
+        "energy",
+        "hits",
+        "stacks",
+        "count",
+        "copies",
+        "charges",
+        "remaining",
+        "quantity",
+        "slot",
+        "position",
+        "summary_count",
+    }
+)
+
+
+def attributes(field):
+    return _attributes(field.name, field.number)
+
+
+@lru_cache(maxsize=32768)
+def _attributes(path, number):
+    name = path.rsplit(".", 1)[-1]
+    family = (
+        2
+        if "probability" in name or "ratio" in name
+        else 1 if name in COUNT_FIELDS else 0
+    )
+    return (
+        *number,
+        float(name in STABLE_FIELDS),
+        float(family),
+        float(name == "entity_type"),
+        number[0] if name == "summary_count" and number[1] else 0.0,
+    )
+
+
+NUMBER_WIDTH = 8
+
+
 def field_tensors(rows, vocabulary, width=None):
     """Pack field rows into (symbol ids, field-name ids, numbers, mask) on the CPU,
     padded to `width` (the longest row's, unless told)."""
@@ -155,13 +217,13 @@ def field_tensors(rows, vocabulary, width=None):
         pad = width - len(row)
         raw_ids.append([symbol(f.symbol) for f in row] + [0] * pad)
         raw_kinds.append([name(f.name) for f in row] + [0] * pad)
-        raw_nums.append([f.number for f in row] + [(0,) * 4] * pad)
+        raw_nums.append([attributes(f) for f in row] + [(0,) * NUMBER_WIDTH] * pad)
         raw_mask.append([True] * len(row) + [False] * pad)
     n = len(rows)
     return (
         torch.tensor(raw_ids, dtype=torch.long).reshape(n, width),
         torch.tensor(raw_kinds, dtype=torch.long).reshape(n, width),
-        torch.tensor(raw_nums, dtype=torch.float32).reshape(n, width, 4),
+        torch.tensor(raw_nums, dtype=torch.float32).reshape(n, width, NUMBER_WIDTH),
         torch.tensor(raw_mask, dtype=torch.bool).reshape(n, width),
     )
 

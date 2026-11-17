@@ -56,10 +56,10 @@ def test_a_decision_of_a_small_group_of_the_buffer_weighs_no_more_than_the_cap()
 
     # A phase met twice in a round would give each of its decisions a sixth of the buffer's weight.
     counts = {group("Ironclad", "map"): 1000, group("Ironclad", "shop"): 500, group("Silent", "bundle_select"): 2}
-    plain = streams.buffer_weights(counts, cap=0)
+    plain = streams.buffer_weights(counts, cap=0, phase_weights="group")
     assert plain == group_weights(counts) and plain[group("Silent", "bundle_select")] == pytest.approx(1 / 6)
     even = 1 / 1502
-    weights = streams.buffer_weights(counts)
+    weights = streams.buffer_weights(counts, phase_weights="group")
     assert weights[group("Silent", "bundle_select")] == pytest.approx(streams.WEIGHT_CAP * even)
     # What it leaves of its share is the other groups', equally.
     left = 1 - 2 * streams.WEIGHT_CAP * even
@@ -68,18 +68,18 @@ def test_a_decision_of_a_small_group_of_the_buffer_weighs_no_more_than_the_cap()
     assert sum(weights[key] * count for key, count in counts.items()) == pytest.approx(1.0)
     # Groups that can carry their share at the cap keep the plain rule.
     even_groups = {group("Ironclad", "map"): 300, group("Silent", "map"): 100, group("Defect", "shop"): 50}
-    assert streams.buffer_weights(even_groups) == group_weights(even_groups)
+    assert streams.buffer_weights(even_groups, phase_weights="group") == group_weights(even_groups)
     # The share a capped group gives up may bring the next smallest over the cap in turn.
     counts = {group("Ironclad", "map"): 1000, group("Ironclad", "event"): 40, group("Silent", "bundle_select"): 2}
     limit = streams.WEIGHT_CAP / 1042
     assert group_weights(counts)[group("Ironclad", "event")] < limit
-    weights = streams.buffer_weights(counts)
+    weights = streams.buffer_weights(counts, phase_weights="group")
     assert weights[group("Ironclad", "event")] == weights[group("Silent", "bundle_select")] == pytest.approx(limit)
     assert weights[group("Ironclad", "map")] == pytest.approx((1 - 42 * limit) / 1000) and weights[group("Ironclad", "map")] < limit
     assert sum(weights[key] * count for key, count in counts.items()) == pytest.approx(1.0)
-    assert streams.buffer_weights(counts, cap=1.0) == {key: pytest.approx(1 / 1042) for key in counts}
+    assert streams.buffer_weights(counts, cap=1.0, phase_weights="group") == {key: pytest.approx(1 / 1042) for key in counts}
     with pytest.raises(ValueError):
-        streams.buffer_weights(counts, cap=0.5)
+        streams.buffer_weights(counts, cap=0.5, phase_weights="group")
     # Even phase weights: every decision alike, the cap beside the point; an empty group has no weight.
     even = streams.buffer_weights({**counts, group("Defect", "shop"): 0}, phase_weights="even")
     assert even == {key: pytest.approx(1 / 1042) for key in counts}

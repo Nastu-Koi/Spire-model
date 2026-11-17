@@ -34,7 +34,9 @@ def relation_bias(table, edges, valid):
 BIAS_ELEMENTS = 1 << 26
 
 
-def relation_biases(tables, edges, valid, *, dtype=None, elements=BIAS_ELEMENTS, allowed=None, out=None):
+def relation_biases(
+    tables, edges, valid, *, dtype=None, elements=BIAS_ELEMENTS, allowed=None, out=None
+):
     """The biases of several layers' tables at once, equal in value to `relation_bias`
     of each: the tables are looked up side by side, so that a pass makes a few
     scatters and fills instead of one of each per layer. Returns a list, one
@@ -61,17 +63,34 @@ def relation_biases(tables, edges, valid, *, dtype=None, elements=BIAS_ELEMENTS,
         cells = (sequence * heads * tokens + query) * tokens + key
         planes = torch.arange(heads, device=edges.device) * tokens * tokens
     biases = []
-    excluded = ~valid[None, :, None, None, :] if allowed is None else ~allowed[None, :, None]
+    excluded = (
+        ~valid[None, :, None, None, :] if allowed is None else ~allowed[None, :, None]
+    )
     for start in range(0, len(tables), chunk):
-        part = tables[start:start + chunk]
-        weight = torch.cat([table.weight for table in part], dim=1) if len(part) > 1 else part[0].weight
+        part = tables[start : start + chunk]
+        weight = (
+            torch.cat([table.weight for table in part], dim=1)
+            if len(part) > 1
+            else part[0].weight
+        )
         if out is None:
-            bias = weight.new_zeros((len(part), sequences, heads, tokens, tokens), dtype=dtype or weight.dtype)
+            bias = weight.new_zeros(
+                (len(part), sequences, heads, tokens, tokens),
+                dtype=dtype or weight.dtype,
+            )
         else:
-            bias = out[start:start + len(part)].zero_()
+            bias = out[start : start + len(part)].zero_()
         if edges.numel():
-            layers = torch.arange(len(part), device=edges.device) * sequences * heads * tokens * tokens
-            targets = cells[:, None, None] + layers[None, :, None] + planes[None, None, :]
+            layers = (
+                torch.arange(len(part), device=edges.device)
+                * sequences
+                * heads
+                * tokens
+                * tokens
+            )
+            targets = (
+                cells[:, None, None] + layers[None, :, None] + planes[None, None, :]
+            )
             values = F.embedding(role, weight, padding_idx=0).to(bias.dtype)
             # In place into the fresh buffer: one pass over the dense bias fewer.
             bias.view(-1).index_add_(0, targets.reshape(-1), values.reshape(-1))
@@ -95,11 +114,15 @@ def flex_relation_biases(tables, edges, valid):
     does not need; a batch with more is refused (one wait for the device per pass: a
     device-side assert would leave the device unusable)."""
     sequences, tokens = valid.shape
-    relations = torch.zeros(sequences * tokens * tokens, dtype=torch.int32, device=valid.device)
+    relations = torch.zeros(
+        sequences * tokens * tokens, dtype=torch.int32, device=valid.device
+    )
     if edges.numel():
         sequence, query, key, role = edges.unbind(-1)
         cells = (sequence * tokens + query) * tokens + key
-        counts = torch.zeros_like(relations).index_add_(0, cells, torch.ones_like(cells, dtype=torch.int32))
+        counts = torch.zeros_like(relations).index_add_(
+            0, cells, torch.ones_like(cells, dtype=torch.int32)
+        )
         if int(counts.max()) > 1:
             raise ValueError("A pair of tokens holds more than one relation")
         del counts
@@ -110,7 +133,9 @@ def flex_relation_biases(tables, edges, valid):
     def key_valid(b, h, q_idx, kv_idx):
         return kv_idx < lengths[b]
 
-    block_mask = create_block_mask(key_valid, sequences, None, tokens, tokens, device=valid.device)
+    block_mask = create_block_mask(
+        key_valid, sequences, None, tokens, tokens, device=valid.device
+    )
     return [FlexBias(relations, table, block_mask) for table in tables]
 
 
@@ -186,10 +211,20 @@ class Attention(nn.Module):
         # A padded slot's q, k and v are zero, as the padded path's are (the norm of zero is
         # zero): its key is masked by the bias, its query's output never read.
         packed = torch.stack([q, k, v], 1).view(-1, 3 * width)
-        padded = packed.new_zeros((sequences * tokens, 3 * width)).index_copy(0, slots, packed)
-        q, k, v = padded.view(sequences, tokens, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+        padded = packed.new_zeros((sequences * tokens, 3 * width)).index_copy(
+            0, slots, packed
+        )
+        q, k, v = (
+            padded.view(sequences, tokens, 3, self.heads, self.head_dim)
+            .permute(2, 0, 3, 1, 4)
+            .unbind(0)
+        )
         out = self._attend(q, k, v, bias, x.device.type)
-        out = out.transpose(1, 2).reshape(sequences * tokens, width).index_select(0, slots)
+        out = (
+            out.transpose(1, 2)
+            .reshape(sequences * tokens, width)
+            .index_select(0, slots)
+        )
         return self.output(out)
 
     def _attend(self, q, k, v, bias, device_type):
@@ -199,7 +234,9 @@ class Attention(nn.Module):
             exact = torch.promote_types(q.dtype, torch.float32)
             with torch.autocast(device_type=device_type, enabled=False):
                 scores = (
-                    q.to(exact) @ k.to(exact).transpose(-1, -2) / math.sqrt(self.head_dim)
+                    q.to(exact)
+                    @ k.to(exact).transpose(-1, -2)
+                    / math.sqrt(self.head_dim)
                 )
                 return ((scores + bias.to(exact)).softmax(-1) @ v.to(exact)).to(v.dtype)
         return F.scaled_dot_product_attention(

@@ -341,6 +341,7 @@ class Sample:
     old_log_prob: float | None = None
     temperature: float | None = None
     advantage: float | None = None
+    fight: bool = False
     _lengths: tuple[tuple[int, int], ...] | None = field(
         default=None, repr=False, compare=False
     )
@@ -349,7 +350,8 @@ class Sample:
 def _sample(run, macro, weight, source, index):
     branches = sum(is_policy_frame(step["frame"]) for step in macro["steps"])
     return Sample(macro, run["character"], run["run_id"], weight, macro["phase"], branches,
-                  run.get("ascension"), source, index, macro.get("old_log_prob"), macro.get("temperature"))
+                  run.get("ascension"), source, index, macro.get("old_log_prob"), macro.get("temperature"),
+                  fight=macro.get("fight") is not None)
 
 
 def samples(runs, *, weights=None):
@@ -386,7 +388,7 @@ def sample_lengths(item, observe=None):
     for step in item.macro["steps"]:
         if is_policy_frame(step["frame"]):
             obs = observe(step["frame"])
-            lengths.append((len(obs.tokens), len(obs.slot_refs)))
+            lengths.append((obs.capacity_tokens, len(obs.slot_refs)))
     return tuple(lengths)
 
 

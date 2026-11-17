@@ -20,9 +20,15 @@ from main.play.rollout import precision_context
 def _by_source(sources):
     """{source: weighted mean loss, total weight, samples, weighted mean entropy} of what
     was accumulated."""
-    return {name: {"loss": loss / max(weight, 1e-12), "weight": weight, "samples": count,
-                   "entropy": entropy / max(weight, 1e-12)}
-            for name, (loss, weight, count, entropy) in sorted(sources.items())}
+    return {
+        name: {
+            "loss": loss / max(weight, 1e-12),
+            "weight": weight,
+            "samples": count,
+            "entropy": entropy / max(weight, 1e-12),
+        }
+        for name, (loss, weight, count, entropy) in sorted(sources.items())
+    }
 
 
 # What the global layers of a pass's microbatches computed over, by source (`_shape`).
@@ -34,7 +40,14 @@ def _shape(prepared):
     per pair), as they are and as padded to its length (`SHAPES`)."""
     lengths, pad = prepared.batch.lengths, prepared.batch.pad
     rows = len(lengths)
-    return 1, rows, int(lengths.sum()), rows * pad, int(lengths.square().sum()), rows * pad * pad
+    return (
+        1,
+        rows,
+        int(lengths.sum()),
+        rows * pad,
+        int(lengths.square().sum()),
+        rows * pad * pad,
+    )
 
 
 def _steps(logicals, accumulate):
@@ -63,7 +76,9 @@ class _Readback:
     On the CPU they are simply kept."""
 
     def __init__(self, rows, accuracy, norm, tally, **info):
-        parts = [rows.flatten(), accuracy.flatten(), norm.reshape(1)] + ([tally.flatten()] if tally is not None else [])
+        parts = [rows.flatten(), accuracy.flatten(), norm.reshape(1)] + (
+            [tally.flatten()] if tally is not None else []
+        )
         packed = torch.cat([part.detach().double() for part in parts])
         self.sizes = [part.numel() for part in parts]
         self.width = rows.shape[1] if rows.dim() == 2 else 2
@@ -100,7 +115,9 @@ class Learner:
     microbatches change nothing of the update.
     """
 
-    def __init__(self, model, vocabulary, config=None, *, policy_version=0, decay_updates=0):
+    def __init__(
+        self, model, vocabulary, config=None, *, policy_version=0, decay_updates=0
+    ):
         from accelerate import Accelerator
 
         self.config = config or TrainConfig()
@@ -115,29 +132,50 @@ class Learner:
             )
         self.model, self.vocabulary = model, vocabulary
         self.optimizer = build_optimizer(model, self.config)
+        self.value_optimizer = torch.optim.AdamW(
+            model.value_head.parameters(), lr=2e-4, weight_decay=0.01
+        )
+        model.value_optimizer = self.value_optimizer
+        self.value_steps = 0
         # Explicit logical-batch boundaries prevent a short/variable microbatch from
         # receiving a different statistical weight. No automatic loss division.
         self.optimizer = self.accelerator.prepare(self.optimizer)
         cfg = self.config
         self.scheduler = BootstrapSchedule(
-            self.optimizer.optimizer, cfg.bootstrap_warmup_updates, decay_updates,
-            table_final_ratio=(cfg.embedding_lr_final / cfg.embedding_lr
-                               if cfg.embedding_lr_final is not None else 1.0),
+            self.optimizer.optimizer,
+            cfg.bootstrap_warmup_updates,
+            decay_updates,
+            table_final_ratio=(
+                cfg.embedding_lr_final / cfg.embedding_lr
+                if cfg.embedding_lr_final is not None
+                else 1.0
+            ),
             table_decay_updates=cfg.embedding_decay_updates,
         )
         self.policy_version, self.updates = policy_version, 0
         self.checkpoint_metadata = {}  # what the checkpoint it came from recorded
 
     @classmethod
-    def load(cls, checkpoint, device, *, weights_only=False, training=None, decay_updates=0, inference=False,
-             rates=None):
+    def load(
+        cls,
+        checkpoint,
+        device,
+        *,
+        weights_only=False,
+        training=None,
+        decay_updates=0,
+        inference=False,
+        rates=None,
+    ):
         """A checkpoint's policy with its training state, as (learner, manifest).
         `inference` loads it to play only: nothing is resumed, so a checkpoint whose
         training has ended, a finished decay among them, is accepted. `weights_only`
         starts a new run from its weights. `rates` (`LearningRates`) are the rates the
         run trains at instead of the checkpoint's; the optimizer's state and the
         schedule's progress go on."""
-        model, vocab, manifest = load_model(checkpoint, device, allow_legacy_encoding=weights_only)
+        model, vocab, manifest = load_model(
+            checkpoint, device, allow_legacy_encoding=weights_only
+        )
         progress = manifest.get("progress", {})
         saved_training = TrainConfig(**manifest["training"])
         if not weights_only and training is not None:
@@ -146,26 +184,50 @@ class Learner:
             training = saved_training.with_sampling(training, rates=rates is not None)
         if rates is not None:
             training = (training or saved_training).with_rates(rates)
-        learner = cls(model, vocab, training or saved_training,
-                      policy_version=0 if weights_only else progress.get("policy_version", 0),
-                      decay_updates=decay_updates)
+        learner = cls(
+            model,
+            vocab,
+            training or saved_training,
+            policy_version=0 if weights_only else progress.get("policy_version", 0),
+            decay_updates=decay_updates,
+        )
         if weights_only:
             learner.checkpoint_metadata = {
                 "training_seeds": progress.get("training_seeds", []),
+                "validation_seeds": progress.get("validation_seeds", []),
                 "initialization": "weights-only",
                 "source_checkpoint": str(Path(checkpoint).resolve()),
                 "source_updates": progress.get("updates", 0),
+                "value_gate": progress.get("value_gate"),
             }
             return learner, manifest
         if inference:
             learner.updates = progress.get("updates", 0)
         else:
             if "optimizer" not in manifest:
-                raise ValueError("Checkpoint has no optimizer state; load it with weights_only=True to start a new run from its weights")
-            progress = restore_training(checkpoint, learner.optimizer, learner.scheduler)
+                raise ValueError(
+                    "Checkpoint has no optimizer state; load it with weights_only=True to start a new run from its weights"
+                )
+            progress = restore_training(
+                checkpoint, learner.optimizer, learner.scheduler
+            )
             learner.updates = progress.get("updates", 0)
+        runtime = torch.load(
+            Path(checkpoint) / "runtime.pt", map_location=device, weights_only=True
+        )
+        auxiliary = runtime.get("auxiliary", {})
+        if not inference:
+            if "value_optimizer" not in auxiliary:
+                raise ValueError(
+                    "Strict resume requires detached value optimizer state"
+                )
+            learner.value_optimizer.load_state_dict(auxiliary["value_optimizer"])
+            learner.value_steps = auxiliary.get("value_steps", 0)
+            learner.model.value_steps = learner.value_steps
         learner.checkpoint_metadata = {
-            k: v for k, v in manifest["progress"].items() if k not in {"policy_version", "updates"}
+            k: v
+            for k, v in manifest["progress"].items()
+            if k not in {"policy_version", "updates"}
         }
         return learner, manifest
 
@@ -178,6 +240,10 @@ class Learner:
             set(self.checkpoint_metadata.get("training_seeds", []))
             | set(metadata.get("training_seeds", []))
         )
+        metadata["validation_seeds"] = sorted(
+            set(self.checkpoint_metadata.get("validation_seeds", []))
+            | set(metadata.get("validation_seeds", []))
+        )
         save_checkpoint(
             path,
             self.model,
@@ -186,6 +252,10 @@ class Learner:
             self.scheduler,
             overwrite=Path(path).name == "current",
             training=self.config,
+            auxiliary=dict(
+                value_optimizer=self.value_optimizer.state_dict(),
+                value_steps=getattr(self.model, "value_steps", self.value_steps),
+            ),
             progress={
                 **metadata,
                 "reward_version": MilestoneLedger().version,
@@ -205,18 +275,26 @@ class Learner:
         the negative log-likelihood a pass without an objective learns."""
         # Autocast ends here: the caller runs outside it.
         with precision_context(self.model, self.config.precision):
-            return self.model.replay(prepared.to(self.model.device), with_accuracy=with_accuracy)
+            return self.model.replay(
+                prepared.to(self.model.device), with_accuracy=with_accuracy
+            )
 
-    def _optimize(self, logicals, *, total, on_update=None, objective=None, accumulate=1):
+    def _optimize(
+        self, logicals, *, total, on_update=None, objective=None, accumulate=1
+    ):
         if type(accumulate) is not int or accumulate < 1:
             raise ValueError("A step accumulates at least one logical batch")
         try:
-            return self._optimize_batches(logicals, total, on_update, objective, accumulate)
+            return self._optimize_batches(
+                logicals, total, on_update, objective, accumulate
+            )
         finally:
             if hasattr(logicals, "close"):
                 logicals.close()
 
-    def _optimize_batches(self, logicals, total, on_update, objective=None, accumulate=1):
+    def _optimize_batches(
+        self, logicals, total, on_update, objective=None, accumulate=1
+    ):
         """One pass over logical batches as the loader yields them: an update for every
         `accumulate` of them, their gradients summed, ending early once the schedule's
         decay is spent. `total` is the macro count of the whole data set: the scale of
@@ -244,8 +322,14 @@ class Learner:
         unrun = 0  # samples of the batches left unpacked (`loader.pack`): no loss, no gradient
         grad_norms = []
         gradient_clipped = 0
-        update_stats = defaultdict(lambda: {"samples": 0, "delta_l2_sum": 0.0,
-                                            "relative_sum": 0.0, "relative_max": 0.0})
+        update_stats = defaultdict(
+            lambda: {
+                "samples": 0,
+                "delta_l2_sum": 0.0,
+                "relative_sum": 0.0,
+                "relative_max": 0.0,
+            }
+        )
         # Weighted loss, weight, samples and weighted entropy of every source: what a report of mixed
         # sources tells apart. The update itself sums by weight alone.
         sources = defaultdict(lambda: [0.0, 0.0, 0, 0.0])
@@ -277,7 +361,10 @@ class Learner:
                     total_metrics[key] += value * w
                     batch_metrics[key] += value * w
                 weights += w
-                for entry in (batch_sources[item.source or "unknown"], sources[item.source or "unknown"]):
+                for entry in (
+                    batch_sources[item.source or "unknown"],
+                    sources[item.source or "unknown"],
+                ):
                     entry[0] += loss * w
                     entry[1] += w
                     entry[2] += 1
@@ -285,17 +372,29 @@ class Learner:
             accuracy_correct += correct
             accuracy_decisions += decisions
             if on_update:
-                on_update({
-                    **{key: value / max(batch_weight, 1e-12) for key, value in batch_metrics.items()},
-                    **(objective.means(tally, step.samples) if tallies else {}),
-                    "accuracy": correct / decisions if decisions else None,
-                    "accuracy_correct": correct, "accuracy_decisions": decisions,
-                    "updates": step.updates, "samples": len(step.items), "weight": batch_weight,
-                    "last_grad_norm": norm, "gradient_clip_fraction": float(norm > cfg.max_grad_norm),
-                    "learning_rates": step.rates, "parameter_updates": step.changes,
-                    "loss_scale": loss_scale, "sources": _by_source(batch_sources),
-                    "duration_seconds": step.duration, "wait_seconds": step.waited,
-                })
+                on_update(
+                    {
+                        **{
+                            key: value / max(batch_weight, 1e-12)
+                            for key, value in batch_metrics.items()
+                        },
+                        **(objective.means(tally, step.samples) if tallies else {}),
+                        "accuracy": correct / decisions if decisions else None,
+                        "accuracy_correct": correct,
+                        "accuracy_decisions": decisions,
+                        "updates": step.updates,
+                        "samples": len(step.items),
+                        "weight": batch_weight,
+                        "last_grad_norm": norm,
+                        "gradient_clip_fraction": float(norm > cfg.max_grad_norm),
+                        "learning_rates": step.rates,
+                        "parameter_updates": step.changes,
+                        "loss_scale": loss_scale,
+                        "sources": _by_source(batch_sources),
+                        "duration_seconds": step.duration,
+                        "wait_seconds": step.waited,
+                    }
+                )
 
         logicals = _steps(logicals, accumulate)
         update_started = time.monotonic()
@@ -323,7 +422,9 @@ class Learner:
                 for index, value in enumerate(_shape(prepared)):
                     shape[index] += value
                 if objective is None:
-                    log_prob, entropy, accuracy = self._replay(prepared, with_accuracy=True)
+                    log_prob, entropy, accuracy = self._replay(
+                        prepared, with_accuracy=True
+                    )
                     loss = -log_prob
                 else:
                     loss, entropy, accuracy = objective(self, prepared, micro)
@@ -341,7 +442,9 @@ class Learner:
             if not logical_rows:
                 # Every sample of the step was left unrun: its gradient is zero, and the
                 # optimizer steps on it as it would have.
-                for parameter in self.model.parameters():
+                for parameter in (
+                    p for group in self.optimizer.param_groups for p in group["params"]
+                ):
                     if parameter.requires_grad:
                         parameter.grad = torch.zeros_like(parameter)
                 device = self.model.device
@@ -352,38 +455,75 @@ class Learner:
             while pending:
                 finish(pending.pop(0))
             norm = self.accelerator.clip_grad_norm_(
-                self.model.parameters(), cfg.max_grad_norm
+                (p for group in self.optimizer.param_groups for p in group["params"]),
+                cfg.max_grad_norm,
             )
             self.scheduler.prepare()
             last_rates = {g["name"]: g["lr"] for g in self.optimizer.param_groups}
             snapshots = []
             if self.updates % cfg.update_stats_every == 0:
-                snapshots = [(group["name"], [(p, p.detach().clone()) for p in group["params"]
-                                              if p.grad is not None])
-                             for group in self.optimizer.param_groups]
+                snapshots = [
+                    (
+                        group["name"],
+                        [
+                            (p, p.detach().clone())
+                            for p in group["params"]
+                            if p.grad is not None
+                        ],
+                    )
+                    for group in self.optimizer.param_groups
+                ]
             self.optimizer.step()
             parameter_changes = {}
             for name, pairs in snapshots:
                 if not pairs:
                     continue
-                delta = torch.stack([(p.detach() - before).float().square().sum() for p, before in pairs]).sum().sqrt()
-                reference = torch.stack([before.float().square().sum() for _, before in pairs]).sum().sqrt()
+                delta = (
+                    torch.stack(
+                        [
+                            (p.detach() - before).float().square().sum()
+                            for p, before in pairs
+                        ]
+                    )
+                    .sum()
+                    .sqrt()
+                )
+                reference = (
+                    torch.stack([before.float().square().sum() for _, before in pairs])
+                    .sum()
+                    .sqrt()
+                )
                 relative = float(delta / reference.clamp_min(1e-12))
                 entry = update_stats[name]
                 entry["samples"] += 1
                 entry["delta_l2_sum"] += float(delta)
                 entry["relative_sum"] += relative
                 entry["relative_max"] = max(entry["relative_max"], relative)
-                parameter_changes[name] = {"delta_l2": float(delta), "relative_l2": relative}
+                parameter_changes[name] = {
+                    "delta_l2": float(delta),
+                    "relative_l2": relative,
+                }
             self.scheduler.step()
             self.updates += 1
             tally, tallied = objective.flush() if tallies else (None, 0)
-            duration = time.monotonic() - update_started  # waiting for the batch included
+            duration = (
+                time.monotonic() - update_started
+            )  # waiting for the batch included
             waited_seconds += waited
             duration_seconds += duration
-            step = _Readback(torch.cat(logical_rows), torch.stack(logical_accuracy).sum(0), norm, tally,
-                             items=logical_items, samples=tallied, updates=self.updates, rates=last_rates,
-                             changes=parameter_changes, duration=duration, waited=waited)
+            step = _Readback(
+                torch.cat(logical_rows),
+                torch.stack(logical_accuracy).sum(0),
+                norm,
+                tally,
+                items=logical_items,
+                samples=tallied,
+                updates=self.updates,
+                rates=last_rates,
+                changes=parameter_changes,
+                duration=duration,
+                waited=waited,
+            )
             pending.append(step)
             update_started = time.monotonic()
         while pending:
@@ -401,26 +541,42 @@ class Learner:
         total_metrics["duration_seconds"] = duration_seconds
         total_metrics["loss_scale"] = loss_scale
         total_metrics["sources"] = _by_source(sources)
-        total_metrics["shapes"] = {name: dict(zip(SHAPES, values)) for name, values in sorted(shapes.items())}
+        total_metrics["shapes"] = {
+            name: dict(zip(SHAPES, values)) for name, values in sorted(shapes.items())
+        }
         total_metrics["learning_rates"] = last_rates
-        total_metrics["gradient_clip_fraction"] = gradient_clipped / max(len(grad_norms), 1)
+        total_metrics["gradient_clip_fraction"] = gradient_clipped / max(
+            len(grad_norms), 1
+        )
         if grad_norms:
             norms = torch.tensor(grad_norms)
-            total_metrics["grad_norm"] = {"mean": float(norms.mean()), "max": max(grad_norms),
-                                         "p50": float(norms.quantile(.5)), "p95": float(norms.quantile(.95))}
+            total_metrics["grad_norm"] = {
+                "mean": float(norms.mean()),
+                "max": max(grad_norms),
+                "p50": float(norms.quantile(0.5)),
+                "p95": float(norms.quantile(0.95)),
+            }
         total_metrics["parameter_updates"] = {
-            name: {"samples": s["samples"], "mean_delta_l2": s["delta_l2_sum"] / s["samples"],
-                   "mean_relative_l2": s["relative_sum"] / s["samples"],
-                   "max_relative_l2": s["relative_max"]}
+            name: {
+                "samples": s["samples"],
+                "mean_delta_l2": s["delta_l2_sum"] / s["samples"],
+                "mean_relative_l2": s["relative_sum"] / s["samples"],
+                "max_relative_l2": s["relative_max"],
+            }
             for name, s in update_stats.items()
         }
         total_metrics.update(
-            accuracy=accuracy_correct / accuracy_decisions if accuracy_decisions else None,
-            accuracy_correct=accuracy_correct, accuracy_decisions=accuracy_decisions,
+            accuracy=(
+                accuracy_correct / accuracy_decisions if accuracy_decisions else None
+            ),
+            accuracy_correct=accuracy_correct,
+            accuracy_decisions=accuracy_decisions,
         )
         if self.scheduler.decay_updates:
-            total_metrics["decay"] = {"updates": self.scheduler.decay_updates,
-                                      "completed": self.scheduler.decayed_updates}
+            total_metrics["decay"] = {
+                "updates": self.scheduler.decay_updates,
+                "completed": self.scheduler.decayed_updates,
+            }
         return dict(total_metrics)
 
     def fit(self, logicals, *, total, on_update=None, objective=None, accumulate=1):
@@ -436,7 +592,12 @@ class Learner:
         macro-action of a microbatch (`main/learn/grpo.py`)."""
         if self.scheduler.exhausted:
             raise ValueError("The decay has finished; this checkpoint is final")
-        metrics = self._optimize(logicals, total=total, on_update=on_update, objective=objective,
-                                 accumulate=accumulate)
+        metrics = self._optimize(
+            logicals,
+            total=total,
+            on_update=on_update,
+            objective=objective,
+            accumulate=accumulate,
+        )
         self.policy_version += 1
         return metrics

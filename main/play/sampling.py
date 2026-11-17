@@ -72,7 +72,7 @@ class _Waiting:
     def __init__(self, connection, send, vocabulary, runner, sent):
         self.connection, self.send = connection, send
         self.vocabulary, self.runner = vocabulary, runner
-        self._observe = partial(_observe, merge_cards=vocabulary.merge_cards)
+        self._observe = partial(_observe, **vocabulary.reading)
         # What this process has sent the collecting process's encoder tables this round.
         self.sent = sent
         self.requests = queue.Queue()
@@ -149,10 +149,10 @@ class _Waiting:
         laps("answering")
 
 
-def _observe(frame, merge_cards=False):
+def _observe(frame, merge_cards=True, monster_behavior=True, complex_threshold=32, complex_summaries=4):
     # The frames a policy is asked about are `clean_frame`'s (`RolloutRunner.run`).
     with clock.timed("observation"):
-        return observation(frame, cleaned=True, merge_cards=merge_cards)
+        return observation(frame, cleaned=True, merge_cards=merge_cards, monster_behavior=monster_behavior, complex_threshold=complex_threshold, complex_summaries=complex_summaries)
 
 
 def _without_frames(run):

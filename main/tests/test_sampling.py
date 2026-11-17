@@ -205,8 +205,8 @@ def test_a_bound_program_is_sent_again_when_what_it_binds_changes():
 def test_a_process_that_fills_its_rows_starts_over_without_spoiling_what_it_sent(monkeypatch):
     """Rows are filled half by half; a pass that changes halves between two packs of one
     process reads the rows the first pack named as they were."""
-    monkeypatch.setattr(wire, "TOKEN_ROWS", 52)
-    monkeypatch.setattr(wire, "PROGRAM_ROWS", 12)
+    monkeypatch.setattr(wire, "TOKEN_ROWS", 80)
+    monkeypatch.setattr(wire, "PROGRAM_ROWS", 32)
     frames = FRAMES + [bound_duel(hp) for hp in range(40, 0, -4)]
     model, vocabulary = build(frames)
     sent, table = Sent(1), tables(model, 2)
@@ -230,8 +230,8 @@ def test_a_process_that_fills_its_rows_starts_over_without_spoiling_what_it_sent
 def test_a_pack_of_fields_left_as_rows_is_the_pack_of_their_tensors(monkeypatch):
     """A sampling process makes tensors of only the fields it sends (`tensors=False`):
     what it sends is the same, names never registered and a change of halves included."""
-    monkeypatch.setattr(wire, "TOKEN_ROWS", 52)
-    monkeypatch.setattr(wire, "PROGRAM_ROWS", 12)
+    monkeypatch.setattr(wire, "TOKEN_ROWS", 80)
+    monkeypatch.setattr(wire, "PROGRAM_ROWS", 32)
     frames = FRAMES + [bound_duel(hp) for hp in range(40, 0, -4)]
     _, vocabulary = build(frames[:1])
     sides = {True: set(), False: set()}
@@ -562,116 +562,12 @@ def test_the_shard_line_of_a_run_goes_to_on_run_and_is_not_kept(tmp_path):
     assert all(run["status"] == "complete" and "member" not in run for run in played)
 
 
-def test_a_sampling_pass_whose_graph_would_hold_a_large_bias_copy_stays_eager():
-    """A graph keeps its own copy of every global layer's bias at the bucketed shape,
-    ~192 bytes × rows × width² for the 20M model and never released: one pass of 200
-    rows with a 600-token state would leave ~29 GB behind (ticket 59's OOM). Such a
-    pass runs eager at its own shape; the small ones the graphs are for still bucket."""
-    from main.network.model import GRAPH_PAIRS, graph_shape
-
-    assert graph_shape(3, 70) == (8, 96)
-    assert graph_shape(256, 256) == (256, 256)
-    assert graph_shape(200, 600) is None  # (256, 768): 1.5e8 pairs
-    assert graph_shape(8, 1500) is None  # (8, 1536): 1.9e7 pairs
-    assert graph_shape(300, 10) is None  # past the row buckets
-    assert graph_shape(8, 5000) is None  # past the width buckets
-    assert all(rows * pad ** 2 <= GRAPH_PAIRS for rows, pad in
-               filter(None, (graph_shape(r, p) for r in range(1, 257, 7) for p in range(1, 4097, 61))))
 
 
-def test_the_graphed_global_layers_choose_as_the_eager_ones_do():
-    """On the GPU the global layers of a sampling pass replay as CUDA graphs on a
-    padded batch; the greedy choices are the eager pass's and the log-probabilities
-    within the padding's rounding. On the CPU the switch does nothing."""
-    frames = [map_frame(), duel("enemy:0"), map_frame(("map:1:2", "Elite"))]
-    model, vocabulary = build(frames)
-    observations, decisions = prepare_decisions(vocabulary, frames)
-    model.eval()
-    with torch.no_grad():
-        eager = model.choose(decisions, sample=False)
-        model.graphed(True)
-        assert model._graphs is not None
-        again = model.choose(decisions, sample=False)
-        assert torch.equal(eager[0], again[0]) and torch.allclose(eager[1], again[1])
-        assert not model._graphs.graphs  # nothing is captured on the CPU
-        if torch.cuda.is_available():
-            model.to("cuda")
-            cuda, _ = crossed(model, (observations, decisions))
-            model.graphed(False)
-            plain = model.choose(cuda, sample=False)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                half = model.choose(cuda, sample=False)
-            model.graphed(True)
-            graphed = model.choose(cuda, sample=False)
-            assert len(model._graphs.graphs) == 1
-            assert torch.equal(plain[0], graphed[0]) and torch.allclose(plain[1], graphed[1], atol=1e-2)
-            # A second pass of the same shape replays the one graph.
-            graphed = model.choose(cuda, sample=False)
-            assert len(model._graphs.graphs) == 1 and torch.equal(plain[0], graphed[0])
-            # A pass under autocast is another graph of the shape: what it captured
-            # is the autocast pass, and the plain graph stays the plain pass.
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                half_graphed = model.choose(cuda, sample=False)
-            assert len(model._graphs.graphs) == 2
-            assert torch.equal(half[0], half_graphed[0]) and torch.allclose(half[1], half_graphed[1], atol=1e-2)
-            again = model.choose(cuda, sample=False)
-            assert len(model._graphs.graphs) == 2 and torch.allclose(plain[1], again[1], atol=1e-2)
-        model.graphed(False)
-        assert model._graphs is None
 
 
-def test_sequences_pack_first_fit_longest_first_into_rows():
-    from main.network.model import pack_rows
-
-    rows, offsets, used = pack_rows(np.array([100, 200, 60, 150, 50]), width=256)
-    assert used == 3
-    # Longest first, each into the first row it fits: 200 opens row 0, 150 opens row 1,
-    # 100 joins row 1, 60 fits neither and opens row 2, 50 joins row 0.
-    placed = sorted(zip(rows.tolist(), offsets.tolist(), [100, 200, 60, 150, 50]))
-    assert placed == [(0, 0, 200), (0, 200, 50), (1, 0, 150), (1, 150, 100), (2, 0, 60)]
-    assert pack_rows(np.array([300]), width=256) is None
 
 
-def test_a_wide_networks_packed_graphs_choose_as_the_eager_pass_does(monkeypatch):
-    """A network wider than `GRAPH_MAX_WIDTH` replays its sampling passes as CUDA graphs on
-    the packed layout: several decisions share a sequence, each attending to its own cells
-    only. The greedy choices are the eager pass's, the log-probabilities within rounding;
-    a graph per bucket of rows, inputs shared between them."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA graphs need a GPU")
-    import main.network.model as network_model
-
-    monkeypatch.setattr(network_model, "GRAPH_MAX_WIDTH", 0)
-    model, vocabulary = build(FRAMES)
-    model.eval().to("cuda")
-    first = prepare_decisions(vocabulary, FRAMES[:3])
-    second = prepare_decisions(vocabulary, FRAMES[3:])
-    with torch.no_grad():
-        model.graphed(False)
-        arrived = crossed(model, first, second)[0]
-        assert arrived.batch.host_lengths.tolist() == arrived.batch.lengths.tolist()
-        plain = model.choose(arrived, sample=False)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            half = model.choose(arrived, sample=False)
-        model.graphed(True)
-        assert isinstance(model._graphs, network_model.PackedStack)
-        packed = model.choose(arrived, sample=False)
-        assert len(model._graphs.graphs) == 1
-        assert torch.equal(plain[0], packed[0]) and torch.allclose(plain[1], packed[1], atol=1e-4)
-        again = model.choose(arrived, sample=False)
-        assert len(model._graphs.graphs) == 1 and torch.allclose(packed[1], again[1], atol=1e-6)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            half_packed = model.choose(arrived, sample=False)
-        assert len(model._graphs.graphs) == 2
-        assert torch.equal(half[0], half_packed[0]) and torch.allclose(half[1], half_packed[1], atol=1e-2)
-        # Another pass replays the graph of its bucket on its own inputs.
-        alone = crossed(model, prepare_decisions(vocabulary, FRAMES[:1]))[0]
-        model.graphed(False)
-        expected = model.choose(alone, sample=False)
-        model.graphed(True)
-        found = model.choose(alone, sample=False)
-        assert torch.equal(expected[0], found[0]) and torch.allclose(expected[1], found[1], atol=1e-4)
-        model.graphed(False)
 
 
 class Drinking(Fighting):

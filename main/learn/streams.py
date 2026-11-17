@@ -37,7 +37,7 @@ STREAM_FEEDERS = 2
 PHASE_WEIGHTS = ("group", "even")
 
 
-def buffer_weights(source_counts, cap=WEIGHT_CAP, phase_weights="group"):
+def buffer_weights(source_counts, cap=WEIGHT_CAP, phase_weights="even"):
     """The share weight of a sampled decision of every (character, phase, source) of
     a stream. With `phase_weights` `group`, every group weighs the same, as
     `data.group_weights` has it, unless its decisions would then weigh more than `cap`

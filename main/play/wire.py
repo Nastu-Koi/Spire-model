@@ -18,8 +18,15 @@ fields are those of the new tokens and programs, and whose rows say where every 
 import numpy as np
 import torch
 
-from main.encoding.batch import Fields, ProgramGroup, Rows, TableBatch, on_device, program_items
-from main.encoding.fields import row_digest
+from main.encoding.batch import (
+    Fields,
+    ProgramGroup,
+    Rows,
+    TableBatch,
+    on_device,
+    program_items,
+)
+from main.encoding.fields import row_digest, NUMBER_WIDTH
 from main.network.model import EncoderTables
 from main.network.policy import Decisions
 
@@ -32,12 +39,39 @@ GROUPED = (tuple(range(7)), tuple(range(7, BUCKETS)))
 # Integer fields of a pack, then those of each program group. A field of padded
 # rows travels as the length of every row and the cells its mask keeps. "rows", "ids"
 # and "kinds" are the fields of the pack's new tokens.
-GLOBAL = ("rows", "ids", "kinds", "lengths", "reference_targets", "reference_sources",
-          "reference_roles", "token_programs", "relation_observation", "relation_query",
-          "relation_key", "relation_role", "actions", "legal",
-          "token_rows", "new_token_rows")
-GROUP = ("rows", "ids", "kinds", "lengths", "edge_program", "edge_source", "edge_target",
-         "edge_relation", "binding_targets", "binding_sources", "binding_roles", "slots", "nodes")
+GLOBAL = (
+    "rows",
+    "ids",
+    "kinds",
+    "lengths",
+    "reference_targets",
+    "reference_sources",
+    "reference_roles",
+    "token_programs",
+    "relation_observation",
+    "relation_query",
+    "relation_key",
+    "relation_role",
+    "actions",
+    "legal",
+    "token_rows",
+    "new_token_rows",
+)
+GROUP = (
+    "rows",
+    "ids",
+    "kinds",
+    "lengths",
+    "edge_program",
+    "edge_source",
+    "edge_target",
+    "edge_relation",
+    "binding_targets",
+    "binding_sources",
+    "binding_roles",
+    "slots",
+    "nodes",
+)
 INTEGERS = len(GLOBAL) + BUCKETS * len(GROUP)
 NUMBERS = 1 + BUCKETS  # the numbers of the new tokens, then of each group's nodes
 # What a pack counts: the rows that the indices of later packs move by.
@@ -60,8 +94,11 @@ def _moves():
     """For every integer field, the count its values move by and how many times. Table
     rows (token rows, programs, a binding's entity) name the same row in every pack."""
     count, times = np.full(INTEGERS, -1), np.ones(INTEGERS, dtype=np.int64)
-    for name, moved in (("reference_targets", TOKENS), ("reference_sources", TOKENS),
-                        ("relation_observation", OBSERVATIONS)):
+    for name, moved in (
+        ("reference_targets", TOKENS),
+        ("reference_sources", TOKENS),
+        ("relation_observation", OBSERVATIONS),
+    ):
         count[GLOBAL.index(name)] = moved
     for bucket in range(BUCKETS):
         count[_group(bucket, "edge_program")] = GROUPS + bucket
@@ -94,7 +131,9 @@ class _Rows:
         if len(self.rows) + len(digests) > self.half:
             self.side, self.rows = 1 - self.side, {}
         start = self.first + self.side * self.half
-        rows, new = np.empty(len(digests), dtype=np.int64), np.zeros(len(digests), dtype=bool)
+        rows, new = np.empty(len(digests), dtype=np.int64), np.zeros(
+            len(digests), dtype=bool
+        )
         for index, digest in enumerate(digests):
             row = self.rows.get(digest)
             if row is None:
@@ -152,21 +191,40 @@ def pack(decisions, observations, sent):
     widths[0] = rows(0, 0, batch.tokens, new_tokens)
     # A bound program is told apart by the content of the entities it binds.
     items, _ = program_items(observations)
-    program_rows, new_programs = sent.programs.place([
-        effect.digest if not bindings else
-        hash((effect.digest, tuple((node, digests[source], role) for node, source, role in bindings)))
-        for effect, bindings in items])
+    program_rows, new_programs = sent.programs.place(
+        [
+            (
+                effect.digest
+                if not bindings
+                else hash(
+                    (
+                        effect.digest,
+                        tuple(
+                            (node, digests[source], role)
+                            for node, source, role in bindings
+                        ),
+                    )
+                )
+            )
+            for effect, bindings in items
+        ]
+    )
 
     relations = batch.relations.numpy()
     for name, values in (
-        ("lengths", batch.lengths), ("reference_targets", batch.reference_targets),
-        ("reference_sources", batch.reference_sources), ("reference_roles", batch.reference_roles),
-        ("actions", batch.actions), ("legal", decisions.masks),
+        ("lengths", batch.lengths),
+        ("reference_targets", batch.reference_targets),
+        ("reference_sources", batch.reference_sources),
+        ("reference_roles", batch.reference_roles),
+        ("actions", batch.actions),
+        ("legal", decisions.masks),
     ):
         integers[GLOBAL.index(name)] = values.numpy().ravel()
     for column, name in enumerate(GLOBAL[8:12]):
         integers[GLOBAL.index(name)] = relations[:, column]
-    integers[GLOBAL.index("token_programs")] = program_rows[batch.token_programs.numpy()]
+    integers[GLOBAL.index("token_programs")] = program_rows[
+        batch.token_programs.numpy()
+    ]
     integers[GLOBAL.index("token_rows")] = token_rows
     integers[GLOBAL.index("new_token_rows")] = token_rows[new_tokens]
     counts[[TOKENS, OBSERVATIONS]] = len(digests), len(batch.lengths)
@@ -181,7 +239,9 @@ def pack(decisions, observations, sent):
         # The group's new programs, numbered again among themselves.
         lengths = group.lengths.numpy()
         kept_nodes = keep[np.repeat(np.arange(len(slots)), lengths)]
-        widths[1 + bucket] = rows(_group(bucket, "rows"), 1 + bucket, group.fields, kept_nodes)
+        widths[1 + bucket] = rows(
+            _group(bucket, "rows"), 1 + bucket, group.fields, kept_nodes
+        )
         renumber = np.cumsum(keep) - 1
         edges = group.edges.numpy()
         edges = edges[keep[edges[:, 0]]]
@@ -191,26 +251,42 @@ def pack(decisions, observations, sent):
 
         def placed(values):
             # A place among the group's padded nodes: program and node.
-            return renumber[values // group.length] * group.length + values % group.length
+            return (
+                renumber[values // group.length] * group.length + values % group.length
+            )
 
         nodes = group.nodes.numpy()[kept_nodes]
         integers[_group(bucket, "nodes")] = placed(nodes)
         targets = group.binding_targets.numpy()
         bound = keep[targets // group.length]
         integers[_group(bucket, "binding_targets")] = placed(targets[bound])
-        integers[_group(bucket, "binding_sources")] = token_rows[group.binding_sources.numpy()[bound]]
+        integers[_group(bucket, "binding_sources")] = token_rows[
+            group.binding_sources.numpy()[bound]
+        ]
         integers[_group(bucket, "binding_roles")] = group.binding_roles.numpy()[bound]
         integers[_group(bucket, "lengths")] = lengths[keep]
         integers[_group(bucket, "slots")] = program_rows[slots[keep]]
         counts[GROUPS + bucket] = int(keep.sum())
-    widths[-2:] = batch.actions.shape[1], batch.pad
-    header = np.concatenate((
-        [len(field) for field in integers], [len(field) for field in numbers], counts, widths))
+    widths[-2:] = batch.actions.shape[1], max(
+        obs.capacity_tokens for obs in observations
+    )
+    header = np.concatenate(
+        (
+            [len(field) for field in integers],
+            [len(field) for field in numbers],
+            counts,
+            widths,
+        )
+    )
     if deferred:
         # Names met in the fields made here, which `collate` did not see.
         unregistered |= set(vocabulary.unregistered()) - before
-    return (header, np.concatenate(integers, dtype=np.int32, casting="unsafe"),
-            np.concatenate(numbers), sorted(unregistered))
+    return (
+        header,
+        np.concatenate(integers, dtype=np.int32, casting="unsafe"),
+        np.concatenate(numbers),
+        sorted(unregistered),
+    )
 
 
 def size(message):
@@ -231,19 +307,27 @@ def _joined(buffers, lengths, device, moves=None):
         shift = source - (np.cumsum(by_field) - by_field)
         repeats = on_device(by_field, device)
         index = torch.arange(len(buffer), device=device) + torch.repeat_interleave(
-            on_device(shift, device), repeats, output_size=len(buffer))
+            on_device(shift, device), repeats, output_size=len(buffer)
+        )
         buffer = buffer[index]
         if moves is not None:
             buffer = buffer.long() + torch.repeat_interleave(
-                on_device(np.ascontiguousarray(moves.T.ravel()), device), repeats, output_size=len(buffer))
+                on_device(np.ascontiguousarray(moves.T.ravel()), device),
+                repeats,
+                output_size=len(buffer),
+            )
     return (buffer.long() if moves is not None else buffer), bounds
 
 
 def _host_field(messages, headers, index):
     """One field of every message, read from the host buffers (what `unpack` sends up)."""
     starts = headers[:, :index].sum(1)
-    return np.concatenate([message[1][start:start + count]
-                           for message, start, count in zip(messages, starts, headers[:, index])]).astype(np.int64)
+    return np.concatenate(
+        [
+            message[1][start : start + count]
+            for message, start, count in zip(messages, starts, headers[:, index])
+        ]
+    ).astype(np.int64)
 
 
 def _mask(rows, width):
@@ -262,16 +346,19 @@ def unpack(messages, tables):
     order, and the names they met which the vocabulary never registered."""
     device = tables.tokens.device
     headers = np.stack([message[0] for message in messages])
-    counts = headers[:, INTEGERS + NUMBERS:][:, :COUNTS]
+    counts = headers[:, INTEGERS + NUMBERS :][:, :COUNTS]
     widths = headers[:, -WIDTHS:].max(0)
     starts = np.cumsum(counts, 0) - counts
     moves = np.where(MOVED_BY >= 0, starts[:, np.maximum(MOVED_BY, 0)] * MOVED_TIMES, 0)
-    integers, bounds = _joined([m[1] for m in messages], headers[:, :INTEGERS], device, moves)
+    integers, bounds = _joined(
+        [m[1] for m in messages], headers[:, :INTEGERS], device, moves
+    )
     numbers, number_bounds = _joined(
-        [m[2] for m in messages], headers[:, INTEGERS:INTEGERS + NUMBERS], device)
+        [m[2] for m in messages], headers[:, INTEGERS : INTEGERS + NUMBERS], device
+    )
 
     def field(index):
-        return integers[bounds[index]:bounds[index + 1]]
+        return integers[bounds[index] : bounds[index + 1]]
 
     tokens = _mask(field(0), int(widths[0]))
     groups = []
@@ -280,53 +367,81 @@ def unpack(messages, tables):
         if not present:
             continue
         length = 1 << present[-1]
-        first = np.cumsum([0] + [int(counts[:, GROUPS + bucket].sum()) for bucket in present])
+        first = np.cumsum(
+            [0] + [int(counts[:, GROUPS + bucket].sum()) for bucket in present]
+        )
 
         def together(name):
             return torch.cat([field(_group(bucket, name)) for bucket in present])
 
         # The fields of the real nodes, bucket after bucket; the padded layout they
         # stand in is told by `nodes`.
-        mask = _mask(together("rows"), int(max(widths[1 + bucket] for bucket in present)))
+        mask = _mask(
+            together("rows"), int(max(widths[1 + bucket] for bucket in present))
+        )
 
         def placed(name):
             # A place among the padded nodes: program and node, both move.
-            return torch.cat([
-                (value // (1 << bucket) + start) * length + value % (1 << bucket)
-                for bucket, start in zip(present, first)
-                for value in [field(_group(bucket, name))]
-            ])
-        groups.append(ProgramGroup(
-            Fields(
-                _padded(mask, together("ids")),
-                _padded(mask, together("kinds")),
-                _padded(mask, torch.cat([
-                    numbers[number_bounds[1 + bucket]:number_bounds[2 + bucket]] for bucket in present
-                ]), shape=(4,)),
-                mask,
-            ),
-            length,
-            together("lengths"),
-            torch.stack([
-                torch.cat([field(_group(bucket, "edge_program")) + start
-                           for bucket, start in zip(present, first)]),
-                *(together(name) for name in GROUP[5:8]),
-            ], dim=1),
-            placed("binding_targets"),
-            together("binding_sources"),
-            together("binding_roles"),
-            together("slots"),
-            placed("nodes"),
-        ))
+            return torch.cat(
+                [
+                    (value // (1 << bucket) + start) * length + value % (1 << bucket)
+                    for bucket, start in zip(present, first)
+                    for value in [field(_group(bucket, name))]
+                ]
+            )
+
+        groups.append(
+            ProgramGroup(
+                Fields(
+                    _padded(mask, together("ids")),
+                    _padded(mask, together("kinds")),
+                    _padded(
+                        mask,
+                        torch.cat(
+                            [
+                                numbers[
+                                    number_bounds[1 + bucket] : number_bounds[
+                                        2 + bucket
+                                    ]
+                                ]
+                                for bucket in present
+                            ]
+                        ),
+                        shape=(NUMBER_WIDTH,),
+                    ),
+                    mask,
+                ),
+                length,
+                together("lengths"),
+                torch.stack(
+                    [
+                        torch.cat(
+                            [
+                                field(_group(bucket, "edge_program")) + start
+                                for bucket, start in zip(present, first)
+                            ]
+                        ),
+                        *(together(name) for name in GROUP[5:8]),
+                    ],
+                    dim=1,
+                ),
+                placed("binding_targets"),
+                together("binding_sources"),
+                together("binding_roles"),
+                together("slots"),
+                placed("nodes"),
+            )
+        )
     # Every message padded its actions to a width of its own.
     slots = _mask(
         on_device(np.repeat(headers[:, -2], counts[:, OBSERVATIONS]), device),
-        int(widths[-2]))
+        int(widths[-2]),
+    )
     batch = TableBatch(
         Fields(
             _padded(tokens, field(1)),
             _padded(tokens, field(2)),
-            _padded(tokens, numbers[:number_bounds[1]], shape=(4,)),
+            _padded(tokens, numbers[: number_bounds[1]], shape=(NUMBER_WIDTH,)),
             tokens,
         ),
         field(GLOBAL.index("lengths")),
@@ -347,4 +462,5 @@ def unpack(messages, tables):
     )
     legal = _padded(slots, field(GLOBAL.index("legal")).bool())
     return Decisions(batch, legal), sorted(
-        {name for message in messages for name in message[3]})
+        {name for message in messages for name in message[3]}
+    )

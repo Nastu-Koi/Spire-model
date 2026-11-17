@@ -11,6 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import torch
+import numpy as np
 
 from main.encoding import rules
 from main.network.config import ModelConfig, TrainConfig
@@ -20,7 +21,6 @@ from main.encoding.vocabulary import Vocabulary
 from main.network.optim import TRAINING_VERSION
 from main.env.rewards import REWARD_VERSION
 from main.env.public_history import HISTORY_VERSION, require_history_version
-
 
 # Training runs keep their records under `runs/` and their checkpoints under
 # `checkpoints/`, both relative to the working directory (the repository root).
@@ -45,7 +45,9 @@ def archive_checkpoint(source, destination):
     """Publish an immutable epoch snapshot without duplicating its tensor files."""
     destination = Path(destination)
     if destination.exists():
-        raise FileExistsError("Epoch checkpoint already exists; use a new output directory")
+        raise FileExistsError(
+            "Epoch checkpoint already exists; use a new output directory"
+        )
     stage = destination.with_name(destination.name + ".staging-" + uuid.uuid4().hex)
     try:
         shutil.copytree(source, stage, copy_function=os.link)
@@ -65,7 +67,18 @@ def save_checkpoint(
     training=None,
     progress=None,
     overwrite=False,
+    auxiliary=None,
 ):
+    if auxiliary is None and optimizer is not None:
+        head_optimizer = getattr(model, "value_optimizer", None)
+        if head_optimizer is None:
+            head_optimizer = torch.optim.AdamW(
+                model.value_head.parameters(), lr=2e-4, weight_decay=0.01
+            )
+        auxiliary = dict(
+            value_optimizer=head_optimizer.state_dict(),
+            value_steps=getattr(model, "value_steps", 0),
+        )
     path = Path(path)
     if path.exists() and not overwrite:
         raise FileExistsError(
@@ -87,6 +100,10 @@ def save_checkpoint(
             "progress": {"reward_version": REWARD_VERSION, **(progress or {})},
             "torch_version": str(torch.__version__),
         }
+        if model.config.monster_behavior:
+            from main.encoding import behavior
+
+            manifest["monster_behavior_rules"] = behavior.digest()
         torch.save(model.state_dict(), stage / "weights.pt")
         manifest["weights"] = ["weights.pt"]
         if optimizer:
@@ -96,10 +113,16 @@ def save_checkpoint(
             {
                 "torch": torch.get_rng_state(),
                 "python": random.getstate(),
-                "cuda": torch.cuda.get_rng_state_all()
-                if torch.cuda.is_available()
-                else [],
+                "numpy": [
+                    np.random.get_state()[0],
+                    np.random.get_state()[1].tolist(),
+                    *np.random.get_state()[2:],
+                ],
+                "cuda": (
+                    torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
+                ),
                 "scheduler": scheduler.state_dict() if scheduler else None,
+                "auxiliary": auxiliary or {},
                 "training": asdict(training or TrainConfig()),
             },
             stage / "runtime.pt",
@@ -142,13 +165,25 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False):
     if manifest.get("format") != 1:
         raise ValueError("Unsupported checkpoint format")
     require_history_version(manifest.get("public_history_version"))
-    if manifest.get("encoding_version") != ENCODING_VERSION and not allow_legacy_encoding:
-        raise ValueError("Checkpoint input encoding changed; load it with weights_only=True to start a new run from its weights")
+    if (
+        manifest.get("encoding_version") != ENCODING_VERSION
+        and not allow_legacy_encoding
+    ):
+        raise ValueError(
+            "Checkpoint input encoding changed; load it with weights_only=True to start a new run from its weights"
+        )
     if manifest.get("rules") != rules.digest():
         raise ValueError("Checkpoint was trained with different rule text")
     if "ascension" not in manifest.get("training", {}):
-        raise ValueError("Checkpoint has no declared ascension; do not infer a new default")
+        raise ValueError(
+            "Checkpoint has no declared ascension; do not infer a new default"
+        )
     config = ModelConfig.from_dict(manifest["model"])
+    if config.monster_behavior:
+        from main.encoding import behavior
+
+        if manifest.get("monster_behavior_rules") != behavior.digest():
+            raise ValueError("Checkpoint monster behavior rules changed")
     # Allocate once on the destination without a second full CPU model.
     with torch.device("meta"):
         model = PolicyNetwork(config)
@@ -177,14 +212,22 @@ def restore_training(path, optimizer, scheduler=None):
     if manifest.get("format") != 1 or "optimizer" not in manifest:
         raise ValueError("Checkpoint has no optimizer state")
     if manifest.get("training_version") != TRAINING_VERSION:
-        raise ValueError("Checkpoint optimizer/loss version changed; load it with weights_only=True to start a new run from its weights")
+        raise ValueError(
+            "Checkpoint optimizer/loss version changed; load it with weights_only=True to start a new run from its weights"
+        )
     if manifest.get("encoding_version") != ENCODING_VERSION:
-        raise ValueError("Checkpoint input encoding changed; load it with weights_only=True to start a new run from its weights")
+        raise ValueError(
+            "Checkpoint input encoding changed; load it with weights_only=True to start a new run from its weights"
+        )
     require_history_version(manifest.get("public_history_version"))
     runtime = torch.load(path / "runtime.pt", map_location="cpu", weights_only=True)
     if runtime.get("training") != manifest["training"]:
-        raise ValueError("Checkpoint training configuration conflicts with saved runtime; load it with weights_only=True to start a new run from its weights")
-    restored = torch.load(path / manifest["optimizer"], map_location="cpu", weights_only=True)
+        raise ValueError(
+            "Checkpoint training configuration conflicts with saved runtime; load it with weights_only=True to start a new run from its weights"
+        )
+    restored = torch.load(
+        path / manifest["optimizer"], map_location="cpu", weights_only=True
+    )
     current = optimizer.param_groups
     hybrid = set(restored) == {"adamw", "muon"}
     adamw = restored["adamw"] if hybrid else restored
@@ -194,21 +237,30 @@ def restore_training(path, optimizer, scheduler=None):
     # settings; the rates are the run's own (`network.config.LearningRates`).
     keys = ("name", "weight_decay", "betas", "eps", "momentum", "ns_steps")
     if len(groups) != len(current) or any(
-        len(old["params"]) != len(new["params"]) or any(old.get(k) != new.get(k) for k in keys)
+        len(old["params"]) != len(new["params"])
+        or any(old.get(k) != new.get(k) for k in keys)
         for old, new in zip(groups, current)
     ):
-        raise ValueError("Optimizer configuration differs from checkpoint; load it with weights_only=True to start a new run from its weights")
+        raise ValueError(
+            "Optimizer configuration differs from checkpoint; load it with weights_only=True to start a new run from its weights"
+        )
     schedule = None
     if scheduler:
         # Validate the schedule before changing any optimizer or RNG state.
         if runtime["scheduler"] is None:
-            raise ValueError("Checkpoint has no schedule state; load it with weights_only=True to start a new run from its weights")
+            raise ValueError(
+                "Checkpoint has no schedule state; load it with weights_only=True to start a new run from its weights"
+            )
         schedule = dict(runtime["scheduler"])
         scheduler.check(schedule)
     # Delegate dtype/device restoration to the actual optimizer, including Muon.
     optimizer.load_state_dict(restored)
     torch.set_rng_state(runtime["torch"])
     random.setstate(runtime["python"])
+    if "numpy" not in runtime:
+        raise ValueError("Checkpoint lacks NumPy RNG state")
+    n = runtime["numpy"]
+    np.random.set_state((n[0], np.asarray(n[1], dtype=np.uint32), *n[2:]))
     if runtime["cuda"] and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(runtime["cuda"])
     if scheduler:

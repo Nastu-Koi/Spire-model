@@ -71,6 +71,13 @@ def logits(model, vocabulary, frames):
         return [out.logits for out in model.decode_batch(encoded, masks)]
 
 
+def rule_program(obs, ref):
+    owner=obs.refs[ref]
+    children=[i for i,j,role in obs.edges if j==owner and role=="owner" and
+              any(f.name=="rule_kind" for f in obs.tokens[i])]
+    return obs.effects[children[0]] if children else obs.effects[owner]
+
+
 def test_numbers_are_bound_to_their_fields():
     torch.manual_seed(0)
     encoder = PolicyNetwork(ModelConfig.tiny()).eval().encoder
@@ -108,8 +115,8 @@ def test_adjacent_large_numbers_stay_distinct():
 def test_map_keeps_the_current_node_and_its_frontier():
     obs = observation(map_frame())
     assert {ref for ref in obs.refs if ref.startswith("map:")} == {"map:0:0", "map:0:1", "map:1:1"}
-    assert len(obs.tokens) == 1 + 1 + 3 + 15 + 2  # global, player, map, unknown history, moves
-    sizes = {ref: len(obs.effects[index].nodes) for ref, index in obs.refs.items() if ref.startswith("map:")}
+    assert len(obs.tokens) == 1 + 1 + 3 + 15 + 2 + 2  # global, player, map, unknown history, moves
+    sizes = {ref: len(rule_program(obs, ref).nodes) for ref, index in obs.refs.items() if ref.startswith("map:")}
     # Each frontier node carries itself, its branch and the boss; the current node carries no map.
     assert sizes == {"map:0:0": 1, "map:0:1": 3, "map:1:1": 3}
     roles = {(i, j): role for i, j, role in obs.edges}
@@ -119,7 +126,7 @@ def test_map_keeps_the_current_node_and_its_frontier():
 
 def test_frontier_program_describes_the_reachable_map():
     obs = observation(map_frame())
-    program = obs.effects[obs.refs["map:1:1"]]
+    program = rule_program(obs, "map:1:1")
     contents = [next(f.symbol for f in row if f.name == "content_id") for row in program.nodes]
     assert contents[0] == "content_id=Elite" and sorted(contents[1:]) == ["content_id=Boss", "content_id=Treasure"]
     depths = sorted(next(f.number[0] for f in row if f.name == "depth") for row in program.nodes)
@@ -152,7 +159,7 @@ def test_the_boss_of_the_act_reaches_the_model():
     # Every branch ends at the boss, so every frontier node carries who it is.
     obs = observation(fysh)
     for ref in ("map:0:1", "map:1:1"):
-        symbols = {f.symbol for row in obs.effects[obs.refs[ref]].nodes for f in row}
+        symbols = {f.symbol for row in rule_program(obs, ref).nodes for f in row}
         assert "encounter=ENCOUNTER.SOUL_FYSH_BOSS" in symbols
     # The static catalog registers every encounter, also the ones no frame has shown yet.
     catalog = frame([{"entity_type": "encounter", "content_id": "ENCOUNTER." + name}
@@ -168,7 +175,7 @@ def test_a_map_node_an_action_refers_to_stays_an_entity():
     jump = map_frame()
     jump["legal"]["candidates"].append(action("move:map:2:1", "MOVE_TO_NODE", source=["map:2:1"]))
     obs = observation(jump)
-    assert "map:2:1" in obs.refs and len(obs.effects[obs.refs["map:2:1"]].nodes) == 3
+    assert "map:2:1" in obs.refs and len(rule_program(obs, "map:2:1").nodes) == 3
 
 
 def test_the_card_being_played_is_an_entity_of_its_zone():
@@ -243,7 +250,7 @@ def test_free_travel_reaches_every_node_of_the_next_floor():
     obs = observation(fly)
     assert {ref for ref in obs.refs if ref.startswith("map:")} == {"map:0:0", "map:0:1", "map:1:1", "map:2:1"}
     # From map:0:1 both rooms of the next floor are one move away, one of them only by flight.
-    program = obs.effects[obs.refs["map:0:1"]]
+    program = rule_program(obs, "map:0:1")
     contents = [next(f.symbol for f in row if f.name == "content_id") for row in program.nodes]
     assert sorted(contents[1:]) == ["content_id=Boss", "content_id=RestSite", "content_id=Treasure"]
     relation = {(i, j): role for i, j, role in program.edges}

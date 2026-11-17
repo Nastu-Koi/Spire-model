@@ -3,39 +3,38 @@ import math
 from dataclasses import asdict, astuple, dataclass, field, fields, replace
 from pathlib import Path
 
-
-# The network's structure: what the tensors of a checkpoint are. Version 3 normalizes
-# queries and keys in every attention layer and in the decision head, starts the
-# residual branches scaled by depth, keeps a relation-bias table per global layer,
-# lets the fields of an entity attend to each other, and uses RMSNorm and Linear
-# layers without biases throughout.
-ARCHITECTURE_VERSION = 3
-# Version 4 has the same tensors as version 3 and computes the same function: what it
-# changes is how training runs (the global layers' relation bias as flex attention, the
-# entity encoder recomputed in blocks of rows) and, with it, the encoding (ADR 0006).
-# Both are accepted, each checkpoint by the version it records.
-ARCHITECTURE_VERSIONS = (3, 4)
+ARCHITECTURE_VERSION = 6
+ARCHITECTURE_VERSIONS = (6,)
 
 
 @dataclass
 class ModelConfig:
     architecture_version: int = ARCHITECTURE_VERSION
-    hidden_size: int = 256
-    num_heads: int = 4
-    layers: int = 4
-    ffn_size: int = 704
-    local_size: int = 64
+    hidden_size: int = 288
+    num_heads: int = 6
+    layers: int = 16
+    ffn_size: int = 768
+    local_size: int = 192
     local_heads: int = 4
-    local_layers: int = 1
-    vocabulary_size: int = 16384
+    local_layers: int = 2
+    vocabulary_size: int = 8192
     field_size: int = 1024
     relation_size: int = 128
     backend: str = "sdpa"
     encoder_precision: str = "inherit"
     checkpoint_layers: bool = False
-    compile_blocks: bool = False
+    pre_layers: int = 4
+    reader_layers: int = 2
+    complex_summaries: int = 4
+    complex_threshold: int = 32
+
+    @property
+    def monster_behavior(self):
+        return True
 
     def __post_init__(self):
+        if not 0 <= self.pre_layers < self.layers or self.reader_layers < 1:
+            raise ValueError("Rule reader requires a nonempty posterior stack")
         if self.architecture_version not in ARCHITECTURE_VERSIONS:
             raise ValueError("Unsupported architecture version")
         if self.encoder_precision not in {"inherit", "fp32"}:
@@ -71,7 +70,8 @@ class ModelConfig:
         if values.get("architecture_version") not in ARCHITECTURE_VERSIONS:
             raise ValueError(
                 f"Checkpoint has architecture version {values.get('architecture_version')!r}; this "
-                f"network is version {' or '.join(map(str, ARCHITECTURE_VERSIONS))}. Start a new one with init")
+                f"network is version {' or '.join(map(str, ARCHITECTURE_VERSIONS))}. Start a new one with init"
+            )
         return cls(**values)
 
     @classmethod
@@ -84,6 +84,7 @@ class ModelConfig:
             local_size=32,
             local_heads=4,
             local_layers=1,
+            pre_layers=1,
             vocabulary_size=4096,
             backend="reference",
         )
@@ -93,11 +94,24 @@ class ModelConfig:
 # profile may set them anew (`TrainConfig.with_sampling`). The capacity settings change only how
 # a logical batch is split and packed, never its samples or their weights (`shards.microbatches`).
 SAMPLING_SETTINGS = ("combat_temperature", "other_temperature")
-CAPACITY_SETTINGS = ("token_buckets", "action_buckets", "token_budget", "pair_budget", "microbatch_size",
-                     "loader_workers", "loader_feeders")
+CAPACITY_SETTINGS = (
+    "token_buckets",
+    "action_buckets",
+    "token_budget",
+    "pair_budget",
+    "microbatch_size",
+    "loader_workers",
+    "loader_feeders",
+)
 # The settings a learning-rate file sets (`TrainConfig.with_rates`): a run given one does
 # not take them from its profile.
-RATE_SETTINGS = ("muon_lr", "backbone_lr", "embedding_lr", "embedding_lr_final", "head_lr")
+RATE_SETTINGS = (
+    "muon_lr",
+    "backbone_lr",
+    "embedding_lr",
+    "embedding_lr_final",
+    "head_lr",
+)
 
 
 @dataclass(frozen=True)
@@ -115,7 +129,10 @@ class LearningRates:
     head: float
 
     def __post_init__(self):
-        if not all(isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0 for rate in astuple(self)):
+        if not all(
+            isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0
+            for rate in astuple(self)
+        ):
             raise ValueError("Every learning rate is a positive number")
 
     @classmethod
@@ -124,35 +141,44 @@ class LearningRates:
         values = json.loads(Path(path).read_text())
         names = {item.name for item in fields(cls)}
         if not isinstance(values, dict) or set(values) != names:
-            raise ValueError(f"A learning-rate file names exactly {', '.join(sorted(names))}")
+            raise ValueError(
+                f"A learning-rate file names exactly {', '.join(sorted(names))}"
+            )
         return cls(**values)
 
     @classmethod
     def of(cls, training):
         """The rates a training configuration runs at."""
-        return cls(muon=training.muon_lr, backbone=training.backbone_lr,
-                   embedding=training.embedding_lr if training.embedding_lr_final is None
-                   else training.embedding_lr_final, head=training.head_lr)
+        return cls(
+            muon=training.muon_lr,
+            backbone=training.backbone_lr,
+            embedding=(
+                training.embedding_lr
+                if training.embedding_lr_final is None
+                else training.embedding_lr_final
+            ),
+            head=training.head_lr,
+        )
 
 
 @dataclass
 class TrainConfig:
     optimizer: str = "muon_adamw"
-    muon_lr: float = 0.001
+    muon_lr: float = 1e-4
     muon_momentum: float = 0.95
     muon_ns_steps: int = 5
-    backbone_lr: float = 1e-5
-    embedding_lr: float = 1e-5
+    backbone_lr: float = 1e-6
+    embedding_lr: float = 1e-4
     # The lookup tables fall geometrically to `embedding_lr_final` over the first
     # `embedding_decay_updates` BC updates (none: constant), then hold.
     embedding_lr_final: float | None = None
     embedding_decay_updates: int = 0
-    head_lr: float = 3e-5
-    bootstrap_warmup_updates: int = 200
+    head_lr: float = 3e-6
+    bootstrap_warmup_updates: int = 0
     update_stats_every: int = 100
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
-    logical_batch_size: int = 512
+    logical_batch_size: int = 1024
     microbatch_size: int = 32
     # A sampled run draws every decision from the scores divided by a temperature:
     # inside a fight (what the engine's encounter events bound, a selection made in one
@@ -161,7 +187,7 @@ class TrainConfig:
     # checkpoint. The most likely action, which evaluation takes, is the same at every
     # temperature; demonstrations are learned at 1.
     combat_temperature: float = 0.3
-    other_temperature: float = 0.5
+    other_temperature: float = 0.7
     precision: str = "bf16"
     token_buckets: list[int] = field(
         default_factory=lambda: [64, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096]
@@ -177,7 +203,7 @@ class TrainConfig:
     loader_feeders: int = 4
     # Difficulty of the runs the policy plays itself: rollouts and evaluation.
     # Demonstrations keep their own; the player entity carries it into the model.
-    ascension: int = 0
+    ascension: int = 9
 
     @classmethod
     def from_profile(cls, path):
@@ -195,9 +221,19 @@ class TrainConfig:
         if self.embedding_lr_final is None:
             tables = dict(embedding_lr=rates.embedding)
         else:
-            tables = dict(embedding_lr=rates.embedding * self.embedding_lr / self.embedding_lr_final,
-                          embedding_lr_final=rates.embedding)
-        return replace(self, muon_lr=rates.muon, backbone_lr=rates.backbone, head_lr=rates.head, **tables)
+            tables = dict(
+                embedding_lr=rates.embedding
+                * self.embedding_lr
+                / self.embedding_lr_final,
+                embedding_lr_final=rates.embedding,
+            )
+        return replace(
+            self,
+            muon_lr=rates.muon,
+            backbone_lr=rates.backbone,
+            head_lr=rates.head,
+            **tables,
+        )
 
     def with_sampling(self, profile, rates=False):
         """This configuration with the sampling and capacity settings of `profile`, which must
@@ -206,14 +242,25 @@ class TrainConfig:
         are not compared; this configuration's stay, for `with_rates` to replace."""
         free = SAMPLING_SETTINGS + CAPACITY_SETTINGS + (RATE_SETTINGS if rates else ())
         differing = sorted(
-            name for name, value in asdict(self).items()
-            if name not in free and getattr(profile, name) != value)
+            name
+            for name, value in asdict(self).items()
+            if name not in free and getattr(profile, name) != value
+        )
         if differing:
             raise ValueError(
-                "Strict resume can change " + ("sampling and learning-rate" if rates else "sampling")
+                "Strict resume can change "
+                + ("sampling and learning-rate" if rates else "sampling")
                 + " settings only; the profile also differs from the checkpoint in "
-                + ", ".join(differing) + "; load it with weights_only=True to start a new run from its weights")
-        return replace(self, **{name: getattr(profile, name) for name in SAMPLING_SETTINGS + CAPACITY_SETTINGS})
+                + ", ".join(differing)
+                + "; load it with weights_only=True to start a new run from its weights"
+            )
+        return replace(
+            self,
+            **{
+                name: getattr(profile, name)
+                for name in SAMPLING_SETTINGS + CAPACITY_SETTINGS
+            },
+        )
 
     def __post_init__(self):
         if self.optimizer not in {"muon_adamw", "adamw"}:
@@ -233,15 +280,31 @@ class TrainConfig:
             raise ValueError("Loader workers must be a non-negative integer")
         if type(self.loader_feeders) is not int or self.loader_feeders < 1:
             raise ValueError("Loader feeders must be a positive integer")
-        if (type(self.bootstrap_warmup_updates) is not int or self.bootstrap_warmup_updates < 0
-                or type(self.update_stats_every) is not int or self.update_stats_every < 1):
-            raise ValueError("Warmup updates must be nonnegative and update stats interval positive")
-        if type(self.embedding_decay_updates) is not int or self.embedding_decay_updates < 0:
+        if (
+            type(self.bootstrap_warmup_updates) is not int
+            or self.bootstrap_warmup_updates < 0
+            or type(self.update_stats_every) is not int
+            or self.update_stats_every < 1
+        ):
+            raise ValueError(
+                "Warmup updates must be nonnegative and update stats interval positive"
+            )
+        if (
+            type(self.embedding_decay_updates) is not int
+            or self.embedding_decay_updates < 0
+        ):
             raise ValueError("Embedding decay updates must be a non-negative integer")
         if (self.embedding_lr_final is None) != (self.embedding_decay_updates == 0):
-            raise ValueError("Set embedding_lr_final and embedding_decay_updates together")
-        if self.embedding_lr_final is not None and not 0 < self.embedding_lr_final <= self.embedding_lr:
-            raise ValueError("The final embedding rate must be positive and at most the peak rate")
+            raise ValueError(
+                "Set embedding_lr_final and embedding_decay_updates together"
+            )
+        if (
+            self.embedding_lr_final is not None
+            and not 0 < self.embedding_lr_final <= self.embedding_lr
+        ):
+            raise ValueError(
+                "The final embedding rate must be positive and at most the peak rate"
+            )
         if type(self.ascension) is not int or not 0 <= self.ascension <= 10:
             raise ValueError("Ascension must be an integer from 0 to 10")
         if self.precision not in {"no", "bf16"}:
@@ -267,4 +330,3 @@ class TrainConfig:
             for bins in (self.token_buckets, self.action_buckets)
         ):
             raise ValueError("Capacity buckets must be sorted unique positive sizes")
-

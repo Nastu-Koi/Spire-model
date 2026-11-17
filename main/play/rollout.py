@@ -15,13 +15,20 @@ from main.network.policy import SessionPolicy
 from main.data.index import COMPRESSION
 from main.env.clock import timed
 from main.env.control import CONTROL_VERSION, environment_action, is_policy_frame
-from main.env.protocol import CHARACTERS, SCHEMA, ProtocolError, execution_command, fingerprint, segment_key, validate_frame
+from main.env.protocol import (
+    CHARACTERS,
+    SCHEMA,
+    ProtocolError,
+    execution_command,
+    fingerprint,
+    segment_key,
+    validate_frame,
+)
 from main.encoding.frames import clean_frame
 from main.env.rewards import MilestoneLedger
 from main.env.public_history import require_history_version
 from main.env.saves import FightTracker, continue_save
 from main.play.fights import FightLog
-
 
 # The precisions a run may be played at: bf16 autocasts the global layers, fp32 (or
 # a profile's `no`) runs them as they are. The entity encoder and the head are FP32 either way.
@@ -55,7 +62,9 @@ def policy_digest(model):
     digest = hashlib.sha256()
     for name, tensor in sorted(model.state_dict().items()):
         digest.update(name.encode())
-        digest.update(tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        digest.update(
+            tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+        )
     return digest.hexdigest()
 
 
@@ -68,8 +77,11 @@ def stand(frame):
     act, floor = hero.get("act"), hero.get("floor")
     if type(act) is not int or type(floor) is not int:
         return None, None, None
-    rows = [e["floor"] for e in entities
-            if e.get("entity_type") == "map_node" and type(e.get("floor")) is int]
+    rows = [
+        e["floor"]
+        for e in entities
+        if e.get("entity_type") == "map_node" and type(e.get("floor")) is int
+    ]
     return act, floor, max(rows) + 1 if rows else None
 
 
@@ -128,24 +140,44 @@ def packed_line(run, on_policy=None):
             continue
         # One frame built at a time, as `control.policy_macros` reads them.
         first = _unpack(macro["steps"][0]["frame"]) if macro["steps"] else None
-        if macro["steps"] and (is_policy_frame(first) or any(is_policy_frame(_unpack(step["frame"]))
-                                                             for step in macro["steps"][1:])):
+        if macro["steps"] and (
+            is_policy_frame(first)
+            or any(
+                is_policy_frame(_unpack(step["frame"])) for step in macro["steps"][1:]
+            )
+        ):
             phases[macro["phase"]] += 1
             if on_policy is not None:
                 on_policy(index, macro, first)
-        macros.append(dict(macro, steps=[dict(step, frame=stand_in(step["frame"])) for step in macro["steps"]]))
+        macros.append(
+            dict(
+                macro,
+                steps=[
+                    dict(step, frame=stand_in(step["frame"])) for step in macro["steps"]
+                ],
+            )
+        )
     skeleton = dict(run, macros=macros)
     if "environment_actions" in run:
-        skeleton["environment_actions"] = [dict(action, frame=stand_in(action["frame"]))
-                                           for action in run["environment_actions"]]
-    pieces = _FRAME.split(json.dumps(skeleton, ensure_ascii=False, allow_nan=False) + "\n")
+        skeleton["environment_actions"] = [
+            dict(action, frame=stand_in(action["frame"]))
+            for action in run["environment_actions"]
+        ]
+    pieces = _FRAME.split(
+        json.dumps(skeleton, ensure_ascii=False, allow_nan=False) + "\n"
+    )
     if [int(number) for number in pieces[1::2]] != list(range(len(frames))):
         raise ValueError("A run's text holds a frame's stand-in of its own")
     compressor = zlib.compressobj(COMPRESSION, zlib.DEFLATED, 31)  # a gzip member
     line = []
     for position, piece in enumerate(pieces):
-        line.append(compressor.compress(
-            zlib.decompress(frames[int(piece)]) if position % 2 else piece.encode("utf-8")))
+        line.append(
+            compressor.compress(
+                zlib.decompress(frames[int(piece)])
+                if position % 2
+                else piece.encode("utf-8")
+            )
+        )
     line.append(compressor.flush())
     return b"".join(line), dict(phases)
 
@@ -180,9 +212,17 @@ class RolloutRunner:
     ):
         if max_steps < 1 or max_fight_steps < 1 or timeout <= 0:
             raise ValueError("Rollout limits must be positive")
-        temperatures = {"combat": 1.0, "other": 1.0} if temperatures is None else dict(temperatures)
-        if set(temperatures) != {"combat", "other"} or not all(t > 0 for t in temperatures.values()):
-            raise ValueError("The sampling temperatures must be positive, one for fights and one for the rest")
+        temperatures = (
+            {"combat": 1.0, "other": 1.0}
+            if temperatures is None
+            else dict(temperatures)
+        )
+        if set(temperatures) != {"combat", "other"} or not all(
+            t > 0 for t in temperatures.values()
+        ):
+            raise ValueError(
+                "The sampling temperatures must be positive, one for fights and one for the rest"
+            )
         if type(greedy_fights) is not bool:
             raise ValueError("Greedy fights are on or off")
         if type(ascension) is not int or not 0 <= ascension <= 10:
@@ -234,10 +274,26 @@ class RolloutRunner:
         inside = fight is not None or frame["public"]["phase"] == "combat"
         return self.temperatures["combat" if inside else "other"]
 
-    def run(self, engine, character, seed, *, sample=True, journal=None,
-            combat_frames=True, resume=None, until_act=None, until_fight_end=False,
-            run_id=None, group=None, ascension=None, packed=False, fight_entries=False, entry_saves=True,
-            _policy=None):
+    def run(
+        self,
+        engine,
+        character,
+        seed,
+        *,
+        sample=True,
+        journal=None,
+        combat_frames=True,
+        resume=None,
+        until_act=None,
+        until_fight_end=False,
+        run_id=None,
+        group=None,
+        ascension=None,
+        packed=False,
+        fight_entries=False,
+        entry_saves=True,
+        _policy=None,
+    ):
         """Play one run, or a segment of one.
 
         With `resume` (a save a segment stopped at, as `save` below) the run goes on
@@ -272,9 +328,13 @@ class RolloutRunner:
         if character not in CHARACTERS:
             raise ValueError("Unknown character")
         if until_fight_end and (resume is None or resume.get("at") != "fight"):
-            raise ValueError("A segment plays to its fight's end from the fight's entry save")
+            raise ValueError(
+                "A segment plays to its fight's end from the fight's entry save"
+            )
         if until_fight_end and until_act is not None:
-            raise ValueError("A segment stops at its fight's end or at an act, one of them")
+            raise ValueError(
+                "A segment stops at its fight's end or at an act, one of them"
+            )
         ascension = self.ascension if ascension is None else ascension
         if type(ascension) is not int or not 0 <= ascension <= 10:
             raise ValueError("Ascension must be an integer from 0 to 10")
@@ -315,9 +375,12 @@ class RolloutRunner:
         policy = _policy or SessionPolicy(
             self.model, self.vocabulary, version=self.version
         )
+
         # A policy handed in draws its choices where the network runs; either is told
         # the temperature of each decision here, where the fight it belongs to is known.
         def choose(frame, fight, *, sample):
+            if hasattr(policy, "set_fight"):
+                policy.set_fight(fight is not None)
             temperature = self.temperature_for(frame, sample, fight)
             if temperature is None:
                 # A fight's decision with greedy fights: the most likely action, as a
@@ -329,7 +392,11 @@ class RolloutRunner:
         waiting_since = None
         fights, stands = FightTracker(), []
         # A segment played to its fight's end keeps the fight's record, not its entry save again.
-        log = FightLog(saves=entry_saves and not until_fight_end) if fight_entries or until_fight_end else None
+        log = (
+            FightLog(saves=entry_saves and not until_fight_end)
+            if fight_entries or until_fight_end
+            else None
+        )
         started = None  # with `until_fight_end`, the fight the segment plays
         sink = Path(journal).open("w") if journal else nullcontext()
         self.model.eval()
@@ -339,18 +406,33 @@ class RolloutRunner:
                 torch.no_grad(),
                 # A policy handed in runs the network elsewhere, under its own context;
                 # a sampling process must not even ask what its device supports.
-                nullcontext() if _policy else precision_context(self.model, self.precision),
+                (
+                    nullcontext()
+                    if _policy
+                    else precision_context(self.model, self.precision)
+                ),
             ):
-                frame = engine.reset(character, seed, ascension) if resume is None else _resumed(engine, resume)
-                require_history_version(frame.get("contract", {}).get("public_history_version"))
+                frame = (
+                    engine.reset(character, seed, ascension)
+                    if resume is None
+                    else _resumed(engine, resume)
+                )
+                require_history_version(
+                    frame.get("contract", {}).get("public_history_version")
+                )
                 if frame.get("contract", {}).get("fixed_ascension") != ascension:
-                    raise ProtocolError("Engine started a different ascension than requested")
+                    raise ProtocolError(
+                        "Engine started a different ascension than requested"
+                    )
                 trace["run_id"] = run_id or frame.get("routing", {}).get(
                     "episode_id", fingerprint([character, seed])
                 )
                 trace["contract"] = deepcopy(frame.get("contract", {}))
                 steps = 0
-                fight_number, fight_began = fights.count, 0  # the fight `max_fight_steps` counts in
+                fight_number, fight_began = (
+                    fights.count,
+                    0,
+                )  # the fight `max_fight_steps` counts in
                 while True:
                     validate_frame(frame)
                     if frame["contract"] != trace["contract"]:
@@ -394,7 +476,9 @@ class RolloutRunner:
                     if fights.count != fight_number:
                         fight_number, fight_began = fights.count, steps
                     in_fight = fights.current is not None and not fights.won
-                    if steps >= self.max_steps or (in_fight and steps - fight_began >= self.max_fight_steps):
+                    if steps >= self.max_steps or (
+                        in_fight and steps - fight_began >= self.max_fight_steps
+                    ):
                         if fights.current is None or fights.won:
                             trace["error"] = "unresolved_step_limit"
                             break
@@ -416,30 +500,52 @@ class RolloutRunner:
                     with timed("cleaning"):
                         frame = clean_frame(frame)
                     act, floor, length = stand(frame)
+                    from main.play.fights import state as public_inventory
+
+                    trace["cut_state"] = public_inventory(frame)
                     if until_act is not None and act is not None and act >= until_act:
                         # The first decision of the act the segment stops at belongs to
                         # the next segment; the save there is where it goes on from.
                         trace["save"] = dict(at="act", save=continue_save(engine))
                         if log is not None:
                             log.passed(frame, None)
-                        trace.update(status="complete", victory=None, outcome="reached", reached_act=act)
+                        trace.update(
+                            status="complete",
+                            victory=None,
+                            outcome="reached",
+                            reached_act=act,
+                        )
                         break
                     fight, entry = fights.decision()
-                    if entry is not None and fight == 1 and resume is not None and resume.get("at") == "fight":
+                    if (
+                        entry is not None
+                        and fight == 1
+                        and resume is not None
+                        and resume.get("at") == "fight"
+                    ):
                         # The fight a run resumed at is its save's: begun there, the tracker
                         # has not seen the act's first boss, which the save says it follows.
-                        entry = dict(entry, second_boss=bool(resume["fight"].get("second_boss", entry["second_boss"])))
+                        entry = dict(
+                            entry,
+                            second_boss=bool(
+                                resume["fight"].get("second_boss", entry["second_boss"])
+                            ),
+                        )
                     if log is not None:
                         log.passed(frame, fight)
                     if until_fight_end:
                         if started is None:
                             if entry is None:
-                                raise ProtocolError("A segment resumed at a fight began off its first decision")
+                                raise ProtocolError(
+                                    "A segment resumed at a fight began off its first decision"
+                                )
                             started = fight
                         elif fight != started:
                             # The first decision after the fight, or another fight's first:
                             # its record took the HP after the fight here (`log.passed`).
-                            trace.update(status="complete", victory=None, outcome="reached")
+                            trace.update(
+                                status="complete", victory=None, outcome="reached"
+                            )
                             break
                     if log is not None:
                         log.entered(engine, frame, fight, entry, floor)
@@ -448,10 +554,14 @@ class RolloutRunner:
                     if automatic is not None:
                         policy.reset()
                         current_segment, pending_steps, active_macro = None, [], None
-                        trace["environment_actions"].append(dict(frame=_pack(frame), **automatic))
+                        trace["environment_actions"].append(
+                            dict(frame=_pack(frame), **automatic)
+                        )
                         trace["automatic_steps"] += 1
                         steps += 1
-                        frame = engine.send(execution_command(frame, automatic["candidate_ref"]))
+                        frame = engine.send(
+                            execution_command(frame, automatic["candidate_ref"])
+                        )
                         continue
                     branching = len(frame["legal"]["candidates"]) > 1
                     key = segment_key(frame)
@@ -462,10 +572,17 @@ class RolloutRunner:
                         log.chose(frame, fight, choice.candidate_ref)
                     # A frame played inside a fight is kept only where every frame is.
                     step = {
-                        "frame": _pack(frame) if combat_frames or fight is None else None,
+                        "frame": (
+                            _pack(frame) if combat_frames or fight is None else None
+                        ),
                         "candidate_ref": choice.candidate_ref,
                         "forced": not branching,
                     }
+                    if (
+                        branching
+                        and getattr(choice, "teacher_log_probs", None) is not None
+                    ):
+                        step["teacher_log_probs"] = choice.teacher_log_probs
                     if branching and getattr(choice, "log_probs", None) is not None:
                         # The distribution it was drawn from: the update's KL may take it for its reference's.
                         step["log_probs"] = choice.log_probs
@@ -474,7 +591,9 @@ class RolloutRunner:
                             active_macro = {
                                 "phase": frame["public"]["phase"],
                                 "fight": fight,
-                                "temperature": self.temperature_for(frame, sample, fight),
+                                "temperature": self.temperature_for(
+                                    frame, sample, fight
+                                ),
                                 "old_log_prob": 0.0,
                                 "base_log_prob": 0.0,
                                 "reward": 0.0,
@@ -508,7 +627,9 @@ class RolloutRunner:
             elif packed:
                 macro["steps"] = steps
             else:
-                macro["steps"] = [dict(step, frame=_unpack(step["frame"])) for step in steps]
+                macro["steps"] = [
+                    dict(step, frame=_unpack(step["frame"])) for step in steps
+                ]
         if not packed:
             for action in trace["environment_actions"]:
                 action["frame"] = _unpack(action["frame"])
@@ -542,8 +663,20 @@ def write_run(path, trace):
     temporary.replace(path)
 
 
-def play(engine, runner, job, *, sample=True, policy=None, trajectory=True, journal=True,
-         combat_frames=True, segment=False, fight_entries=False, entry_saves=True):
+def play(
+    engine,
+    runner,
+    job,
+    *,
+    sample=True,
+    policy=None,
+    trajectory=True,
+    journal=True,
+    combat_frames=True,
+    segment=False,
+    fight_entries=False,
+    entry_saves=True,
+):
     """One job of a round: a run and, as the layout says (`FULL_RUNS`,
     `SUMMARY_RUNS`), its journal and its run file. With `segment` the job is
     (character, spec, None): a run or segment of a training round (`groups.start_jobs`,
@@ -562,11 +695,22 @@ def play(engine, runner, job, *, sample=True, policy=None, trajectory=True, jour
 
         character, spec, _ = job
         return runner.run(
-            engine, character, spec["seed"], sample=sample, combat_frames=combat_frames,
+            engine,
+            character,
+            spec["seed"],
+            sample=sample,
+            combat_frames=combat_frames,
             resume=read_save(spec["resume"]) if spec.get("resume") else None,
-            until_act=spec.get("until_act"), until_fight_end=spec.get("until_fight_end", False),
-            run_id=spec["run_id"], group=spec["group"], ascension=spec.get("ascension"),
-            packed=not trajectory, fight_entries=fight_entries, entry_saves=entry_saves, _policy=policy)
+            until_act=spec.get("until_act"),
+            until_fight_end=spec.get("until_fight_end", False),
+            run_id=spec["run_id"],
+            group=spec["group"],
+            ascension=spec.get("ascension"),
+            packed=not trajectory,
+            fight_entries=fight_entries,
+            entry_saves=entry_saves,
+            _policy=policy,
+        )
     character, seed, path = job
     trace = runner.run(
         engine,
@@ -579,8 +723,18 @@ def play(engine, runner, job, *, sample=True, policy=None, trajectory=True, jour
         _policy=policy,
     )
     if trajectory:
-        write_run(path, trace if trajectory is True else {
-            key: value for key, value in trace.items() if key not in ("macros", "environment_actions")})
+        write_run(
+            path,
+            (
+                trace
+                if trajectory is True
+                else {
+                    key: value
+                    for key, value in trace.items()
+                    if key not in ("macros", "environment_actions")
+                }
+            ),
+        )
     return trace
 
 
@@ -590,7 +744,9 @@ def assign(seeds, directory):
     # The characters named: all five, or the characters a run is about (`iterate --characters`).
     counts = {c: len(seeds[c]) for c in CHARACTERS if c in seeds}
     if not counts or len(set(counts.values())) != 1 or not all(counts.values()):
-        raise ValueError("Allocate equal nonzero run counts to the characters played, all five or some of them")
+        raise ValueError(
+            "Allocate equal nonzero run counts to the characters played, all five or some of them"
+        )
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     if any(directory.glob("*.json")) or (directory / "index.jsonl.gz").exists():
@@ -611,7 +767,9 @@ def assign(seeds, directory):
     ]
 
 
-def collect_round(samplers, runner, seeds, directory, on_run=None, *, sample=True, layout=None):
+def collect_round(
+    samplers, runner, seeds, directory, on_run=None, *, sample=True, layout=None
+):
     """Freeze the assigned queue before running it; any failure blocks what follows.
 
     The round is played by the engines of `samplers` (`sampling.Samplers`), each run
@@ -622,7 +780,11 @@ def collect_round(samplers, runner, seeds, directory, on_run=None, *, sample=Tru
     """
     jobs = assign(seeds, directory)
     played = samplers.collect(runner, jobs, sample=sample, on_run=on_run, layout=layout)
-    failures = [str(path) for (_, _, path), run in zip(jobs, played) if run["status"] != "complete"]
+    failures = [
+        str(path)
+        for (_, _, path), run in zip(jobs, played)
+        if run["status"] != "complete"
+    ]
     if failures and sample:
         raise ProtocolError(
             f"Round incomplete; a sampled round must finish every run. Inspect: {failures}"

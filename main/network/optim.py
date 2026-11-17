@@ -6,11 +6,12 @@ from collections import ChainMap, defaultdict
 import torch
 from torch import nn
 
-
-TRAINING_VERSION = "bc-decay-v5"
+TRAINING_VERSION = "actor-detached-value-v6"
 # Lookup tables start at unit scale, about twenty times a Linear weight, and AdamW
 # moves every element by about its rate: they share a rate of their own.
-TABLES = frozenset({"encoder.symbol.weight", "encoder.field.weight", "encoder.program_relation.weight"})
+TABLES = frozenset(
+    {"encoder.symbol.weight", "encoder.field.weight", "encoder.program_relation.weight"}
+)
 
 
 def is_table(name):
@@ -26,13 +27,25 @@ class BootstrapSchedule:
     hold. The peak rates are the run's own (`network.config.LearningRates`): a resumed
     schedule keeps its progress and takes the rates it is built with."""
 
-    def __init__(self, optimizer, warmup_updates, decay_updates=0, *,
-                 table_final_ratio=1.0, table_decay_updates=0):
+    def __init__(
+        self,
+        optimizer,
+        warmup_updates,
+        decay_updates=0,
+        *,
+        table_final_ratio=1.0,
+        table_decay_updates=0,
+    ):
         if type(decay_updates) is not int or decay_updates < 0:
             raise ValueError("Decay updates must be a non-negative integer")
-        if (type(table_decay_updates) is not int or table_decay_updates < 0
-                or not 0 < table_final_ratio <= 1):
-            raise ValueError("Table decay needs a non-negative length and a final ratio in (0, 1]")
+        if (
+            type(table_decay_updates) is not int
+            or table_decay_updates < 0
+            or not 0 < table_final_ratio <= 1
+        ):
+            raise ValueError(
+                "Table decay needs a non-negative length and a final ratio in (0, 1]"
+            )
         self.optimizer = optimizer
         self.base_lrs = [group["lr"] for group in optimizer.param_groups]
         self.warmup_updates = warmup_updates
@@ -50,8 +63,11 @@ class BootstrapSchedule:
         return bool(self.decay_updates) and self.decayed_updates >= self.decay_updates
 
     def factor(self):
-        factor = (min(1.0, (self.completed_updates + 1) / self.warmup_updates)
-                  if self.warmup_updates else 1.0)
+        factor = (
+            min(1.0, (self.completed_updates + 1) / self.warmup_updates)
+            if self.warmup_updates
+            else 1.0
+        )
         if self.decay_updates:
             factor *= max(0.0, 1 - self.decayed_updates / self.decay_updates)
         return factor
@@ -61,14 +77,16 @@ class BootstrapSchedule:
         if not self.table_decay_updates:
             return 1.0
         progress = min(1.0, self.completed_updates / self.table_decay_updates)
-        return self.table_final_ratio ** progress
+        return self.table_final_ratio**progress
 
     def prepare(self):
         """Set every group's rate for the next update."""
         factor, tables = self.factor(), self.table_factor()
         for group, peak in zip(self.optimizer.param_groups, self.base_lrs):
             name = group.get("name", "")
-            group["lr"] = peak * factor * (tables if name.startswith("embedding") else 1.0)
+            group["lr"] = (
+                peak * factor * (tables if name.startswith("embedding") else 1.0)
+            )
 
     def step(self):
         self.completed_updates += 1
@@ -77,33 +95,50 @@ class BootstrapSchedule:
         self.prepare()
 
     def state_dict(self):
-        return {"kind": TRAINING_VERSION, "base_lrs": self.base_lrs,
-                "warmup_updates": self.warmup_updates,
-                "table_final_ratio": self.table_final_ratio,
-                "table_decay_updates": self.table_decay_updates,
-                "completed_updates": self.completed_updates,
-                "decay_updates": self.decay_updates,
-                "decayed_updates": self.decayed_updates}
+        return {
+            "kind": TRAINING_VERSION,
+            "base_lrs": self.base_lrs,
+            "warmup_updates": self.warmup_updates,
+            "table_final_ratio": self.table_final_ratio,
+            "table_decay_updates": self.table_decay_updates,
+            "completed_updates": self.completed_updates,
+            "decay_updates": self.decay_updates,
+            "decayed_updates": self.decayed_updates,
+        }
 
     def check(self, state):
         """Raise unless this schedule continues the saved one: the same warmup and
         table decay, and a decay either started now from a constant-rate checkpoint or
         resumed at its length. The rates may differ: a run sets its own."""
-        if (state.get("kind") != TRAINING_VERSION or len(state["base_lrs"]) != len(self.base_lrs)
-                or state["warmup_updates"] != self.warmup_updates
-                or not math.isclose(state.get("table_final_ratio", 1.0), self.table_final_ratio, rel_tol=1e-9)
-                or state.get("table_decay_updates", 0) != self.table_decay_updates):
-            raise ValueError("Warmup or table decay configuration differs; start with weights only instead of resuming")
+        if (
+            state.get("kind") != TRAINING_VERSION
+            or len(state["base_lrs"]) != len(self.base_lrs)
+            or state["warmup_updates"] != self.warmup_updates
+            or not math.isclose(
+                state.get("table_final_ratio", 1.0),
+                self.table_final_ratio,
+                rel_tol=1e-9,
+            )
+            or state.get("table_decay_updates", 0) != self.table_decay_updates
+        ):
+            raise ValueError(
+                "Warmup or table decay configuration differs; start with weights only instead of resuming"
+            )
         saved = state.get("decay_updates", 0)
         if saved and saved != self.decay_updates:
-            raise ValueError(f"Checkpoint is inside a decay of {saved} updates; "
-                             "resume it with the same --decay-updates")
+            raise ValueError(
+                f"Checkpoint is inside a decay of {saved} updates; "
+                "resume it with the same --decay-updates"
+            )
 
     def load_state_dict(self, state):
         self.check(state)
         self.completed_updates = state["completed_updates"]
-        self.decayed_updates = (state.get("decayed_updates", 0)
-                                if state.get("decay_updates", 0) == self.decay_updates else 0)
+        self.decayed_updates = (
+            state.get("decayed_updates", 0)
+            if state.get("decay_updates", 0) == self.decay_updates
+            else 0
+        )
         self.prepare()
 
 
@@ -131,13 +166,21 @@ class BatchedMuon(torch.optim.Muon):
                 continue
             momentum, lr = group["momentum"], _scalar(group["lr"])
             torch._foreach_lerp_(buffers, grads, 1 - momentum)
-            updates = torch._foreach_lerp(grads, buffers, momentum) if group["nesterov"] else buffers
+            updates = (
+                torch._foreach_lerp(grads, buffers, momentum)
+                if group["nesterov"]
+                else buffers
+            )
             by_shape = {}
             for index, param in enumerate(params):
                 by_shape.setdefault(tuple(param.shape), []).append(index)
             for shape, indices in by_shape.items():
-                orthogonal = _orthogonalized(torch.stack([updates[index] for index in indices]),
-                                             group["ns_coefficients"], group["ns_steps"], group["eps"])
+                orthogonal = _orthogonalized(
+                    torch.stack([updates[index] for index in indices]),
+                    group["ns_coefficients"],
+                    group["ns_steps"],
+                    group["eps"],
+                )
                 adjusted = _adjust_lr(lr, group["adjust_lr_fn"], torch.Size(shape))
                 chosen = [params[index] for index in indices]
                 torch._foreach_mul_(chosen, 1 - lr * group["weight_decay"])
@@ -229,8 +272,15 @@ def clear_momentum(optimizer):
     starts from zero buffers instead: its first step is the full length along its own gradient.
     AdamW's moments stay; an optimizer without Muon has nothing to clear."""
     muon = getattr(optimizer, "muon", None)
-    buffers = [] if muon is None else [state["momentum_buffer"] for state in muon.state.values()
-                                       if state.get("momentum_buffer") is not None]
+    buffers = (
+        []
+        if muon is None
+        else [
+            state["momentum_buffer"]
+            for state in muon.state.values()
+            if state.get("momentum_buffer") is not None
+        ]
+    )
     for buffer in buffers:
         buffer.zero_()
     return len(buffers)
@@ -239,8 +289,10 @@ def clear_momentum(optimizer):
 def _muon_parameter_ids(model):
     result = set()
     for name, module in model.named_modules():
-        in_global_block = name.startswith("blocks.")
-        in_local_block = name.startswith(("encoder.local_blocks.", "encoder.field_block."))
+        in_global_block = name.startswith(("blocks.", "reader."))
+        in_local_block = name.startswith(
+            ("encoder.local_blocks.", "encoder.field_block.")
+        )
         in_transform = ".attention." in name or ".ffn." in name
         if (
             isinstance(module, nn.Linear)
@@ -264,8 +316,11 @@ def _adamw_groups(named_parameters, config):
         {
             "params": parameters,
             "name": family + ("_decay" if decay else "_no_decay"),
-            "lr": {"embedding": config.embedding_lr, "head": config.head_lr,
-                   "backbone": config.backbone_lr}[family],
+            "lr": {
+                "embedding": config.embedding_lr,
+                "head": config.head_lr,
+                "backbone": config.backbone_lr,
+            }[family],
             "weight_decay": config.weight_decay if decay else 0.0,
         }
         for (family, decay), parameters in grouped.items()
@@ -275,7 +330,11 @@ def _adamw_groups(named_parameters, config):
 
 def build_optimizer(model, config):
     """Build AdamW, or Muon for Transformer matrices plus AdamW elsewhere."""
-    named = list(model.named_parameters())
+    named = [
+        (name, p)
+        for name, p in model.named_parameters()
+        if not name.startswith("value_head.")
+    ]
     fused = model.device.type == "cuda"
     if config.optimizer == "adamw":
         return torch.optim.AdamW(

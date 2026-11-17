@@ -286,7 +286,7 @@ def test_an_update_weighs_its_decisions_by_phase_group_or_every_one_alike(monkey
                               vocabulary=SimpleNamespace(digest="d"))
     reference = SimpleNamespace(model=None, vocabulary_digest=None)
     waves = {"run": "r", "fight-groups": "f"}
-    metrics = grpo.group_update(learner, waves, reference)
+    metrics = grpo.group_update(learner, waves, reference, phase_weights="group")
     assert metrics["groups"]["phase_weights"] == "group"
     for name in waves:
         assert given[name] == {("Defect", "map", "rollout"): pytest.approx(1 / 12),

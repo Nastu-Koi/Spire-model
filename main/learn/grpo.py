@@ -16,7 +16,7 @@ from main.learn.clipped import CLIP, KL, Clipped, with_advantages
 
 
 def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, window_shards=8, on_update=None,
-                 weight_cap=streams.WEIGHT_CAP, shares=None, accumulate=1, budgets=None, phase_weights="group"):
+                 weight_cap=streams.WEIGHT_CAP, shares=None, accumulate=1, budgets=None, phase_weights="even"):
     """One pass over a round's waves with the clipped objective (`Clipped`): every logical
     batch draws from each wave's decisions in proportion to `shares` (each wave's share of
     the round's decisions by default, `batches.wave_shares`) at the wave's capped share

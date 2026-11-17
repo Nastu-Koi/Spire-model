@@ -27,6 +27,7 @@ class Choice:
     # Every legal candidate's log-probability at the temperature it was drawn at, in the
     # frame's order: the distribution it was drawn from.
     log_probs: list[float] | None = None
+    teacher_log_probs: list[float] | None = None
 
 
 class SessionPolicy:
@@ -48,12 +49,19 @@ class SessionPolicy:
             self.reset()
             self.segment = segment
         state_version = frame["routing"]["state_version"]
-        if self.last_state_version is not None and state_version <= self.last_state_version:
-            raise ProtocolError("Decisions require a fresh state/prefix version after each action")
+        if (
+            self.last_state_version is not None
+            and state_version <= self.last_state_version
+        ):
+            raise ProtocolError(
+                "Decisions require a fresh state/prefix version after each action"
+            )
         self.last_state_version = state_version
         return frame["legal"]["candidates"]
 
-    def choose(self, frame, *, teacher=None, sample=True, top_k=0, pad_to=None, temperature=1.0):
+    def choose(
+        self, frame, *, teacher=None, sample=True, top_k=0, pad_to=None, temperature=1.0
+    ):
         return choose_batch(
             [self],
             [frame],
@@ -80,10 +88,21 @@ def _mask(model, obs, candidates):
     legal = {candidate["decoder_slot_ref"]: candidate for candidate in candidates}
     if not set(legal) <= set(slots):
         raise ProtocolError("Unrepresented legal candidate")
-    return legal, torch.tensor([slot in legal for slot in slots], dtype=torch.bool, device=model.device)
+    return legal, torch.tensor(
+        [slot in legal for slot in slots], dtype=torch.bool, device=model.device
+    )
 
 
-def choose_batch(policies, frames, *, teachers=None, sample=True, top_k=0, pad_to=None, temperature=1.0):
+def choose_batch(
+    policies,
+    frames,
+    *,
+    teachers=None,
+    sample=True,
+    top_k=0,
+    pad_to=None,
+    temperature=1.0,
+):
     """Choose one action for each independent session with one model batch.
 
     Forced actions bypass the model. Probabilities are those of the scores
@@ -100,13 +119,18 @@ def choose_batch(policies, frames, *, teachers=None, sample=True, top_k=0, pad_t
     if not policies:
         return []
     model, vocabulary = policies[0].model, policies[0].vocabulary
-    if any(policy.model is not model or policy.vocabulary is not vocabulary for policy in policies[1:]):
+    if any(
+        policy.model is not model or policy.vocabulary is not vocabulary
+        for policy in policies[1:]
+    ):
         raise ValueError("A choice batch must share one model and vocabulary")
 
     results = [None] * len(policies)
     pending, observations, cache_keys, metadata = [], [], [], {}
     precision = _precision(model)
-    for batch_index, (policy, frame, teacher) in enumerate(zip(policies, frames, teachers)):
+    for batch_index, (policy, frame, teacher) in enumerate(
+        zip(policies, frames, teachers)
+    ):
         candidates = policy.advance(frame)
         segment = policy.segment
         refs = {candidate["candidate_ref"]: candidate for candidate in candidates}
@@ -118,7 +142,7 @@ def choose_batch(policies, frames, *, teachers=None, sample=True, top_k=0, pad_t
         if policy.precision is not None and policy.precision != precision:
             raise ProtocolError("Cannot change numerical backend during a session")
         policy.precision = precision
-        obs = observation(frame, merge_cards=vocabulary.merge_cards)
+        obs = observation(frame, **vocabulary.reading)
         cache_key = (segment, obs.digest, policy.version, vocabulary.digest, precision)
         if policy.cache_key != cache_key:
             pending.append(batch_index)
@@ -137,7 +161,9 @@ def choose_batch(policies, frames, *, teachers=None, sample=True, top_k=0, pad_t
         return results
     legal_sets, masks = [], []
     for batch_index in active:
-        legal, mask = _mask(model, policies[batch_index].encoded.observation, metadata[batch_index][0])
+        legal, mask = _mask(
+            model, policies[batch_index].encoded.observation, metadata[batch_index][0]
+        )
         legal_sets.append(legal)
         masks.append(mask)
     outputs = model.decode_batch([policies[i].encoded for i in active], masks)
@@ -157,7 +183,10 @@ def choose_batch(policies, frames, *, teachers=None, sample=True, top_k=0, pad_t
         if top_k:
             indices, _ = output.topk(top_k)
             ranking = [
-                {"candidate_ref": legal[slots[i]]["candidate_ref"], "probability": float(distribution.probs[i].detach())}
+                {
+                    "candidate_ref": legal[slots[i]]["candidate_ref"],
+                    "probability": float(distribution.probs[i].detach()),
+                }
                 for i in indices.tolist()
             ]
         index_tensor = torch.tensor(index, device=model.device)
@@ -166,7 +195,10 @@ def choose_batch(policies, frames, *, teachers=None, sample=True, top_k=0, pad_t
             # Each candidate's log-probability at the temperature, in the frame's order,
             # as a sampling process's choice carries it (`main/play/sampling.py`).
             logs = distribution.logits.detach().log_softmax(-1)
-            drawn = [float(logs[slots.index(candidate["decoder_slot_ref"])]) for candidate in candidates]
+            drawn = [
+                float(logs[slots.index(candidate["decoder_slot_ref"])])
+                for candidate in candidates
+            ]
         results[batch_index] = Choice(
             legal[slots[index]]["candidate_ref"],
             distribution.log_prob(index_tensor),
@@ -188,7 +220,7 @@ class Decisions(Packed):
 
 def observer(vocabulary):
     """The parse of a frame as a network of `vocabulary` reads it (`observation`)."""
-    return partial(observation, merge_cards=vocabulary.merge_cards) if vocabulary.merge_cards else observation
+    return partial(observation, **vocabulary.reading)
 
 
 def prepare_decisions(vocabulary, frames, *, observe=None, tensors=True):
@@ -200,7 +232,9 @@ def prepare_decisions(vocabulary, frames, *, observe=None, tensors=True):
     observations, masks = [], []
     for frame in frames:
         obs = observe(frame)
-        legal = {candidate["decoder_slot_ref"] for candidate in frame["legal"]["candidates"]}
+        legal = {
+            candidate["decoder_slot_ref"] for candidate in frame["legal"]["candidates"]
+        }
         if not legal <= set(obs.slot_refs):
             raise ProtocolError("Unrepresented legal candidate")
         observations.append(obs)
@@ -224,6 +258,7 @@ class Replay(Packed):
     # [decisions, actions] the log-probabilities each decision was drawn with, −inf off
     # its legal slots, where every decision kept them (`Choice.log_probs`); else None.
     reference: torch.Tensor | None = None
+    teacher_reference: torch.Tensor | None = None
 
 
 def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
@@ -232,6 +267,7 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
     Where every decision kept the distribution it was drawn from, it is packed too."""
     observe = observe or observer(vocabulary)
     owners, observations, masks, labels, first, drawn = [], [], [], [], [], []
+    teacher_rows = []
     for macro, steps in enumerate(list_of_steps):
         segment = None
         for step in steps:
@@ -244,7 +280,9 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
             candidates = frame["legal"]["candidates"]
             refs = {candidate["candidate_ref"]: candidate for candidate in candidates}
             if step["candidate_ref"] not in refs:
-                raise ProtocolError("Recorded label is absent from the engine legal set")
+                raise ProtocolError(
+                    "Recorded label is absent from the engine legal set"
+                )
             if not is_policy_frame(frame):
                 continue
             obs = observe(frame)
@@ -256,16 +294,33 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
             owners.append(macro)
             observations.append(obs)
             masks.append([slot in legal for slot in obs.slot_refs])
-            labels.append(obs.slot_refs.index(refs[step["candidate_ref"]]["decoder_slot_ref"]))
+            labels.append(
+                obs.slot_refs.index(refs[step["candidate_ref"]]["decoder_slot_ref"])
+            )
+            if teacher_rows is not None and "teacher_log_probs" in step:
+                teacher_row = [-math.inf] * len(obs.slot_refs)
+                for candidate, value in zip(
+                    candidates, step["teacher_log_probs"], strict=True
+                ):
+                    teacher_row[obs.slot_refs.index(candidate["decoder_slot_ref"])] = (
+                        value
+                    )
+                teacher_rows.append(teacher_row)
+            else:
+                teacher_rows = None
             if drawn is not None and "log_probs" in step:
                 row = [-math.inf] * len(obs.slot_refs)
-                for candidate, log_prob in zip(candidates, step["log_probs"], strict=True):
+                for candidate, log_prob in zip(
+                    candidates, step["log_probs"], strict=True
+                ):
                     row[obs.slot_refs.index(candidate["decoder_slot_ref"])] = log_prob
                 drawn.append(row)
             else:
                 drawn = None
         if len(first) == macro:
-            raise ProtocolError("Macros without policy decisions are not training samples")
+            raise ProtocolError(
+                "Macros without policy decisions are not training samples"
+            )
     width = max(map(len, masks))
     return Replay(
         collate(observations, vocabulary, pad_to, distinct=True),
@@ -273,7 +328,18 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
         torch.tensor(labels),
         torch.tensor(owners),
         torch.tensor(first),
-        None if drawn is None else torch.tensor([row + [-math.inf] * (width - len(row)) for row in drawn]),
+        (
+            None
+            if drawn is None
+            else torch.tensor([row + [-math.inf] * (width - len(row)) for row in drawn])
+        ),
+        (
+            None
+            if teacher_rows is None
+            else torch.tensor(
+                [row + [-math.inf] * (width - len(row)) for row in teacher_rows]
+            )
+        ),
     )
 
 

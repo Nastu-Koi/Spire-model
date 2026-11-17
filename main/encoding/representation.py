@@ -16,8 +16,7 @@ from main.encoding.frames import clean_entity, clean_public
 from main.encoding.maps import compress_map
 from main.encoding.programs import Effect, entity_program
 
-
-ENCODING_VERSION = "public-encoding-v3"
+ENCODING_VERSION = "public-encoding-v6"
 
 
 @dataclass
@@ -34,13 +33,24 @@ class Observation:
     _digest: str | None = field(default=None, repr=False, compare=False)
 
     @property
+    def capacity_tokens(self):
+        return len(self.tokens) + sum(
+            int(f.number[0])
+            for row in self.tokens
+            for f in row
+            if f.name == "summary_count" and f.number[1]
+        )
+
+    @property
     def digest(self):
         """Content key of the observation, for the session cache of an unchanged
         frame; computed when first asked, as training never asks."""
         if self._digest is None:
             entities, edges, map_keys = self._source
             # Dynamic prefix/mask never contaminates cached Transformer input.
-            self._digest = fingerprint({"entities": entities, "edges": edges, "map": map_keys})
+            self._digest = fingerprint(
+                {"entities": entities, "edges": edges, "map": map_keys}
+            )
         return self._digest
 
 
@@ -50,9 +60,9 @@ def forget():
     The caches pay within a run, whose frames repeat its entities and its maps. A
     process that parses one run after another needs nothing of the run before; kept,
     the caches grow to their limits in every such process."""
-    from main.encoding import fields, maps, programs, rules
+    from main.encoding import fields, maps, programs, rules, entities
 
-    for module in (fields, programs, maps, rules):
+    for module in (fields, programs, maps, rules, entities):
         module.forget()
 
 
@@ -62,9 +72,15 @@ def _bind_displayed_variables(entities, by_ref):
         if item.get("entity_type") != "displayed_variable":
             continue
         owner = by_ref.get(item.get("owner_ref"))
-        if owner is None or owner.get("known") is False or owner.get("revealed") is False:
+        if (
+            owner is None
+            or owner.get("known") is False
+            or owner.get("revealed") is False
+        ):
             continue
-        if isinstance(item.get("names"), str) and isinstance(item.get("content_id"), str):
+        if isinstance(item.get("names"), str) and isinstance(
+            item.get("content_id"), str
+        ):
             owner.setdefault("named", {})[item["content_id"]] = item["names"]
             continue
         fields = {f.name: f for f in fields_of(item)}
@@ -91,8 +107,11 @@ def _writable(public):
                 copy[key] = dict(copy[key])
         return copy
 
-    return dict(public, entities=[entity(item) for item in public.get("entities", [])],
-                memory=[entity(item) for item in public.get("memory", [])])
+    return dict(
+        public,
+        entities=[entity(item) for item in public.get("entities", [])],
+        memory=[entity(item) for item in public.get("memory", [])],
+    )
 
 
 def _merge_cards(entities, effects, edges, action_start):
@@ -115,8 +134,12 @@ def _merge_cards(entities, effects, edges, action_start):
         if entities[index].get("entity_type") != "card":
             continue
         effect = effects[index]
-        key = (tuple((f.name, f.symbol, tuple(f.number)) for f in rows[index]), id(effect),
-               tuple(effect.bindings), tuple(sorted(map(repr, neighbours[index]))))
+        key = (
+            tuple((f.name, f.symbol, tuple(f.number)) for f in rows[index]),
+            id(effect),
+            tuple(effect.bindings),
+            tuple(sorted(map(repr, neighbours[index]))),
+        )
         groups.setdefault(key, []).append(index)
     representative = list(range(len(entities)))
     counts = {}
@@ -130,7 +153,10 @@ def _merge_cards(entities, effects, edges, action_start):
     kept = [index for index in range(len(entities)) if representative[index] == index]
     place = {old: new for new, old in enumerate(kept)}
     moved = [place[representative[index]] for index in range(len(representative))]
-    entities = [dict(entities[i], copies=counts[i]) if i in counts else entities[i] for i in kept]
+    entities = [
+        dict(entities[i], copies=counts[i]) if i in counts else entities[i]
+        for i in kept
+    ]
     effects = [effects[i] for i in kept]
     # The copies' edges are their representative's: each pair keeps one edge of a role.
     merged, seen = [], set()
@@ -142,7 +168,15 @@ def _merge_cards(entities, effects, edges, action_start):
     return entities, effects, merged, moved
 
 
-def observation(frame, *, cleaned=False, merge_cards=False):
+def observation(
+    frame,
+    *,
+    cleaned=False,
+    merge_cards=True,
+    monster_behavior=True,
+    complex_threshold=32,
+    complex_summaries=4,
+):
     """The observation of a frame. A frame that `clean_frame` returned (`cleaned`) is
     not cleaned again: cleaning changes nothing of it (it is idempotent), and a
     sampling process would clean every frame twice. `merge_cards` merges the cards
@@ -180,7 +214,8 @@ def observation(frame, *, cleaned=False, merge_cards=False):
             ref = f"bundle-child:{len(entities)}:{i}"
             entities.append(dict(card, ref=ref, owner_ref=item["ref"]))
     bank = public.get("decoder_bank") or [
-        c if cleaned else clean_entity(c, action=True) for c in frame["legal"]["candidates"]
+        c if cleaned else clean_entity(c, action=True)
+        for c in frame["legal"]["candidates"]
     ]
     entities += [dict(c, entity_type="action") for c in bank]
     effects = [entity_program(x) for x in entities]
@@ -214,15 +249,41 @@ def observation(frame, *, cleaned=False, merge_cards=False):
             (target, source, "reverse_" + edge["role"]),
         ]
     if merge_cards:
-        entities, effects, edges, moved = _merge_cards(entities, effects, edges, action_start)
+        entities, effects, edges, moved = _merge_cards(
+            entities, effects, edges, action_start
+        )
         # Every copy's reference names its group's token.
         refs = {ref: moved[index] for ref, index in refs.items()}
-        action_start = len(entities) - len(bank)
+        action_start = next(
+            (
+                i
+                for i, item in enumerate(entities)
+                if item.get("entity_type") == "action"
+            ),
+            len(entities),
+        )
+    from main.encoding.entities import enrich
+
+    old_count = len(entities)
+    entities, effects = enrich(
+        entities,
+        effects,
+        action_start,
+        aliases=refs,
+        complex_threshold=complex_threshold,
+        complex_summaries=complex_summaries,
+    )
+    for i, item in enumerate(entities):
+        if item.get("ref"):
+            refs.setdefault(item["ref"], i)
+    for i in range(old_count, len(entities)):
+        owner = refs[entities[i]["owner_ref"]]
+        edges.extend(((i, owner, "owner"), (owner, i, "reverse_owner")))
     return Observation(
         [entity_fields(x) for x in entities],
         effects,
         refs,
-        list(range(action_start, len(entities))),
+        [i for i, item in enumerate(entities) if item.get("entity_type") == "action"],
         [c["decoder_slot_ref"] for c in bank],
         edges,
         context,

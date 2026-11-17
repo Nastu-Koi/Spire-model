@@ -24,38 +24,49 @@ def run_iterate(args, runtime):
     from main.iterate import Driver, Settings
 
     settings = Settings(
-        checkpoint=args.checkpoint, config=args.config, runs_per_character=args.runs_per_character,
-        characters=args.characters, seed_root=args.seed_root, exclude_seeds=args.exclude_seeds, workers=args.workers,
-        processes=args.processes, max_steps=args.max_steps, engine_root=args.engine_root,
-        ascensions=[args.ascension, args.ascension], batch=args.batch, window_shards=args.window_shards,
-        learning_rates=args.learning_rates, clip=args.clip, kl=args.kl, warmup=args.warmup, lam=args.lam,
-        outside_rounds=args.outside_rounds, fight_rounds=args.fight_rounds, fight_groups=args.fight_groups,
-        fight_reward_to_go=not args.no_fight_reward_to_go, potion_prices=args.potion_prices, joint=args.joint,
-        fight_kl=args.fight_kl, fight_gradient=not args.no_fight_gradient, phase_weights=args.phase_weights,
+        checkpoint=args.checkpoint,
+        config=args.config,
+        runs_per_character=args.runs_per_character,
+        characters=args.characters,
+        seed_root=args.seed_root,
+        exclude_seeds=args.exclude_seeds,
+        workers=args.workers,
+        processes=args.processes,
+        max_steps=args.max_steps,
+        engine_root=args.engine_root,
+        ascensions=[args.ascension, args.ascension],
+        batch=args.batch,
+        window_shards=args.window_shards,
+        learning_rates=args.learning_rates,
+        clip=args.clip,
+        kl=args.kl,
+        fight_groups=args.fight_groups,
         archive_every=args.archive_every,
-        value_vocabulary=args.value_vocabulary,
-        value_config=args.value_config)
-    state = Driver(args.output, settings, args.device, runtime=runtime,
-                   checkpoints=checkpoints_for(args.output, args.checkpoints)).run(args.iterations)
-    emit({"output": str(args.output), "iterations": sum(
-        bool(entry.get("complete")) for entry in state["iterations"].values())})
-
-
-def run_value_pretrain(args, runtime):
-    """The value network's pretraining on the pretraining rounds (`main/learn/value.py`); exit
-    status 3 when it does not pass its gate, and the training should not start."""
-    from main.iterate import WAVE
-    from main.learn.value import run_pretrain
-
-    report = run_pretrain(args.output, checkpoints_for(args.output, args.checkpoints), args.checkpoint, args.config,
-                          rounds=args.rounds, wave=WAVE, held_out=args.held_out, check_every=args.check_every,
-                          passes=args.passes, patience=args.patience, gate=args.gate, margin=args.margin,
-                          value_vocabulary=args.value_vocabulary, value_config=args.value_config,
-                          value_init=args.value_init, device=args.device,
-                          say=lambda value: print(json.dumps(value), flush=True))
-    emit(dict(best=report["best"], line=report["line"]["explained"], passed=report["passed"],
-              seconds=report["seconds"]))
-    return 0 if report["passed"] else 3
+        price_every=args.price_every,
+        price_pairs=args.price_pairs,
+        dev_seeds=args.dev_seeds
+        or (
+            "runs/bootstrap-20261008/eval-a0/seeds-dev-defect-500.json"
+            if args.characters == ["Defect"]
+            else "runs/bootstrap-20261008/eval-a0/seeds-dev.json"
+        ),
+        eval_every=args.eval_every,
+    )
+    state = Driver(
+        args.output,
+        settings,
+        args.device,
+        runtime=runtime,
+        checkpoints=checkpoints_for(args.output, args.checkpoints),
+    ).run(args.iterations)
+    emit(
+        {
+            "output": str(args.output),
+            "iterations": sum(
+                bool(entry.get("complete")) for entry in state["iterations"].values()
+            ),
+        }
+    )
 
 
 def run_distill(args, runtime):
@@ -73,25 +84,50 @@ def run_evaluate(args, runtime):
     learner, manifest = Learner.load(args.checkpoint, args.device, inference=True)
     seeds = json.loads(Path(args.seeds).read_text())
     if args.limit:
-        seeds = {character: listed[:args.limit] for character, listed in seeds.items()}
+        seeds = {character: listed[: args.limit] for character, listed in seeds.items()}
     validate_evaluation_seeds(seeds, manifest["progress"])
     directory = Path(args.output)
     directory.mkdir(parents=True, exist_ok=True)
     runner = RolloutRunner(
-        learner.model, learner.vocabulary, precision=args.precision or learner.config.precision,
-        version=learner.policy_version, max_steps=args.max_steps,
-        ascension=learner.config.ascension if args.ascension is None else args.ascension,
-        temperatures=learner.config.temperatures, iteration=None)
+        learner.model,
+        learner.vocabulary,
+        precision=args.precision or learner.config.precision,
+        version=learner.policy_version,
+        max_steps=args.max_steps,
+        ascension=(
+            learner.config.ascension if args.ascension is None else args.ascension
+        ),
+        temperatures=learner.config.temperatures,
+        iteration=None,
+    )
     began = time.monotonic()
-    with Samplers(lambda: CliEngine(root=args.engine_root), learner.model,
-                  learner.vocabulary, engines=args.workers, processes=args.processes) as samplers:
-        paths = collect_round(samplers, runner, seeds, directory, sample=False, layout=SUMMARY_RUNS)
+    with Samplers(
+        lambda: CliEngine(root=args.engine_root),
+        learner.model,
+        learner.vocabulary,
+        engines=args.workers,
+        processes=args.processes,
+    ) as samplers:
+        paths = collect_round(
+            samplers, runner, seeds, directory, sample=False, layout=SUMMARY_RUNS
+        )
     # One run in memory at a time.
     report = evaluate_runs(json.loads(p.read_text()) for p in paths)
-    report.update(checkpoint=str(args.checkpoint), policy_version=learner.policy_version,
-                  ascension=runner.ascension, precision=runner.precision, seconds=round(time.monotonic() - began, 1))
+    report.update(
+        checkpoint=str(args.checkpoint),
+        policy_version=learner.policy_version,
+        ascension=runner.ascension,
+        precision=runner.precision,
+        seconds=round(time.monotonic() - began, 1),
+    )
     (directory / "report.json").write_text(json.dumps(report, indent=1) + "\n")
-    emit({key: report[key] for key in report if "win" in key or key in ("checkpoint", "seconds")})
+    emit(
+        {
+            key: report[key]
+            for key in report
+            if "win" in key or key in ("checkpoint", "seconds")
+        }
+    )
 
 
 def run_compare(args, runtime):
@@ -101,7 +137,15 @@ def run_compare(args, runtime):
 def run_fight_set(args, runtime):
     from main.play.fight_eval import build_set
 
-    emit(build_set(args.sources, args.output, count=args.count, root=args.root, exclude=args.exclude))
+    emit(
+        build_set(
+            args.sources,
+            args.output,
+            count=args.count,
+            root=args.root,
+            exclude=args.exclude,
+        )
+    )
 
 
 def _fight_solver(solver, fights_dir):
@@ -117,7 +161,8 @@ def _fight_solver(solver, fights_dir):
 def run_fight_eval(args, runtime):
     """The policy plays every fight of a fight evaluation set greedily, from its entry save to its
     end, in the engines of sampling processes; each fight's row and the report go to the output,
-    and for a set of human fights (`human.json`) the table against the humans (`report-human.md`)."""
+    and for a set of human fights (`human.json`) the table against the humans (`report-human.md`).
+    """
     from main.learn.costs import FIXED
     from main.learn.fight_report import human_table, priced, report, text
     from main.play.fight_eval import load_set, play_set, solver_rows
@@ -126,48 +171,101 @@ def run_fight_eval(args, runtime):
         raise ValueError("Sampling needs positive numbers of engines and processes")
     directory = Path(args.output)
     if (directory / "fights.jsonl").exists():
-        raise FileExistsError(f"{directory} holds a fight evaluation already; choose a new output")
+        raise FileExistsError(
+            f"{directory} holds a fight evaluation already; choose a new output"
+        )
     learner, manifest = Learner.load(args.checkpoint, args.device, inference=True)
     fights, seeds = load_set(args.fights)
     validate_evaluation_seeds(seeds, manifest["progress"])
     if args.per_kind is not None:
         # A trial on part of the set: the first fights of each kind.
-        fights = [fight for kind in ("normal", "elite", "boss")
-                  for fight in [fight for fight in fights if fight["kind"] == kind][:args.per_kind]]
+        fights = [
+            fight
+            for kind in ("normal", "elite", "boss")
+            for fight in [fight for fight in fights if fight["kind"] == kind][
+                : args.per_kind
+            ]
+        ]
     if args.characters:
-        fights = [fight for fight in fights if fight["character"] in set(args.characters)]
+        fights = [
+            fight for fight in fights if fight["character"] in set(args.characters)
+        ]
         if not fights:
-            raise ValueError(f"{args.fights} has no fight of {', '.join(args.characters)}")
+            raise ValueError(
+                f"{args.fights} has no fight of {', '.join(args.characters)}"
+            )
     precision = args.precision or learner.config.precision
-    runner = RolloutRunner(learner.model, learner.vocabulary, precision=precision, version=learner.policy_version,
-                           max_steps=args.max_steps, ascension=learner.config.ascension,
-                           temperatures=learner.config.temperatures, iteration=None)
+    runner = RolloutRunner(
+        learner.model,
+        learner.vocabulary,
+        precision=precision,
+        version=learner.policy_version,
+        max_steps=args.max_steps,
+        ascension=learner.config.ascension,
+        temperatures=learner.config.temperatures,
+        iteration=None,
+    )
     temperature = learner.config.temperatures["combat"]
     began = time.monotonic()
-    with Samplers(lambda: CliEngine(root=args.engine_root), learner.model,
-                  learner.vocabulary, engines=args.workers, processes=args.processes) as samplers:
+    with Samplers(
+        lambda: CliEngine(root=args.engine_root),
+        learner.model,
+        learner.vocabulary,
+        engines=args.workers,
+        processes=args.processes,
+    ) as samplers:
         rows = play_set(samplers, runner, fights, temperature=temperature)
         timing = samplers.timing
     seconds = time.monotonic() - began
     directory.mkdir(parents=True, exist_ok=True)
     with open(directory / "fights.jsonl", "w", encoding="utf-8") as stream:
         for row in rows:
-            stream.write(json.dumps(priced(row, FIXED) if row["status"] == "complete" and row["record"] else row,
-                                    ensure_ascii=False, allow_nan=False) + "\n")
-    metadata = dict(checkpoint=str(args.checkpoint), policy_version=learner.policy_version,
-                    policy_digest=runner.digest, precision=precision, fights=str(args.fights), played=len(rows),
-                    characters=args.characters, workers=args.workers, processes=args.processes,
-                    danger_temperature=temperature, seconds=round(seconds, 1), collector=timing)
-    (directory / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
+            stream.write(
+                json.dumps(
+                    (
+                        priced(row, FIXED)
+                        if row["status"] == "complete" and row["record"]
+                        else row
+                    ),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                + "\n"
+            )
+    metadata = dict(
+        checkpoint=str(args.checkpoint),
+        policy_version=learner.policy_version,
+        policy_digest=runner.digest,
+        precision=precision,
+        fights=str(args.fights),
+        played=len(rows),
+        characters=args.characters,
+        workers=args.workers,
+        processes=args.processes,
+        danger_temperature=temperature,
+        seconds=round(seconds, 1),
+        collector=timing,
+    )
+    (directory / "metadata.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n"
+    )
     solver = _fight_solver(args.solver, args.fights)
-    found = dict(report(rows, solver_rows(solver, fights) if solver else None, FIXED),
-                 checkpoint=str(args.checkpoint), precision=precision, seconds=round(seconds, 1),
-                 solver_dir=None if solver is None else str(solver))
-    (directory / "report.json").write_text(json.dumps(found, ensure_ascii=False, indent=2) + "\n")
+    found = dict(
+        report(rows, solver_rows(solver, fights) if solver else None, FIXED),
+        checkpoint=str(args.checkpoint),
+        precision=precision,
+        seconds=round(seconds, 1),
+        solver_dir=None if solver is None else str(solver),
+    )
+    (directory / "report.json").write_text(
+        json.dumps(found, ensure_ascii=False, indent=2) + "\n"
+    )
     (directory / "report.txt").write_text(text(found), encoding="utf-8")
     humans = Path(args.fights) / "human.json"
     if humans.is_file():
-        (directory / "report-human.md").write_text(human_table(humans, rows), encoding="utf-8")
+        (directory / "report-human.md").write_text(
+            human_table(humans, rows), encoding="utf-8"
+        )
     emit(found)
 
 
@@ -181,9 +279,16 @@ def run_fight_compare(args, runtime):
     if not 1 <= len(args.results) <= 2:
         raise ValueError("Compare one fight evaluation, or two of the same set")
     played = [read_rows(Path(directory) / "fights.jsonl") for directory in args.results]
-    fights_dir = args.fights or json.loads((Path(args.results[0]) / "metadata.json").read_text())["fights"]
+    fights_dir = (
+        args.fights
+        or json.loads((Path(args.results[0]) / "metadata.json").read_text())["fights"]
+    )
     solver = _fight_solver(args.solver, fights_dir)
-    found = report(played[0], solver_rows(solver, load_set(fights_dir)[0]) if solver else None, FIXED)
+    found = report(
+        played[0],
+        solver_rows(solver, load_set(fights_dir)[0]) if solver else None,
+        FIXED,
+    )
     found["solver_dir"] = None if solver is None else str(solver)
     if len(played) == 2:
         found["second"] = report(played[1], None, FIXED)["summary"]
@@ -197,13 +302,20 @@ def run_fight_compare(args, runtime):
 def run_play_steam(args, runtime):
     from main.steam import play
 
-    emit(play(args.checkpoint, args.bridge_dir, args.device, request_timeout=args.request_timeout,
-              run_for=args.run_for, max_decisions=args.max_decisions))
+    emit(
+        play(
+            args.checkpoint,
+            args.bridge_dir,
+            args.device,
+            request_timeout=args.request_timeout,
+            run_for=args.run_for,
+            max_decisions=args.max_decisions,
+        )
+    )
 
 
 COMMANDS = {
     "iterate": run_iterate,
-    "value-pretrain": run_value_pretrain,
     "distill": run_distill,
     "evaluate": run_evaluate,
     "compare": run_compare,

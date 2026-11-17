@@ -1,3 +1,4 @@
+from main.tests.test_encoding import rule_program
 """Rule text: description templates rendered with public values into local programs."""
 
 from copy import deepcopy
@@ -176,7 +177,7 @@ def test_rule_text_replaces_an_opaque_program_and_reaches_the_model():
     bash = {"content_id": "CARD.BASH", "semantic_program": opaque, "stats": {"Damage": 8, "VulnerablePower": 2}}
     weaker = dict(bash, stats={"Damage": 8, "VulnerablePower": 1})
     obs = observation(frame(bash))
-    assert len(obs.effects[obs.refs["card:0"]].nodes) == 9
+    assert len(rule_program(obs, "card:0").nodes) == 9
     structured = dict(bash, semantic_program={"kind": "effect", "op": "DAMAGE"})
     assert len(observation(frame(structured)).effects[1].nodes) == 1  # the engine's own program wins
     config = ModelConfig.tiny()
@@ -204,7 +205,7 @@ def event_frame(max_hp=5, damage=20):
 
 
 def displayed_values(obs, ref):
-    nodes = [{f.name: f for f in row} for row in obs.effects[obs.refs[ref]].nodes]
+    nodes = [{f.name: f for f in row} for row in rule_program(obs, ref).nodes]
     return {row["variable"].symbol: row["value"].number for row in nodes if "variable" in row}
 
 
@@ -226,9 +227,9 @@ def test_a_name_an_option_displays_is_the_content_it_names():
     unchanged = deepcopy(original)
     obs = observation(original)
     assert original == unchanged
-    nodes = [{f.name: f.symbol for f in row} for row in obs.effects[obs.refs["option:0"]].nodes]
+    nodes = [{f.name: f.symbol for f in row} for row in rule_program(obs, "option:0").nodes]
     # The option reads "enchant with {Enchantment1} {Enchantment1Amount}": the name is a content, the amount a number.
-    assert {"variable": "variable=Enchantment1", "content_id": "content_id=ENCHANTMENT.SHARP"} in nodes
+    assert any({"variable": "variable=Enchantment1", "content_id": "content_id=ENCHANTMENT.SHARP"}.items() <= node.items() for node in nodes)
     assert displayed_values(observation(naming_frame(None)), "option:0")["variable=Enchantment1"][1] == 0
     # The binding is for the text only: the option's own token is the same whatever it names.
     option = lambda o: sorted(f.symbol for f in o.tokens[o.refs["option:0"]])

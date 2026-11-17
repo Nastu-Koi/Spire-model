@@ -47,12 +47,13 @@ SHARES = {"normal": 3, "elite": 4, "boss": 4}
 
 def quotas(count, shares=SHARES):
     """`count` fights shared among the kinds in proportion to `shares`, each its whole
-    part and the rest one at a time by the largest remainders (ties in the kinds' order)."""
+    part and the rest one at a time by the largest remainders (ties in the kinds' order).
+    """
     total = sum(shares.values())
     # Whole numbers of fights whatever the shares are: the command line gives them as floats.
     quota = {kind: int(count * share // total) for kind, share in shares.items()}
     remainders = sorted(shares, key=lambda kind: -(count * shares[kind] % total))
-    for kind in remainders[:count - sum(quota.values())]:
+    for kind in remainders[: count - sum(quota.values())]:
         quota[kind] += 1
     return quota
 
@@ -62,8 +63,10 @@ def candidates(directory, waves):
     wave, in an order of their own: by wave, segment and fight."""
     rows = []
     for wave in waves:
-        rows += sorted((dict(row, wave=wave) for row in fight_rows(directory, wave)),
-                       key=lambda row: (row["run_id"], row["fight"]))
+        rows += sorted(
+            (dict(row, wave=wave) for row in fight_rows(directory, wave)),
+            key=lambda row: (row["run_id"], row["fight"]),
+        )
     return rows
 
 
@@ -72,15 +75,25 @@ def natural_weights(rows):
     wave, as many as its fights there name."""
     segments = {}
     for row in rows:
-        segments.setdefault((row["wave"], row["character"], row["seed"]), set()).add(row["run_id"])
-    return [1.0 / len(segments[(row["wave"], row["character"], row["seed"])]) for row in rows]
+        segments.setdefault((row["wave"], row["character"], row["seed"]), set()).add(
+            row["run_id"]
+        )
+    return [
+        1.0 / len(segments[(row["wave"], row["character"], row["seed"])])
+        for row in rows
+    ]
 
 
 def _drawn(pairs, rng):
     """`(row, weight)` pairs in the order of a draw without replacement at those weights
     (each the larger of its key u ** (1 / weight) first)."""
-    return [row for _, row in sorted(((rng.random() ** (1.0 / weight), row) for row, weight in pairs),
-                                     key=lambda item: -item[0])]
+    return [
+        row
+        for _, row in sorted(
+            ((rng.random() ** (1.0 / weight), row) for row, weight in pairs),
+            key=lambda item: -item[0],
+        )
+    ]
 
 
 def pick(rows, count, cost, key, priority=PRIORITY, shares=SHARES):
@@ -95,7 +108,11 @@ def pick(rows, count, cost, key, priority=PRIORITY, shares=SHARES):
     (`priority` or `uniform`)."""
     if type(count) is not int or count < 0:
         raise ValueError("Fight groups: a number of fights, 0 or more")
-    if isinstance(priority, bool) or not isinstance(priority, (int, float)) or not 0 <= priority <= 1:
+    if (
+        isinstance(priority, bool)
+        or not isinstance(priority, (int, float))
+        or not 0 <= priority <= 1
+    ):
         raise ValueError("The share of the fights picked by priority is in [0, 1]")
     entered = [row for row in rows if row["path"] is not None]
     picked, kinds = [], {}
@@ -103,18 +120,38 @@ def pick(rows, count, cost, key, priority=PRIORITY, shares=SHARES):
         pool = [row for row in entered if row["kind"] == kind]
         kind_fights = len(pool)
         draw = random.Random(f"{key}:{kind}")
-        pool = _drawn(list(zip(pool, natural_weights(pool))), draw)[:THIN * quota]
+        pool = _drawn(list(zip(pool, natural_weights(pool))), draw)[: THIN * quota]
         # Fights of equal priority are taken in the order of the draw.
         draw.shuffle(pool)
-        ranked = sorted(((row, float(cost(row))) for row in pool), key=lambda item: (not item[0]["died"], -item[1]))
+        ranked = sorted(
+            ((row, float(cost(row))) for row in pool),
+            key=lambda item: (not item[0]["died"], -item[1]),
+        )
         taken = min(quota, len(pool))
         first = min(int(quota * priority + 0.5), taken)
-        picked += [dict(row, cost=price, reason="priority") for row, price in ranked[:first]]
-        picked += [dict(row, cost=price, reason="uniform") for row, price in draw.sample(ranked[first:], taken - first)]
-        kinds[kind] = dict(fights=kind_fights, died=sum(bool(row["died"]) for row in pool), quota=quota,
-                           priority=first, uniform=taken - first, short=quota - taken)
-    account = dict(fights=len(rows), events=len(rows) - len(entered), picked=len(picked), kinds=kinds,
-                   short=[kind for kind, counts in kinds.items() if counts["short"]], natural=dict(thin=THIN))
+        picked += [
+            dict(row, cost=price, reason="priority") for row, price in ranked[:first]
+        ]
+        picked += [
+            dict(row, cost=price, reason="uniform")
+            for row, price in draw.sample(ranked[first:], taken - first)
+        ]
+        kinds[kind] = dict(
+            fights=kind_fights,
+            died=sum(bool(row["died"]) for row in pool),
+            quota=quota,
+            priority=first,
+            uniform=taken - first,
+            short=quota - taken,
+        )
+    account = dict(
+        fights=len(rows),
+        events=len(rows) - len(entered),
+        picked=len(picked),
+        kinds=kinds,
+        short=[kind for kind, counts in kinds.items() if counts["short"]],
+        natural=dict(thin=THIN),
+    )
     return picked, account
 
 
@@ -139,8 +176,20 @@ def jobs(picked, size=SIZE):
         level = {} if row.get("ascension") is None else dict(ascension=row["ascension"])
         segments = group_size(size, row["kind"])
         for number in range(segments):
-            found.append((row["character"], dict(seed=row["seed"], run_id=f"{group}-{number}", group=group,
-                                                 resume=row["path"], until_fight_end=True, **level), None))
+            found.append(
+                (
+                    row["character"],
+                    dict(
+                        seed=row["seed"],
+                        run_id=f"{group}-{number}",
+                        group=group,
+                        resume=row["path"],
+                        until_fight_end=True,
+                        **level,
+                    ),
+                    None,
+                )
+            )
     return found
 
 
@@ -155,11 +204,29 @@ def wave_summary(directory):
     if not path.is_file():
         return None
     summary = json.loads(path.read_text(encoding="utf-8"))
-    return summary if summary.get("kind") == "fight_groups_wave" and summary.get("format") == FORMAT else None
+    return (
+        summary
+        if summary.get("kind") == "fight_groups_wave"
+        and summary.get("format") == FORMAT
+        else None
+    )
 
 
-def sample_fight_groups(samplers, runner, directory, count, *, cost, key, size=SIZE, priority=PRIORITY,
-                        shares=SHARES, shard_samples=2000, on_run=None):
+def sample_fight_groups(
+    samplers,
+    runner,
+    directory,
+    count,
+    *,
+    cost,
+    key,
+    size=SIZE,
+    priority=PRIORITY,
+    shares=SHARES,
+    shard_samples=2000,
+    on_run=None,
+    target_macros=None,
+):
     """Pick `count` fights of the finished round in `directory` (`pick`, by `cost` and
     seeded by `key`) and play each `size` times from its entry save, to the fight's end,
     by the sampling processes `samplers` with `runner` (the round's policy, its fights
@@ -171,13 +238,27 @@ def sample_fight_groups(samplers, runner, directory, count, *, cost, key, size=S
     if summary is None:
         raise FileNotFoundError(f"{directory} holds no finished round")
     if not summary.get("fight_entries"):
-        raise ValueError("Fight groups are picked from the fights a round recorded: play it with fight entries")
+        raise ValueError(
+            "Fight groups are picked from the fights a round recorded: play it with fight entries"
+        )
     if runner.greedy_fights:
-        raise ValueError("The segments of fight groups draw their decisions: not with greedy fights")
-    if any(type(n) is not int or n < 2 for n in (size.values() if isinstance(size, dict) else [size])):
+        raise ValueError(
+            "The segments of fight groups draw their decisions: not with greedy fights"
+        )
+    if any(
+        type(n) is not int or n < 2
+        for n in (size.values() if isinstance(size, dict) else [size])
+    ):
         raise ValueError("A fight group has at least two segments")
-    plan = dict(count=count, size=size, priority=priority, key=key, temperature=dict(runner.temperatures),
-                policy_digest=runner.digest)
+    plan = dict(
+        count=count,
+        size=size,
+        priority=priority,
+        key=key,
+        temperature=dict(runner.temperatures),
+        policy_digest=runner.digest,
+        target_macros=target_macros,
+    )
     # Named only when not the default, so that a round played before goes on as it was.
     if shares != SHARES:
         plan["shares"] = dict(shares)
@@ -195,12 +276,21 @@ def sample_fight_groups(samplers, runner, directory, count, *, cost, key, size=S
     if partial:
         picked, account = stored["picks"], stored["account"]
     else:
-        picked, account = pick(candidates(directory, summary["waves"]), count, cost, key, priority, shares)
+        picked, account = pick(
+            candidates(directory, summary["waves"]), count, cost, key, priority, shares
+        )
         wave.mkdir(parents=True)
         # Before anything is played: a wave cut off goes on with the same fights.
         stage = wave / (PICKS + ".tmp")
-        stage.write_text(json.dumps(dict(plan=plan, account=account, picks=picked), ensure_ascii=False,
-                                    allow_nan=False) + "\n", encoding="utf-8")
+        stage.write_text(
+            json.dumps(
+                dict(plan=plan, account=account, picks=picked),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         stage.replace(wave / PICKS)
     played = jobs(picked, size)
     begun = time.monotonic()
@@ -213,18 +303,51 @@ def sample_fight_groups(samplers, runner, directory, count, *, cost, key, size=S
         if on_run:
             on_run(WAVE, index, run)
 
+    batch_number = 0
+    scheduled = len(played)
     try:
-        if pending:
-            samplers.collect(runner, pending, sample=True, on_run=arrived, layout=SEGMENTS)
+        while True:
+            if pending:
+                samplers.collect(
+                    runner, pending, sample=True, on_run=arrived, layout=SEGMENTS
+                )
+            collected = sum(writer.phases.values())
+            if target_macros is None or collected >= target_macros:
+                break
+            if not picked or collected == 0:
+                raise ValueError(
+                    "Fight sampling cannot reach its macro target with no usable decisions"
+                )
+            batch_number += 1
+            fresh = jobs(
+                [
+                    dict(row, run_id=row["run_id"] + f":fresh-{batch_number}")
+                    for row in picked
+                ],
+                size,
+            )
+            scheduled += len(fresh)
+            pending = [job for job in fresh if job[1]["run_id"] not in writer.done]
+            if batch_number > 10000:
+                raise ValueError("Fight target made no bounded progress")
     finally:
-        # A wave cut off keeps readable shards and index, and no summary.
         writer.close_files()
     collector = getattr(samplers, "timing", None) if pending else None
-    finished = dict(kind="fight_groups_wave", format=FORMAT, wave=WAVE, plan=plan, picks=account,
-                    segments=len(played), **writer.tally(), fights=writer.fights.summary(),
-                    seconds=round(time.monotonic() - begun, 1), collector=collector)
+    finished = dict(
+        kind="fight_groups_wave",
+        format=FORMAT,
+        wave=WAVE,
+        plan=plan,
+        picks=account,
+        segments=scheduled,
+        target_macros=target_macros,
+        collected_macros=sum(writer.phases.values()),
+        **writer.tally(),
+        fights=writer.fights.summary(),
+        seconds=round(time.monotonic() - begun, 1),
+        collector=collector,
+    )
     write_summary(wave, finished)
     summary["fight_groups"] = finished
     write_summary(directory, summary)
     return summary
-

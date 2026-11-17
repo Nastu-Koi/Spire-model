@@ -78,11 +78,36 @@ def merges_cards(config):
 class Vocabulary:
     """Frozen, checkpointed tables: field symbols, field names and relation roles."""
 
-    def __init__(self, symbols=None, capacity=16384, *, fields=(), relations=(),
-                 field_capacity=512, relation_capacity=128, ordered=False, merge_cards=False):
-        self.symbols = tuple(symbols) if ordered else tuple(
-            ["<pad>", "<unknown>"] + sorted(set(symbols or []) - {"<pad>", "<unknown>"}))
-        if self.symbols[:2] != ("<pad>", "<unknown>") or len(set(self.symbols)) != len(self.symbols):
+    def __init__(
+        self,
+        symbols=None,
+        capacity=16384,
+        *,
+        fields=(),
+        relations=(),
+        field_capacity=512,
+        relation_capacity=128,
+        ordered=False,
+        merge_cards=True,
+        monster_behavior=True,
+        complex_threshold=32,
+        complex_summaries=4,
+    ):
+        self.complex_threshold = complex_threshold
+        self.complex_summaries = complex_summaries
+        if not monster_behavior:
+            raise ValueError("Version 6 always includes monster behavior")
+        self.symbols = (
+            tuple(symbols)
+            if ordered
+            else tuple(
+                ["<pad>", "<unknown>"]
+                + sorted(set(symbols or []) - {"<pad>", "<unknown>"})
+            )
+        )
+        if self.symbols[:2] != ("<pad>", "<unknown>") or len(set(self.symbols)) != len(
+            self.symbols
+        ):
             raise ValueError("Invalid frozen symbol table")
         if len(self.symbols) > capacity:
             raise ValueError(
@@ -97,35 +122,90 @@ class Vocabulary:
         # Frames are read with the cards that read alike merged (structure version 4,
         # `observation`); a vocabulary that reads them so is told apart by its digest.
         self.merge_cards = merge_cards
+        self.monster_behavior = monster_behavior
+        from main.encoding import behavior
+
         self._digest = fingerprint(
-            [self.symbols, self.fields.names, field_capacity, self.relations.names, relation_capacity]
+            [
+                self.symbols,
+                self.fields.names,
+                field_capacity,
+                self.relations.names,
+                relation_capacity,
+                complex_threshold,
+                complex_summaries,
+            ]
             + (["merge_cards"] if merge_cards else [])
+            + (["monster_behavior", behavior.digest()] if monster_behavior else [])
+        )
+
+    @property
+    def reading(self):
+        return dict(
+            merge_cards=self.merge_cards,
+            monster_behavior=self.monster_behavior,
+            complex_threshold=self.complex_threshold,
+            complex_summaries=self.complex_summaries,
         )
 
     @classmethod
     def from_frames(cls, frames, config):
-        symbols, fields, relations = names_from_frames(frames, merge_cards=merges_cards(config))
-        return cls(symbols, config.vocabulary_size, fields=fields, relations=relations,
-                   field_capacity=config.field_size, relation_capacity=config.relation_size,
-                   merge_cards=merges_cards(config))
+        symbols, fields, relations = names_from_frames(
+            frames,
+            merge_cards=merges_cards(config),
+            monster_behavior=config.monster_behavior,
+            complex_threshold=config.complex_threshold,
+            complex_summaries=config.complex_summaries,
+        )
+        return cls(
+            symbols,
+            config.vocabulary_size,
+            fields=fields,
+            relations=relations,
+            field_capacity=config.field_size,
+            relation_capacity=config.relation_size,
+            merge_cards=merges_cards(config),
+            monster_behavior=config.monster_behavior,
+            complex_threshold=config.complex_threshold,
+            complex_summaries=config.complex_summaries,
+        )
 
     @classmethod
     def from_state(cls, state, config):
-        return cls(state["symbols"], config.vocabulary_size, fields=state["fields"],
-                   relations=state["relations"], field_capacity=config.field_size,
-                   relation_capacity=config.relation_size, ordered=True, merge_cards=merges_cards(config))
+        return cls(
+            state["symbols"],
+            config.vocabulary_size,
+            fields=state["fields"],
+            relations=state["relations"],
+            field_capacity=config.field_size,
+            relation_capacity=config.relation_size,
+            ordered=True,
+            merge_cards=merges_cards(config),
+            monster_behavior=config.monster_behavior,
+            complex_threshold=config.complex_threshold,
+            complex_summaries=config.complex_summaries,
+        )
 
     def expanded(self):
         """Add current public schema symbols in spare rows, preserving every old ID."""
-        required, _, _ = names_from_frames((), merge_cards=self.merge_cards)
-        return Vocabulary(list(self.symbols) + sorted(required - self.lookup.keys()), self.capacity,
-                          fields=self.fields.names, relations=self.relations.names,
-                          field_capacity=self.fields.capacity, relation_capacity=self.relations.capacity,
-                          ordered=True, merge_cards=self.merge_cards)
+        required, _, _ = names_from_frames((), **self.reading)
+        return Vocabulary(
+            list(self.symbols) + sorted(required - self.lookup.keys()),
+            self.capacity,
+            fields=self.fields.names,
+            relations=self.relations.names,
+            field_capacity=self.fields.capacity,
+            relation_capacity=self.relations.capacity,
+            ordered=True,
+            **self.reading,
+        )
 
     def state(self):
-        return {"symbols": list(self.symbols), "fields": list(self.fields.names),
-                "relations": list(self.relations.names)}
+        return {
+            "symbols": list(self.symbols),
+            "fields": list(self.fields.names),
+            "relations": list(self.relations.names),
+        }
 
     def encode(self, symbol):
         result = self.lookup.get(symbol)
@@ -137,7 +217,10 @@ class Vocabulary:
     def unregistered(self):
         """Missing symbols (prefixed symbol:), field names and relation roles."""
         return sorted(
-            self._reported | self._unknown_symbols | self.fields.unregistered.keys() | self.relations.unregistered.keys()
+            self._reported
+            | self._unknown_symbols
+            | self.fields.unregistered.keys()
+            | self.relations.unregistered.keys()
         )
 
     def report(self, names):
@@ -149,7 +232,14 @@ class Vocabulary:
         return self._digest
 
 
-def names_from_frames(frames, *, merge_cards=False):
+def names_from_frames(
+    frames,
+    *,
+    merge_cards=True,
+    monster_behavior=True,
+    complex_threshold=32,
+    complex_summaries=4,
+):
     """Field symbols, field names and relation roles to freeze into a vocabulary."""
     # Schema categories are public constants. Initializing from only a Neow
     # snapshot must not collapse combat/map/shop phases to the same unknown ID.
@@ -172,6 +262,9 @@ def names_from_frames(frames, *, merge_cards=False):
         "op": "OPAQUE_RULE REVEAL",
         "shape": "cell square",
     }
+    categories["entity_type"] += " rule_channel entity_component"
+    categories["rule_kind"] = "effect text map monster"
+    categories["component_kind"] = " ".join(sorted(CONTAINERS))
     from main.env.public_history import PROBABILITY_SCOPES
 
     categories["scope"] = " ".join(PROBABILITY_SCOPES)
@@ -204,7 +297,13 @@ def names_from_frames(frames, *, merge_cards=False):
     ]:
         symbols.update({f"{name}=True", f"{name}=False"})
     # Selection progress on the global token and selected entities.
-    for name in ["selected_order", "min_total", "max_total", "selected_count", "remaining_required"]:
+    for name in [
+        "selected_order",
+        "min_total",
+        "max_total",
+        "selected_count",
+        "remaining_required",
+    ]:
         symbols.add(f"{name}=<number>")
     from main.encoding import rules
 
@@ -212,13 +311,38 @@ def names_from_frames(frames, *, merge_cards=False):
     # The alternatives of a card reward have no model of their own; the reward
     # screen's text table names them.
     symbols.update("content_id=" + name for name in rules.reward_alternatives())
-    fields = set(ENTITY_FIELDS) | CONTAINERS | {"empty", "selected", "selected_order"}
+    from main.encoding.entities import DERIVED
+
+    categories_extra = {
+        "entity_type": "rule_channel entity_component",
+        "rule_kind": "monster map effect text",
+    }
+    for name, values in categories_extra.items():
+        symbols.update(f"{name}={v}" for v in values.split())
+    symbols.update(f"{name}=<number>" for name in DERIVED)
+    fields = (
+        set(DERIVED)
+        | {"rule_kind", "component_kind"}
+        | set(ENTITY_FIELDS)
+        | CONTAINERS
+        | {"empty", "selected", "selected_order"}
+    )
     if merge_cards:
         # The cards a merged token stands for (structure version 4); registered only
         # where frames are read so, leaving every other table as it was.
         fields.add("copies")
         symbols.add("copies=<number>")
+    from main.encoding.entities import DERIVED
+
+    fields.update(DERIVED | {"rule_kind", "component_kind"})
+    for name in DERIVED:
+        symbols.add(name + "=<number>")
     fields.update(rules.TEXT_FIELDS)
+    if monster_behavior:
+        from main.encoding import behavior
+
+        symbols.update(behavior.symbols())
+
     # Every public field may be a number or a flag, whichever frames were seen.
     for name in ENTITY_FIELDS:
         symbols.update((f"{name}=<number>", f"{name}=True", f"{name}=False"))
@@ -238,8 +362,16 @@ def names_from_frames(frames, *, merge_cards=False):
     relations.update(rules.TEXT_RELATIONS)
     for role in REFERENCE_ROLES + ENGINE_RELATIONS:
         relations.update((role, "reverse_" + role))
+    if monster_behavior:
+        relations.update(behavior.RELATIONS)
     for frame in frames:
-        obs = observation(frame)
+        obs = observation(
+            frame,
+            merge_cards=merge_cards,
+            monster_behavior=monster_behavior,
+            complex_threshold=complex_threshold,
+            complex_summaries=complex_summaries,
+        )
         rows = (
             obs.tokens
             + [n for e in obs.effects for n in e.nodes]
@@ -257,8 +389,15 @@ def names_from_frames(frames, *, merge_cards=False):
     for symbol in list(symbols):
         for kind in ("enchantment", "affliction", "encounter"):
             if symbol.startswith(f"content_id={kind.upper()}."):
-                symbols.add(kind + symbol[len("content_id"):])
+                symbols.add(kind + symbol[len("content_id") :])
         # An option names a card, relic, potion or enchantment it gives, takes or applies.
-        if symbol.startswith(("content_id=CARD.", "content_id=RELIC.", "content_id=POTION.", "content_id=ENCHANTMENT.")):
-            symbols.add("names" + symbol[len("content_id"):])
+        if symbol.startswith(
+            (
+                "content_id=CARD.",
+                "content_id=RELIC.",
+                "content_id=POTION.",
+                "content_id=ENCHANTMENT.",
+            )
+        ):
+            symbols.add("names" + symbol[len("content_id") :])
     return symbols, fields, relations
