@@ -129,38 +129,48 @@ public enum Placement { Unknown, Top, Bottom }
 
 public sealed class DrawKnowledge<T> where T : class
 {
-    private List<T?> _slots = new();
-    public void Invalidate(int count) => _slots = Enumerable.Repeat<T?>(null, count).ToList();
-    public void SynchronizeCount(int count) { if (_slots.Count != count) Invalidate(count); }
+    private readonly List<(T Card, int Min, int Max)> _ordered = new();
+    private int _count;
+
+    public void Invalidate(int count) { _ordered.Clear(); _count = count; }
+    public void SynchronizeCount(int count) { if (_count != count) Invalidate(count); }
 
     public void Added(T card, Placement placement, int countBefore)
     {
         SynchronizeCount(countBefore);
-        switch (placement)
+        for (int i = 0; i < _ordered.Count; i++)
         {
-            case Placement.Top: _slots.Insert(0, card); break;
-            case Placement.Bottom: _slots.Add(card); break;
-            default: Invalidate(countBefore + 1); break;
+            var (old, min, max) = _ordered[i];
+            _ordered[i] = (old, min + (placement == Placement.Top ? 1 : 0),
+                max + (placement == Placement.Bottom ? 0 : 1));
         }
+        if (placement == Placement.Top) _ordered.Insert(0, (card, 0, 0));
+        if (placement == Placement.Bottom) _ordered.Add((card, countBefore, countBefore));
+        _count++;
     }
 
     public void Removed(T card, int countBefore)
     {
         SynchronizeCount(countBefore);
-        int known = _slots.FindIndex(c => ReferenceEquals(c, card));
-        if (known >= 0) { _slots.RemoveAt(known); return; }
-        int first = _slots.FindIndex(c => c == null), last = _slots.FindLastIndex(c => c == null);
-        if (first < 0) { Invalidate(Math.Max(0, countBefore - 1)); return; }
-        // The revealed removed card could occupy ANY unknown slot. Keep only
-        // positions shared by every possibility; never consult its actual index.
-        _slots = Enumerable.Range(0, countBefore - 1)
-            .Select(i => i < first ? _slots[i] : i >= last ? _slots[i + 1] : null).ToList();
+        int removed = _ordered.FindIndex(x => ReferenceEquals(x.Card, card));
+        for (int i = 0; i < _ordered.Count; i++)
+        {
+            var (old, min, max) = _ordered[i];
+            // An unidentified removal preserves the known prefix/suffix order.
+            _ordered[i] = removed >= 0
+                ? (old, min - (i > removed ? 1 : 0), max - (i > removed ? 1 : 0))
+                : (old, Math.Max(i, min - 1), Math.Min(max, countBefore - 1 - (_ordered.Count - i)));
+        }
+        if (removed >= 0) _ordered.RemoveAt(removed);
+        _count = Math.Max(0, countBefore - 1);
     }
 
-    public IEnumerable<(T Card, int Position)> KnownPositions(int count)
+    public IEnumerable<(T Card, int Min, int Max)> KnownRanges(int count)
     {
         SynchronizeCount(count);
-        return _slots.Select((card, i) => (card, i)).Where(p => p.card != null)
-            .Select(p => (p.card!, p.i)).ToArray();
+        return _ordered;
     }
+
+    public IEnumerable<(T Card, int Position)> KnownPositions(int count) =>
+        KnownRanges(count).Where(x => x.Min == x.Max).Select(x => (x.Card, x.Min));
 }

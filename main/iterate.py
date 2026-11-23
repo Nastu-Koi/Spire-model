@@ -485,6 +485,7 @@ class Driver:
         self.learner = self.history = self.values = self.value_vocabulary = None
         # The sampling processes of every round, forked before anything is trained.
         self.pool = None
+        self._segment_cache = None
         self.resumed = False  # the policy in hand is this run's own (`load`)
         self.at = {}  # the round and the step under way, for the status
         self.output.mkdir(parents=True, exist_ok=True)
@@ -661,6 +662,7 @@ class Driver:
             ascension=learner.config.ascension,
             temperatures=learner.config.temperatures,
             greedy_fights=greedy_fights,
+            record_outside_values=greedy_fights,
             iteration=iteration,
         )
 
@@ -703,7 +705,10 @@ class Driver:
         return self.groups / f"round-{iteration}" / WAVE
 
     def segments(self, iteration):
-        return read_waves(self.groups / f"round-{iteration}", [WAVE])[WAVE]
+        if self._segment_cache is None or self._segment_cache[0] != iteration:
+            segments = read_waves(self.groups / f"round-{iteration}", [WAVE])[WAVE]
+            self._segment_cache = (iteration, segments)
+        return self._segment_cache[1]
 
     # ---- Steps ----
 
@@ -792,18 +797,31 @@ class Driver:
         return fight_groups_result(summary["fight_groups"], directory, self.settings)
 
     def advantages(self, iteration):
-        """Every outside decision's V, read before this round has taught the value network anything,
-        and its GAE, in the wave's advantage file."""
+        """Write GAE from each outside decision's sampling-time baseline.
+
+        Older waves may need values from the still-unmodified policy.
+        """
         began = time.monotonic()
-        table = self.values.read(RunShards(self.wave(iteration)), self.value_vocabulary)
+        segments = self.segments(iteration)
+        fallback = {}
+        if any(d.sampled_value is None for segment in segments for d in segment.decisions):
+            recorded = {
+                (segment.run_id, d.index)
+                for segment in segments for d in segment.decisions
+                if d.sampled_value is not None
+            }
+            fallback = self.values.read(
+                RunShards(self.wave(iteration)), self.value_vocabulary, skip=recorded
+            )
         read = time.monotonic() - began
         runs, returns, values, gaes = {}, [], [], []
         by_act = defaultdict(lambda: ([], []))
-        for segment in self.segments(iteration):
+        for segment in segments:
             if not segment.decisions:
                 continue
             outcome = RETURNS[segment.outcome]
-            seen = [table[segment.run_id, d.index] for d in segment.decisions]
+            seen = [d.sampled_value if d.sampled_value is not None else fallback[segment.run_id, d.index]
+                    for d in segment.decisions]
             found = gae(seen, outcome, self.settings.lam)
             runs[segment.run_id] = [
                 (d.index, v, a)

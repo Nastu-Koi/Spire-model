@@ -237,9 +237,11 @@ def test_the_map_names_the_bosses_of_the_act():
         shown = offer("FEED", "ANGER")
         shown["state"]["run"].update(run)
         shown["state"]["map"] = [dict(col=3, row=17, type="Boss", children=[]),
-                                 dict(col=3, row=15, type="RestSite", children=[dict(col=3, row=16)]),
+                                 dict(col=3, row=15, type="RestSite", quest_marker=True, children=[dict(col=3, row=16)]),
                                  dict(col=3, row=16, type="Boss", children=[dict(col=3, row=17)])]
         frame = live_frame(shown)[0]
+        nodes = {e["floor"]: e for e in frame["public"]["entities"] if e["entity_type"] == "map_node"}
+        assert nodes[15]["quest_marker"] is True and "quest_marker" not in nodes[16]
         return {e["floor"]: e.get("encounter") for e in frame["public"]["entities"] if e["entity_type"] == "map_node"}
     # In the order they are fought, whatever order the nodes arrive in.
     assert named(boss="QUEEN_BOSS", second_boss="AEONGLASS_BOSS") == {
@@ -267,3 +269,103 @@ def test_a_recorded_card_being_played_is_in_the_play_zone():
     for old in ([], {"Type": "Play"}):
         hero["combat"]["play"] = old
         assert not played()
+
+
+def test_midplay_source_has_target_and_remaining_replays():
+    from main.steam.snapshot import PublicSnapshot
+
+    state = message("combat_play", [], {})["state"]
+    playing = dict(card("HEADBUTT", "p"), resolving_target="foe", remaining_replays=2)
+    state["players"][0]["combat"] = dict(play=[playing])
+    state["combat"] = dict(in_progress=True, enemies=[dict(id="SHRINKER_BEETLE", instance_id="foe")])
+    snapshot = PublicSnapshot(state)
+    source = next(e for e in snapshot.entities if e.get("zone") == "play" and e.get("entity_type") == "card")
+    assert source["remaining_replays"] == 2
+    assert dict(source=source["ref"], target=snapshot.refs["foe"], role="target") in snapshot.relations
+
+
+def test_random_attack_uses_one_hit_count_for_all_eligible_targets():
+    attack = dict(command="play_card", args=dict(card_instance_id="hand-card", previews=[
+        dict(target=key, value=dict(damage=damage, hit_scope="if_hit", hits=3))
+        for key, damage in (("a", 4), ("b", 6))
+    ]))
+    screen = message("combat_play", [attack], {})
+    screen["state"]["players"][0]["combat"] = dict(hand=[card("SWORD_BOOMERANG", "hand-card")])
+    screen["state"]["combat"] = dict(in_progress=True, enemies=[
+        dict(id="SHRINKER_BEETLE", instance_id=key) for key in ("a", "b")
+    ])
+    frame, _ = live_frame(screen)
+    candidate, = frame["legal"]["candidates"]
+    assert candidate["hits"] == 3 and candidate["target_refs"] == []
+    assert [p["damage"] for p in candidate["public_previews"]] == [4, 6]
+    assert all("hits" not in p for p in candidate["public_previews"])
+
+
+def test_combat_counter_fields_reach_model_and_old_recordings_stay_unknown():
+    from main.encoding.representation import observation
+    from main.steam.snapshot import PublicSnapshot
+
+    state = message("combat_play", [], {})["state"]
+    hero = state["players"][0]
+    hero["creature"]["powers"] = [
+        dict(id=name, amount=stacks, show_counter=True, counter=icon)
+        for name, stacks, icon in (("JUGGLING_POWER", 2, 2), ("NOSTALGIA_POWER", 4, 4),
+                                   ("ECHO_FORM_POWER", 2, 2), ("PHANTOM_BLADES_POWER", 1, 1),
+                                   ("PANACHE_POWER", 7, 2))
+    ]
+    hero["combat"] = dict(energy=3, public_counters=dict(
+        attacks_played_this_turn=2, skills_played_this_turn=1,
+        play_series_this_turn=1, shivs_finished_this_turn=0))
+    hero["combat"]["hand"] = [dict(card("BOLAS", "b"), public_plays=dict(
+        instance_plays_this_turn=0, instance_plays_last_player_turn=1))]
+    hero["creature"]["powers"].append(dict(id="VOID_FORM_POWER", amount=3, remaining_free_plays=2))
+    hero["relics"] = [dict(id="METRONOME", show_counter=False, status="Normal",
+                           public_flashes=dict(flashes_this_combat=1, flashes_this_round=0))]
+    state["combat"] = dict(in_progress=True, round=2, enemies=[dict(
+        id="SHRINKER_BEETLE", instance_id="beetle", public_hits=dict(hits_from_player_this_turn=2,
+                                                                     hits_from_allies_this_turn=0))])
+
+    def entities():
+        snap = PublicSnapshot(state)
+        obs = observation({"public": {"phase": "combat", "entities": snap.entities, "memory": snap.memory,
+                                      "relations": snap.relations}, "legal": {"candidates": []}})
+        return {e["content_id"]: e for e in obs._source[0] if "content_id" in e}
+
+    rows = entities()
+    assert rows["POWER.JUGGLING_POWER"]["remaining"] == 1
+    assert rows["POWER.NOSTALGIA_POWER"]["remaining"] == 1
+    assert rows["POWER.ECHO_FORM_POWER"]["remaining"] == 1
+    assert rows["POWER.PHANTOM_BLADES_POWER"]["remaining"] == 1
+    assert (rows["POWER.PANACHE_POWER"]["stacks"], rows["POWER.PANACHE_POWER"]["counter"]) == (7, 2)
+    assert rows["POWER.VOID_FORM_POWER"]["remaining"] == 2
+    assert rows["CARD.BOLAS"]["instance_plays_last_player_turn"] == 1
+    assert rows["MONSTER.SHRINKER_BEETLE"]["hits_from_player_this_turn"] == 2
+    metronome = rows["RELIC.METRONOME"]
+    assert (metronome["remaining"], metronome["flashes_this_combat"], metronome["flashes_this_round"]) == (0, 1, 0)
+    del hero["combat"]["public_counters"]
+    del hero["relics"][0]["show_counter"]
+    rows = entities()
+    assert rows["POWER.JUGGLING_POWER"]["remaining"] == {"known": False}
+    assert rows["RELIC.METRONOME"]["remaining"] == {"known": False}
+
+
+def test_infinite_health_and_enemy_power_progress_survive_steam_conversion():
+    from main.steam.snapshot import PublicSnapshot
+
+    state = message("combat_play", [], {})["state"]
+    giant = dict(id="WATERFALL_GIANT", hp=999999990, max_hp=999999999,
+                 powers=[dict(id="SKITTISH_POWER", amount=7, public_progress={"used": False})])
+    state["combat"] = dict(in_progress=True, round=2, enemies=[giant])
+
+    def entities():
+        snapshot = PublicSnapshot(state)
+        return {e["entity_type"]: e for e in snapshot.entities}
+
+    enemy = entities()["enemy"]
+    assert enemy["hp_display"] == "InfiniteWithoutNumbers" and enemy["hp"] is enemy["max_hp"] is None
+    assert entities()["power"]["used"] is False
+    del giant["powers"][0]["public_progress"]
+    assert "used" not in entities()["power"]
+    giant.update(hp_display="InfiniteWithNumbers", hp=4, max_hp=100)
+    enemy = entities()["enemy"]
+    assert (enemy["hp_display"], enemy["hp"], enemy["max_hp"]) == ("InfiniteWithNumbers", 4, 100)

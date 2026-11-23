@@ -440,7 +440,10 @@ public partial class RunSimulator
                         var id = rEl.GetString();
                         if (id == null) continue;
                         var model = ModelDb.GetById<RelicModel>(new ModelId("RELIC", id));
-                        if (model != null) list.Add(model.ToMutable());
+                        if (model == null) continue;
+                        var relic = model.ToMutable();
+                        relic.Owner = player;
+                        list.Add(relic);
                     }
                 }
             }

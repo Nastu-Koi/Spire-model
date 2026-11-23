@@ -1,0 +1,95 @@
+"""Reviewed positive mechanism labels and source-backed bindings for the pinned game."""
+
+from functools import lru_cache
+import hashlib
+import json
+from pathlib import Path
+
+CATALOG = Path(__file__).with_name("reviewed_mechanisms.json")
+FIELDS = {"mechanism", "enchantment.mechanism", "affliction.mechanism"}
+# These entities name their own model or an item actually offered to the player.
+MODELS = {"card", "enemy", "monster", "summon", "event", "potion", "power", "relic",
+          "orb", "enchantment", "affliction", "shop_item", "reward"}
+APPLY_TAG = "operation.apply_power"
+PLAY_TAG = "trigger.on_use_or_play"
+
+
+@lru_cache(maxsize=1)
+def _read():
+    raw = CATALOG.read_bytes()
+    data = json.loads(raw)
+    if data["version"] != 1:
+        raise ValueError("Unknown reviewed mechanism catalog version")
+    return data, hashlib.sha256(raw).hexdigest()
+
+
+def catalog():
+    return _read()[0]
+
+
+def digest():
+    return _read()[1]
+
+
+def symbols():
+    data = catalog()
+    return ({"mechanism=" + code for code in data["definitions"]}
+            | {"content_id=" + app["power"] for app in data["applications"].values()}
+            | {"op=APPLY_POWER", "target_type=Self"})
+
+
+def visible_id(entity, field="content_id"):
+    if (any(entity.get(flag) is False for flag in ("known", "revealed", "applicable"))
+            or any((entity.get(mask) or {}).get(field) is False for mask in ("known_masks", "applicable_masks"))):
+        return None
+    value = entity.get(field)
+    return value if isinstance(value, str) else None
+
+
+def add_labels(entity):
+    kind = entity.get("entity_type")
+    if kind == "entity_component":
+        kind = entity.get("component_type")
+    if kind not in MODELS:
+        return
+    models = catalog()["models"]
+    for key in (("content_id", "enchantment", "affliction") if kind == "card" else ("content_id",)):
+        tags = models.get(visible_id(entity, key))
+        if tags:
+            field = "mechanism" if key == "content_id" else key + ".mechanism"
+            entity[field] = tags
+
+
+def apply_power_node(content, values):
+    binding = catalog()["applications"].get(content)
+    if binding is None:
+        return None
+    if "variable" in binding:
+        amount = values.get(binding["variable"].lower())
+        if type(amount) not in (int, float):
+            amount = None
+        elif binding.get("integer"):
+            amount = int(amount)
+    else:
+        amount = binding["amount"]
+    return {"op": "APPLY_POWER", "mode": "apply", "timing": "resolution", "target_type": "Self",
+            "content_id": binding["power"], "amount": amount, "mechanism": [APPLY_TAG, PLAY_TAG]}
+
+
+def clause_label(node, accepted):
+    """Bind a reviewed label only where a parsed clause itself identifies that role."""
+    op, mode = node["op"], node["mode"]
+    if mode == "apply":
+        tag = {"DRAW": "operation.draw_cards", "BLOCK": "operation.gain_block",
+               "DAMAGE": "operation.deal_damage", "DISCARD": "operation.move_cards"}.get(op, "operation." + op.lower())
+    elif mode == "trigger":
+        tag = {"DRAW": "trigger.card_drawn", "BLOCK": "trigger.block",
+               "DAMAGE": "trigger.hp_or_damage", "DISCARD": "trigger.card_moved_or_created"}.get(op)
+    elif mode == "prohibit" and op == "DRAW":
+        tag = "operation.prevent_draw"
+    elif mode == "prohibit" and op == "DISCARD" and node.get("quantity") == "hand" and node.get("timing") == "turn_end":
+        tag = "operation.retain_hand"
+    else:
+        return
+    if tag in accepted:
+        node["mechanism"] = tag

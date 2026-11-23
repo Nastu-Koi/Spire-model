@@ -1,6 +1,6 @@
 # demos：示范生成（spire_codex_data）
 
-`spire_codex_data/` 是独立的示范生成管线，生成独立监督样本（导出成 `independent-training.jsonl.gz`）。它引用 `main` 的环境代码（控制分工、协议、公开历史、存档、种子分组），用 `combat_solver_cli` 求解战斗；`main` 不引用它，训练也不读它的产出（[architecture](../architecture.md#外部工具示范生成与求解器)）。主线里用到的只有一处：战斗评估集上求解器打的结果（`entry_battles run` 的输出），`fight-eval` 读它作对照。来源有两种：
+`spire_codex_data/` 是独立的示范生成管线，生成独立监督样本（导出成 `independent-training.jsonl.gz`）。它引用 `main` 的环境代码（控制分工、协议、公开历史、存档、种子分组），用 `combat_solver_cli` 求解战斗；`main` 不引用它，训练也不读它的产出（[架构](../architecture.md#执行缓存与恢复)）。主线里用到的只有一处：战斗评估集上求解器打的结果（`entry_battles run` 的输出），`fight-eval` 读它作对照。来源有两种：
 
 - **摘要锚点**：从 Spire Codex 公开的 `v0.111.0 / 单人 / 标准 / 胜利` 对局里，只用对局摘要（`.run`）逐节点重建状态，每个决策在原生引擎里从对应的节点边界单独开始。操作回放只用来审计来源和核对结果，不参与生成。本文除最后一节外都讲这一种。
 - **入场存档的战斗**：求解器重打策略打过的战斗，从这场战斗的入场存档进入（见[下文](#入场存档的战斗)）。
@@ -216,7 +216,7 @@ SPIRE_CODEX_DATA_NATIVE_TESTS=1 python3 -m pytest spire_codex_data/tests -q   # 
 
 ## 入场存档的战斗
 
-`entry_battles.py` 让求解器重打策略自己打过的战斗：作战斗示范，或作战斗评估集上的对照（`fight-eval` 读它的输出，见 [play](play.md#战斗评估集)）。来源是训练的整局轮记下的[入场存档](env.md#入场存档)（格式见 [play](play.md#整局轮)），或战斗评估集的 `saves/`；打哪些战斗由一份 `selection.json` 给出（战斗评估集的 `fights.json` 就是这个格式）：`fights` 每项带 `id`、入场存档的 `path`（相对于 selection 所在目录或它的某一级上级目录）、`character`、`seed`、`ascension`、`kind`、`act`、`floor`；`extra` 同样格式，只打、只汇总、不导出。整局轮写的入场存档只有 `at`、`save`、`fight`，所属对局（角色、种子、难度）取 selection 这一行的。
+`entry_battles.py` 让求解器重打策略自己打过的战斗：作战斗示范，或作战斗评估集上的对照（`fight-eval` 读它的输出，见 [play](play.md#评估)）。来源是训练的整局轮记下的[入场存档](env.md#入场存档)（格式见 [play](play.md#分片与摘要)），或战斗评估集的 `saves/`；打哪些战斗由一份 `selection.json` 给出（战斗评估集的 `fights.json` 就是这个格式）：`fights` 每项带 `id`、入场存档的 `path`（相对于 selection 所在目录或它的某一级上级目录）、`character`、`seed`、`ascension`、`kind`、`act`、`floor`；`extra` 同样格式，只打、只汇总、不导出。整局轮写的入场存档只有 `at`、`save`、`fight`，所属对局（角色、种子、难度）取 selection 这一行的。
 
 - **进入**：两个原生进程都用 `resume_fight` 按存档进入（契约 `initialization=fight-resume-v1`），卡组、遗物与计数按存档原样恢复，不像锚点那样从字段重建。入场存档记的是进这个房间时的状态，重进时开战效果只发生一次，敌人的随机 HP 与开局手牌也与原战斗相同，求解器打的就是策略打过的那一场（见 [env](env.md#入场存档)）。引擎有 `RoomEntrySave` 之前写的入场存档记的是战斗第一个决策时的状态：重进会把开战对整局状态的效果再叠加一次（Blood Vial 多回血，Royal Poison 多扣 4 HP，Maw Bank、Seal of Gold 多改金币，Petrified Toad 多一瓶药，计数遗物多走一步），敌人的随机 HP 与开局手牌重抽；这类存档要用现在的引擎重新采集。
 - **求解与复验**：同 `battle` 锚点（`anchor.play_battle`）：一个进程里求解器打，另一个逐步重放。同一局（角色、种子）的几场战斗按幕、层顺序共用这两个进程，`--workers` 局同时进行（默认 16）。

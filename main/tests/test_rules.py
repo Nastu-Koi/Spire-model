@@ -26,7 +26,7 @@ def text(entity):
             words.append("{%s=%s}" % (fields["variable"].symbol.split("=")[1], value.number[0] if value.number[3] else "?"))
         elif "number" in fields:
             words.append(str(fields["number"].number[0]))
-        else:
+        elif "word" in fields:
             words.append(fields["word"].symbol.split("=", 1)[1])
     return " ".join(words)
 
@@ -133,6 +133,27 @@ def test_vocabulary_expansion_preserves_ids_and_reports_missing_symbols():
     assert "symbol:content_id=UNKNOWN_CONTENT" in restored.unregistered()
 
 
+def test_empty_frame_bootstrap_registers_distinct_native_candidates():
+    vocabulary = Vocabulary.from_frames([], ModelConfig.tiny())
+    groups = [
+        ("verb=PLAY_CARD", "verb=END_TURN", "verb=CHOOSE_EVENT_OPTION", "verb=MOVE_TO_NODE", "verb=BUY_ITEM"),
+        ("content_id=NEOW.pages.INITIAL.options.NEW_LEAF", "content_id=NEOW.pages.INITIAL.options.PRECISE_SCISSORS"),
+        ("content_id=Monster", "content_id=Elite", "content_id=Shop", "content_id=RestSite"),
+        ("content_id=CARD.MOLTEN_FIST", "content_id=CARD.DEMON_FORM", "content_id=MerchantCardRemovalEntry"),
+    ]
+    for symbols in groups:
+        indices = {vocabulary.encode(symbol) for symbol in symbols}
+        assert 1 not in indices and len(indices) == len(symbols)
+    assert "verb" in vocabulary.fields.lookup
+    legacy = Vocabulary(["z=existing"], vocabulary.capacity)
+    expanded = legacy.expanded()
+    assert expanded.encode("verb=BUY_ITEM") != 1
+    assert expanded.encode("z=existing") == legacy.encode("z=existing")
+    assert legacy.fields.lookup.items() <= expanded.fields.lookup.items()
+    assert legacy.relations.lookup.items() <= expanded.relations.lookup.items()
+    assert legacy.expanded(native=False).encode("verb=BUY_ITEM") == 1
+
+
 def test_options_and_enchantments_have_text():
     assert text({"content_id": "NEOW.pages.INITIAL.options.SCROLL_BOXES"}) == \
         "choose 1 of 2 packs of cards to add to your deck ."
@@ -186,7 +207,9 @@ def test_rule_text_replaces_an_opaque_program_and_reaches_the_model():
     torch.manual_seed(0)
     model = PolicyNetwork(config).eval()
     with torch.no_grad():
-        a, b = (e.hidden[1] for e in model.encode([observation(frame(bash)), observation(frame(weaker))], vocabulary))
+        inputs = [observation(frame(card), **vocabulary.reading) for card in (bash, weaker)]
+        a, b = (encoded.hidden[obs.refs["card:0"]] for encoded, obs in
+                zip(model.encode(inputs, vocabulary), inputs))
     assert (a - b).abs().max() > 1e-4
 
 
@@ -302,3 +325,210 @@ def test_rest_option_text_uses_its_displayed_healing():
         "legal": {"candidates": [{"verb": "CHOOSE_REST_OPTION", "decoder_slot_ref": "heal",
                                   "candidate_ref": "c0", "source_refs": ["rest:0"]}]}}
     assert displayed_values(observation(state), "rest:0")["variable=Heal"] == (24, 1, 1, 1)
+
+
+def operation_rows(content, **stats):
+    """Operations parsed from the words of a description (native bindings are separate rows)."""
+    program = rules.program({"content_id": content, "stats": stats})
+    return [(i, {f.name: f for f in row}) for i, row in enumerate(program.nodes)
+            if any(f.name == "op" for f in row) and any(f.name == "word" for f in row)]
+
+
+@pytest.mark.parametrize("operation,first,second,amount", [
+    ("DRAW", "CARD.BACKFLIP", "CARD.ACROBATICS", 2),
+    ("DAMAGE", "CARD.STRIKE_IRONCLAD", "CARD.BASH", 6),
+    ("BLOCK", "CARD.DEFEND_IRONCLAD", "CARD.SURVIVOR", 5),
+    ("DISCARD", "CARD.ACROBATICS", "CARD.PREPARED", 1),
+])
+def test_cards_share_operation_and_scalar_in_packed_input(operation, first, second, amount):
+    vocab = Vocabulary.from_frames([], ModelConfig.tiny())
+    op_id = vocab.encode("op=" + operation)
+    assert op_id > 1
+    for content in (first, second):
+        stats = {"Cards": amount, "Damage": amount, "Block": amount}
+        obs = observation(frame({"content_id": content, "stats": stats}), **vocab.reading)
+        packed = collate([obs], vocab)
+        numbers = []
+        for group in packed.programs:
+            fields = group.fields
+            matching = (fields.ids == op_id).any(-1)[:, None]
+            mask = matching & (fields.kinds == vocab.fields.encode("amount")) & fields.mask
+            numbers.extend(fields.numbers[mask][:, :4].tolist())
+        assert numbers == [[amount, 1, 1, 1]]
+
+
+def test_shared_amount_preserves_unknown_zero_and_instance_value():
+    for amount, expected in [(0, (0, 1, 1, 1)), (3, (3, 1, 1, 1)),
+                             ({"value": 99, "known": False}, (0, 0, 1, 0))]:
+        (_, draw), _ = operation_rows("CARD.ACROBATICS", Cards=amount)
+        assert draw["op"].symbol == "op=DRAW" and draw["amount"].number == expected
+
+
+def test_effect_roles_and_clause_scope():
+    def modes(content):
+        return [(row["op"].symbol, row["mode"].symbol, row.get("timing") and row["timing"].symbol)
+                for _, row in operation_rows(content)]
+
+    assert modes("CARD.BATTLE_TRANCE") == [
+        ("op=DRAW", "mode=apply", "timing=resolution"), ("op=DRAW", "mode=prohibit", "timing=this_turn")]
+    assert modes("CARD.TOOLS_OF_THE_TRADE") == [
+        ("op=DRAW", "mode=apply", "timing=turn_start"), ("op=DISCARD", "mode=apply", "timing=turn_start")]
+    assert modes("CARD.WELL_LAID_PLANS") == [("op=DISCARD", "mode=prohibit", "timing=turn_end")]
+    assert modes("CARD.DODGE_AND_ROLL")[-1] == ("op=BLOCK", "mode=apply", "timing=next_turn")
+    assert modes("CARD.PAGESTORM") == [
+        ("op=DRAW", "mode=trigger", None), ("op=DRAW", "mode=apply", "timing=event")]
+    assert modes("CARD.SEEKING_EDGE") == []  # Modifies another card's attack.
+    assert modes("CARD.SECRET_TECHNIQUE") == []  # Moving a card from the draw pile.
+    program = rules.program({"content_id": "CARD.ESCAPE_PLAN"})
+    (direct, _), (guard, predicate), (block, result) = operation_rows("CARD.ESCAPE_PLAN")
+    assert predicate["mode"].symbol == "mode=condition" and result["conditional"].symbol == "conditional=True"
+    assert (block, guard, "effect_condition") in program.edges
+    assert (block, direct, "effect_condition") not in program.edges
+
+
+def test_damage_modifiers_and_symbolic_quantities():
+    (_, damage), = operation_rows("CARD.DAGGER_SPRAY", Damage=4)
+    assert damage["amount"].number[0] == 4 and damage["hits"].number[0] == 2
+    assert damage["target_type"].symbol == "target_type=AllEnemies"
+    (_, discard), (_, draw) = operation_rows("CARD.CALCULATED_GAMBLE")
+    assert discard["quantity"].symbol == "quantity=hand"
+    assert draw["quantity"].symbol == "quantity=previous_count" and "amount" not in draw
+    (hit, _), (modifier, change) = operation_rows("CARD.DISMANTLE", Damage=8)
+    assert change["mode"].symbol == "mode=modify_hits" and change["hits"].number[0] == 2
+    assert change["conditional"].symbol == "conditional=True"
+    assert (hit, modifier, "effect_modifier") in rules.program({"content_id": "CARD.DISMANTLE"}).edges
+
+
+def test_counted_draw_events_and_stopping_conditions():
+    for content, stats, expected in (
+        ("CARD.AUTOMATION", {}, 10),
+        ("CARD.CACOPHONY", {"Cards": 3}, 3),
+        ("POWER.CACOPHONY_POWER", {"Cards": 1}, 1),
+    ):
+        (trigger, draw), *results = operation_rows(content, **stats)
+        assert draw["op"].symbol == "op=DRAW" and draw["mode"].symbol == "mode=trigger"
+        assert draw["amount"].number[0] == expected
+        if results:
+            (damage, result), = results
+            assert result["op"].symbol == "op=DAMAGE" and result["timing"].symbol == "timing=event"
+            program = rules.program({"content_id": content, "stats": stats})
+            assert (damage, trigger, "effect_trigger") in program.edges
+    (_, damage), = operation_rows("CARD.ENVENOM")
+    assert damage["op"].symbol == "op=DAMAGE" and damage["mode"].symbol == "mode=trigger"
+    _, (draw, result), (stop, predicate) = operation_rows("CARD.PILLAGE")
+    assert result["quantity"].symbol == "quantity=until" and predicate["mode"].symbol == "mode=condition"
+    assert (draw, stop, "effect_until") in rules.program({"content_id": "CARD.PILLAGE"}).edges
+
+
+def test_paraphrases_share_the_packed_operation_and_keep_their_qualifiers():
+    vocab = Vocabulary.from_frames([], ModelConfig.tiny())
+    def packed_operation(content, op, **stats):
+        obs = observation(frame({"content_id": content, "stats": stats}), **vocab.reading)
+        op_id = vocab.encode("op=" + op)
+        assert op_id > 1
+        matches = []
+        for group in collate([obs], vocab).programs:
+            fields = group.fields
+            for i in (fields.ids == op_id).any(-1).nonzero().flatten().tolist():
+                mask = fields.mask[i].bool()
+                matches.append({vocab.symbols[s]: n for s, n in zip(
+                    fields.ids[i, mask].tolist(), fields.numbers[i, mask, 0].tolist()
+                )})
+        row, = matches
+        return row
+
+    for card, timing in (("CARD.ENTRENCH", "resolution"), ("CARD.PROLONG", "next_turn")):
+        row = packed_operation(card, "BLOCK")
+        assert {"quantity=current_block", "quantity_timing=resolution", "timing=" + timing} <= row.keys()
+    for card in ("CARD.STRIKE_IRONCLAD", "CARD.BURN"):
+        row = packed_operation(card, "DAMAGE", Damage=2)
+        assert row["amount=<number>"] == 2
+        if card == "CARD.BURN":
+            assert {"target_type=Self", "conditional=True", "timing=turn_end"} <= row.keys()
+    row = packed_operation("CARD.SLEIGHT_OF_FLESH", "DAMAGE", SleightOfFleshPower=2)
+    assert {"target_type=TriggerTarget", "timing=event"} <= row.keys() and row["amount=<number>"] == 2
+    for card in ("CARD.EQUILIBRIUM", "CARD.WELL_LAID_PLANS"):
+        row = packed_operation(card, "DISCARD")
+        assert {"mode=prohibit", "quantity=hand", "timing=turn_end"} <= row.keys()
+        assert row.get("duration=<number>") == (1 if card == "CARD.EQUILIBRIUM" else None)
+
+
+def test_paraphrases_preserve_predicates_and_avoid_modifiers():
+    (_, guard), = [(i, row) for i, row in operation_rows("CARD.THE_GAMBIT") if row["op"].symbol == "op=DAMAGE"]
+    assert guard["mode"].symbol == "mode=condition"
+    assert all(row["op"].symbol != "op=DAMAGE" for _, row in operation_rows("CARD.BLOODLETTING"))
+    for content in ("CARD.SHADOWMELD", "POWER.GUARDED_POWER"):
+        assert operation_rows(content) == []
+    assert [row["op"].symbol for _, row in operation_rows("CARD.SNAP")] == ["op=DAMAGE"]
+    (_, retain), = operation_rows("RELIC.RINGING_TRIANGLE")
+    assert retain["conditional"].symbol == "conditional=True" and retain["duration"].number[0] == 1
+    (_, retain), = operation_rows("POTION.STABLE_SERUM", Repeat=3)
+    assert retain["duration"].number[0] == 3
+
+
+def test_boolean_shared_effects_checkpoint_retains_its_original_reader():
+    config = ModelConfig.tiny()
+    state = {"symbols": ["<pad>", "<unknown>"], "fields": [], "relations": [], "shared_effects": True}
+    old = Vocabulary.from_state(state, config).expanded(shared_effects=1)
+    new = old.expanded()
+    for vocab, expected in ((old, False), (new, True), (Vocabulary.from_state(new.state(), config), True)):
+        obs = observation(frame({"content_id": "CARD.ENTRENCH"}), **vocab.reading)
+        assert any(f.symbol == "op=BLOCK" for row in rule_program(obs, "card:0").nodes for f in row) == expected
+    assert old.digest != new.digest and old.lookup.items() <= new.lookup.items()
+    assert old.fields.lookup.items() <= new.fields.lookup.items()
+
+
+def test_power_rules_attach_to_their_specific_holder():
+    state = frame({"content_id": "CARD.BASH", "stats": {"Damage": 8}})
+    entities = state["public"]["entities"]
+    entities.extend({"entity_type": "enemy", "ref": ref} for ref in ("left", "right"))
+    for ref, owner in (("p0", "player"), ("p1", "left"), ("p2", "right")):
+        entities.append({"entity_type": "power", "ref": ref, "owner_ref": owner,
+                         "content_id": "POWER.AFTERIMAGE_POWER", "stacks": 2})
+    obs = observation(state)
+    for ref, owner in (("p0", "player"), ("p1", "left"), ("p2", "right")):
+        power = obs.refs[ref]
+        assert [j for i, j, role in obs.edges if i == power and role == "owner"] == [obs.refs[owner]]
+        assert (obs.refs[owner], power, "reverse_owner") in obs.edges
+        assert any(f.symbol == "op=BLOCK" for row in rule_program(obs, ref).nodes for f in row)
+        assert all(f.name != "owner_ref" for f in obs.tokens[power])
+
+
+def test_saved_vocabulary_selects_rule_reader_and_migration_preserves_registered_indices():
+    config = ModelConfig.tiny()
+    state = {"symbols": ["<pad>", "<unknown>", "word=draw"], "fields": ["word"], "relations": ["text_within"]}
+    old = Vocabulary.from_state(state, config)
+    new = old.expanded()
+    for table in ("fields", "relations"):
+        assert getattr(old, table).lookup.items() <= getattr(new, table).lookup.items()
+    decision = frame({"content_id": "CARD.BACKFLIP"})
+    for vocab, enabled in ((old, False), (new, True), (Vocabulary.from_state(new.state(), config), True)):
+        obs = observation(decision, **vocab.reading)
+        assert any(f.symbol == "op=DRAW" for row in rule_program(obs, "card:0").nodes for f in row) == enabled
+        assert vocab.encode("word=draw") == 2
+    assert Vocabulary.from_state(new.state(), config).digest == new.digest != old.digest
+
+
+def test_checkpoint_load_preserves_rule_reader_until_explicit_migration(tmp_path):
+    import json
+
+    from main.network.checkpoint import load_model, save_checkpoint
+
+    config = ModelConfig.tiny()
+    old = Vocabulary.from_state(
+        {"symbols": ["<pad>", "<unknown>", "word=draw"], "fields": ["word"], "relations": ["text_within"]},
+        config,
+    ).expanded(native=False, shared_effects=False)
+    path = tmp_path / "legacy"
+    save_checkpoint(path, PolicyNetwork(config), old)
+    manifest_file = path / "manifest.json"
+    manifest = json.loads(manifest_file.read_text())
+    del manifest["vocabulary"]["shared_effects"]
+    manifest_file.write_text(json.dumps(manifest))
+    model, loaded, _ = load_model(path)
+    assert loaded.digest == old.digest and not loaded.shared_effects
+
+    new = loaded.expanded()
+    save_checkpoint(tmp_path / "expanded", model, new)
+    _, restored, _ = load_model(tmp_path / "expanded")
+    assert restored.shared_effects and restored.digest == new.digest != old.digest

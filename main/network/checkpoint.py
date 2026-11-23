@@ -16,7 +16,7 @@ import numpy as np
 from main.encoding import rules
 from main.network.config import ModelConfig, TrainConfig
 from main.network.model import PolicyNetwork
-from main.encoding.representation import ENCODING_VERSION
+from main.encoding.representation import encoding_version
 from main.encoding.vocabulary import Vocabulary
 from main.network.optim import TRAINING_VERSION
 from main.env.rewards import REWARD_VERSION
@@ -90,7 +90,7 @@ def save_checkpoint(
     try:
         manifest = {
             "format": 1,
-            "encoding_version": ENCODING_VERSION,
+            "encoding_version": encoding_version(model.config.architecture_version),
             "training_version": TRAINING_VERSION,
             "public_history_version": HISTORY_VERSION,
             "model": asdict(model.config),
@@ -104,6 +104,8 @@ def save_checkpoint(
             from main.encoding import behavior
 
             manifest["monster_behavior_rules"] = behavior.digest()
+            if model.config.architecture_version >= 7:
+                manifest["monster_forecast_rules"] = behavior.forecast_digest()
         torch.save(model.state_dict(), stage / "weights.pt")
         manifest["weights"] = ["weights.pt"]
         if optimizer:
@@ -166,7 +168,7 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False):
         raise ValueError("Unsupported checkpoint format")
     require_history_version(manifest.get("public_history_version"))
     if (
-        manifest.get("encoding_version") != ENCODING_VERSION
+        manifest.get("encoding_version") != encoding_version(manifest.get("model", {}).get("architecture_version"))
         and not allow_legacy_encoding
     ):
         raise ValueError(
@@ -184,6 +186,8 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False):
 
         if manifest.get("monster_behavior_rules") != behavior.digest():
             raise ValueError("Checkpoint monster behavior rules changed")
+        if config.architecture_version >= 7 and manifest.get("monster_forecast_rules") != behavior.forecast_digest():
+            raise ValueError("Checkpoint monster forecast rules changed")
     # Allocate once on the destination without a second full CPU model.
     with torch.device("meta"):
         model = PolicyNetwork(config)
@@ -202,8 +206,11 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False):
     # Public schema symbols added since the checkpoint was saved take spare rows; every old
     # ID stays. Every reader of the checkpoint (a resumed run, its KL reference, evaluation)
     # expands it the same way, so they share one table and its digest.
-    vocabulary = Vocabulary.from_state(manifest["vocabulary"], config).expanded()
-    return model, vocabulary, manifest
+    # Changing how rules are read, like expanding the native catalog, requires
+    # explicit migration. Inference and strict resume use the saved reader.
+    saved = Vocabulary.from_state(manifest["vocabulary"], config)
+    return model, saved.expanded(native=False, shared_effects=saved.shared_effects,
+                                 combat_piles_only=saved.combat_piles_only), manifest
 
 
 def restore_training(path, optimizer, scheduler=None):
@@ -215,7 +222,7 @@ def restore_training(path, optimizer, scheduler=None):
         raise ValueError(
             "Checkpoint optimizer/loss version changed; load it with weights_only=True to start a new run from its weights"
         )
-    if manifest.get("encoding_version") != ENCODING_VERSION:
+    if manifest.get("encoding_version") != encoding_version(manifest.get("model", {}).get("architecture_version")):
         raise ValueError(
             "Checkpoint input encoding changed; load it with weights_only=True to start a new run from its weights"
         )

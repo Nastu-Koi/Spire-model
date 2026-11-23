@@ -8,7 +8,7 @@ from functools import lru_cache
 from dataclasses import dataclass
 
 from main.env.protocol import ProtocolError
-from main.encoding.frames import REFERENCE_FIELDS
+from main.encoding.frames import CARD_PLAY_COUNTERS, COMBAT_COUNTERS, REFERENCE_FIELDS, RELIC_FLASH_COUNTERS, TARGET_HIT_COUNTERS
 
 
 @dataclass
@@ -97,7 +97,10 @@ def scalar_field(name, value, known=True, applicable=True):
         if not math.isfinite(value):
             raise ProtocolError("Non-finite public number")
         return Field(name, name + "=<number>", (value, 1, 1, 1))
-    return Field(name, f"{name}={value}", (0, 1, 1, 0))
+    # An attached enchantment or affliction shares the mechanism embedding;
+    # the field-name embedding identifies which part of the card owns it.
+    symbol_name = "mechanism" if name in ("enchantment.mechanism", "affliction.mechanism") else name
+    return Field(name, f"{symbol_name}={value}", (0, 1, 1, 0))
 
 
 class FieldRow(list):
@@ -108,11 +111,30 @@ class FieldRow(list):
     __slots__ = ("digest",)
 
 
+class ContentKey:
+    """Cache identity: fast hashing with exact equality on collisions."""
+
+    __slots__ = ("_content", "_hash")
+
+    def __init__(self, content):
+        self._content = content
+        self._hash = hash(content)
+
+    def __hash__(self):
+        return self._hash
+
+    def __eq__(self, other):
+        if not isinstance(other, ContentKey):
+            return NotImplemented
+        return self._content == other._content
+
+    def __reduce__(self):
+        return (ContentKey, (self._content,))
+
+
 def content_digest(rows):
-    """A 64-bit digest of what the network reads of rows of fields: their names, symbols
-    and numbers. Python's own hash, so digests compare within one process (and the
-    processes it forks) only."""
-    return hash(
+    """The names, symbols and numbers actually read by the network."""
+    return ContentKey(
         tuple(tuple((f.name, f.symbol, tuple(f.number)) for f in row) for row in rows)
     )
 
@@ -160,10 +182,16 @@ STABLE_FIELDS = frozenset(
         "target_type",
         "rule_kind",
         "component_kind",
+        "mechanism",
     }
 )
 COUNT_FIELDS = frozenset(
     {
+        *COMBAT_COUNTERS,
+        *CARD_PLAY_COUNTERS,
+        *TARGET_HIT_COUNTERS,
+        *RELIC_FLASH_COUNTERS,
+        "counter",
         "cost",
         "base_cost",
         "energy",
@@ -198,7 +226,7 @@ def _attributes(path, number):
         float(name in STABLE_FIELDS),
         float(family),
         float(name == "entity_type"),
-        number[0] if name == "summary_count" and number[1] else 0.0,
+        number[0] if name in ("summary_count", "route_slot", "move_probability") and number[1] else 0.0,
     )
 
 

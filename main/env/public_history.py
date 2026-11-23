@@ -57,12 +57,17 @@ def recorded_memory(state, refs, entities):
             except (KeyError, ValueError, TypeError):
                 raise ProtocolError("Public history refers to an absent public entity") from None
         if kind == "known_draw_position":
-            if row.get("known") is not True or type(row.get("position")) is not int or row["position"] < 0:
+            lo = row.get("min_position", row.get("position"))
+            hi = row.get("max_position", row.get("position"))
+            order = row.get("draw_order", row.get("position"))
+            if (row.get("known") is not True or any(type(x) is not int for x in (lo, hi, order))
+                    or not 0 <= lo <= hi or order < 0
+                    or ("position" in row and not lo == row["position"] == hi)):
                 raise ProtocolError("Invalid known draw position")
             owner = next(e for e in entities if e.get("ref") == row["owner_ref"])
             if owner.get("zone") != "draw_pile":
                 raise ProtocolError("Known position does not belong to the draw pile")
-            if row["position"] >= sum(e.get("entity_type") == "card" and e.get("zone") == "draw_pile" for e in entities):
+            if hi >= sum(e.get("entity_type") == "card" and e.get("zone") == "draw_pile" for e in entities):
                 raise ProtocolError("Known position exceeds the complete draw pile")
         if kind == "history_probability":
             probability = row.get("probability") or {}
@@ -86,8 +91,8 @@ def recorded_memory(state, refs, entities):
 
 def draw_relations(memory):
     known = sorted((e for e in memory if e.get("entity_type") == "known_draw_position"
-                    and e.get("known") is True), key=lambda e: e["position"])
-    if len({e["position"] for e in known}) != len(known) or len({e["owner_ref"] for e in known}) != len(known):
+                    and e.get("known") is True), key=lambda e: e.get("draw_order", e.get("position")))
+    if len({e.get("draw_order", e.get("position")) for e in known}) != len(known) or len({e["owner_ref"] for e in known}) != len(known):
         raise ProtocolError("Conflicting known draw positions")
     return [{"source": a["owner_ref"], "target": b["owner_ref"], "role": "known_draw_before"}
             for a, b in zip(known, known[1:])]

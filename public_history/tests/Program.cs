@@ -135,6 +135,14 @@ for (int trial = 0; trial < 100; trial++)
             actual = actual.OrderBy(_ => rng.Next()).ToList();
             known.Invalidate(actual.Count);
         }
+        int previous = -1;
+        foreach (var (card, min, max) in known.KnownRanges(actual.Count))
+        {
+            int index = actual.IndexOf(card);
+            Check(min >= 0 && max < actual.Count && min <= index && index <= max && index > previous,
+                "known range or relative order conflicts with hidden pile");
+            previous = index;
+        }
         foreach (var (card, position) in known.KnownPositions(actual.Count))
             Check(ReferenceEquals(card, actual[position]), "history leaked or retained an uncertain card position");
     }

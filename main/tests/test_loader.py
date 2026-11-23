@@ -19,6 +19,7 @@ class Config:
 
 class Shards:
     weights = None
+    macros = 512
 
     def window_names(self, shards, shuffle):
         return [["a"], ["b"]]
@@ -33,7 +34,7 @@ class Vocabulary:
 HELD = []
 
 
-def seen_in_feeder(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None):
+def seen_in_feeder(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False):
     """Stands in for `_feed`: reports what it sees of the trainer's heap and its parent."""
     feeder, _ = windows
     os.setsid()
@@ -66,3 +67,25 @@ def test_packers_in_a_feeder_leave_what_it_inherited_frozen():
         assert gc.get_freeze_count() > 0  # frozen objects freed meanwhile leave the count
     finally:
         gc.unfreeze()
+
+
+def test_value_pack_only_uses_first_policy_frame(monkeypatch):
+    @dataclass
+    class Item:
+        run_id: str = "run"
+        index: int = 0
+        macro: dict = None
+        _lengths: object = None
+
+    steps = [{"frame": frame} for frame in ("controller", "first", "later")]
+    item = Item(macro={"steps": steps})
+    monkeypatch.setattr(loader, "is_policy_frame", lambda frame: frame != "controller")
+    monkeypatch.setattr(loader, "sample_lengths", lambda sample, observe: len(sample.macro["steps"]))
+    monkeypatch.setattr(loader, "microbatches", lambda samples, config: [samples])
+    monkeypatch.setattr(loader, "batch_pad_size", lambda samples, config: samples[0]._lengths)
+    monkeypatch.setattr(loader, "prepare_replay", lambda vocabulary, macros, **kwargs: (macros, kwargs["pad_to"]))
+    assert loader.pack([item], 7, Vocabulary(), Config(), first_only=True) == [
+        ([7], ([[steps[1]]], 1)),
+    ]
+    assert item.macro["steps"] == steps
+    assert item._lengths is None

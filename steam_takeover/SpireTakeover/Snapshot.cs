@@ -1,14 +1,15 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Godot;
 using MegaCrit.Sts2.Core.Combat;
-using MegaCrit.Sts2.Core.Combat.History.Entries;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
@@ -38,6 +39,8 @@ namespace SpireTakeover;
 
 internal sealed class Snapshot
 {
+    private static readonly Lazy<string> GameAssemblyHash = new(() =>
+        Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(typeof(RunState).Assembly.Location))).ToLowerInvariant());
 	// Non-canonical models carry their saved properties (as the game's save does).
 	private static readonly JsonSerializerOptions SavedJson = new JsonSerializerOptions
 	{
@@ -250,7 +253,9 @@ internal sealed class Snapshot
 						Add("play_card", new
 						{
 							card_instance_id = Id(card),
-							target_instance_id = (long?)null
+							target_instance_id = (long?)null,
+                            previews = card.TargetType is TargetType.AllEnemies or TargetType.RandomEnemy
+                                ? combatState.Enemies.Select(e => new { target = Id(e), value = Spire.PublicHistory.NativeHistory.AttackPreview(card, e) }).ToArray() : null
 						});
 					}
 					foreach (Creature item2 in combatState.PlayerCreatures.Concat(combatState.Enemies))
@@ -260,7 +265,8 @@ internal sealed class Snapshot
 							Add("play_card", new
 							{
 								card_instance_id = Id(card),
-								target_instance_id = (long?)Id(item2)
+								target_instance_id = (long?)Id(item2),
+                                previews = new[] { new { target = Id(item2), value = Spire.PublicHistory.NativeHistory.AttackPreview(card, item2) } }
 							});
 						}
 					}
@@ -278,6 +284,9 @@ internal sealed class Snapshot
 						context = new
 						{
 							event_id = eventModel2.Id.Entry,
+                            page_key = eventModel2.Description?.LocEntryKey?.Replace(".description", ""),
+                            displayed_variables = DisplayedVariables(eventModel2.Description),
+                            displayed_names = DisplayedNames(eventModel2.Description),
 							options = eventModel2.CurrentOptions.Select(Option).ToArray()
 						};
 						foreach (EventOption currentOption in eventModel2.CurrentOptions)
@@ -307,6 +316,10 @@ internal sealed class Snapshot
 						instance_id = Id(option),
 						option_id = option.OptionId,
 						enabled = option.IsEnabled,
+                        heal = option is HealRestSiteOption ? (int?)Math.Min(player.Creature.MaxHp - player.Creature.CurrentHp,
+                            (int)HealRestSiteOption.GetHealAmount(player)) : null,
+                        upgrades = option is SmithRestSiteOption && option.IsEnabled ? player.Deck.Cards.Where(c => c.IsUpgradable)
+                            .Select(c => new { instance_id = Id(c), preview = Spire.PublicHistory.NativeHistory.UpgradePreview(c) }).ToArray() : null,
 						title = option.Title?.ToString(),
 							description = option.Description?.ToString(),
                             displayed_variables = DisplayedVariables(option.Title, option.Description),
@@ -669,8 +682,11 @@ internal sealed class Snapshot
 		CombatState combatState = CombatManager.Instance?.DebugOnlyGetState();
 		bool flag = CombatManager.Instance?.IsInProgress ?? false;
 		EventModel eventModel = CurrentEvent(run);
+		var counters = run.Players.ToDictionary(p => p, Spire.PublicHistory.PublicCombatCounters.Read);
+		var localCounters = run.Players.Count == 1 ? counters[run.Players[0]] : null;
 		return new
 		{
+			game_assembly_sha256 = GameAssemblyHash.Value,
 			run = new
 			{
 				seed = run.Rng.StringSeed,
@@ -680,6 +696,7 @@ internal sealed class Snapshot
 				total_floor = run.TotalFloor,
 				location = Value(run.CurrentMapCoord),
 				free_travel = Hook.ShouldAllowFreeTravel(run),
+                unlimited_travel = run.Modifiers.Any(m => m is MegaCrit.Sts2.Core.Models.Modifiers.Flight),
 				room = run.CurrentRoom?.RoomType.ToString(),
 				room_id = Value(Read(run.CurrentRoom, "ModelId") ?? Read(Read(run.CurrentRoom, "Model"), "Id") ?? Read(Read(run.CurrentRoom, "Encounter"), "Id")),
 				game_over = (ended || run.IsGameOver),
@@ -696,19 +713,19 @@ internal sealed class Snapshot
             public_history = new
             {
                 version = Spire.PublicHistory.OddsHistory.Version,
-                memory = Spire.PublicHistory.NativeHistory.Capture(run, obj => Id(obj).ToString(System.Globalization.CultureInfo.InvariantCulture))
+                memory = Spire.PublicHistory.NativeHistory.Capture(run, obj => Id(obj).ToString(System.Globalization.CultureInfo.InvariantCulture), localCounters)
             },
 			legal = LegalActions(run, ended, decision, source, arguments),
 			current_event = ((eventModel == null) ? null : Event(eventModel)),
 			event_state_ready = (eventModel != null),
-			players = run.Players.Select(PlayerState).ToArray(),
+			players = run.Players.Select(p => PlayerState(p, counters[p])).ToArray(),
 			combat = ((combatState == null) ? null : new
 			{
 				instance_id = Id(combatState),
 				in_progress = flag,
 				round = combatState.RoundNumber,
 				actions_disabled = CombatManager.Instance?.PlayerActionsDisabled,
-				enemies = combatState.Enemies.Select(CreatureState).ToArray()
+				enemies = combatState.Enemies.Select(c => CreatureState(c, localCounters?.TargetHits(c))).ToArray()
 			}),
 			map = (from p in (run.Map?.GetAllMapPoints() ?? Array.Empty<MapPoint>())
                 .Concat(run.Map == null ? Array.Empty<MapPoint>() : new[] { run.Map.StartingMapPoint, run.Map.BossMapPoint })
@@ -718,6 +735,7 @@ internal sealed class Snapshot
 					col = p.coord.col,
 					row = p.coord.row,
 					type = p.PointType.ToString(),
+					quest_marker = p.Quests.Count > 0,
 					children = p.Children.Select((MapPoint c) => new
 					{
 						c.coord.col,
@@ -777,6 +795,8 @@ internal sealed class Snapshot
 			description = option.Description?.ToString(),
             displayed_variables = DisplayedVariables(option.Title, option.Description),
             displayed_names = DisplayedNames(option.Title, option.Description),
+            shown_relic = option.Relic is { } shown ? new { content_id = shown.Id.ToString(),
+                stats = shown.DynamicVars.Values.ToDictionary(v => v.Name, v => v.BaseValue) } : null,
 			locked = option.IsLocked,
 			proceed = option.IsProceed,
 			was_chosen = option.WasChosen,
@@ -812,7 +832,7 @@ internal sealed class Snapshot
 		return result.ToString();
 	}
 
-	private object PlayerState(Player player)
+	private object PlayerState(Player player, Spire.PublicHistory.PublicCombatCounters? counters)
 	{
 		PlayerCombatState playerCombatState = player.PlayerCombatState;
 		return new
@@ -821,7 +841,8 @@ internal sealed class Snapshot
 			creature = CreatureState(player.Creature),
 			gold = player.Gold,
 			deck = player.Deck.Cards.Select(Card).ToArray(),
-			relics = player.Relics.Select(Model).ToArray(),
+			relics = player.Relics.Select(relic => Model(relic,
+                Spire.PublicHistory.NativeHistory.RelicFlashes(player.Creature.CombatState, relic))).ToArray(),
 			potions = (from slot in Enumerable.Range(0, player.MaxPotionCount)
 				select new
 				{
@@ -835,16 +856,14 @@ internal sealed class Snapshot
 				energy = playerCombatState.Energy,
 				max_energy = playerCombatState.MaxEnergy,
 				stars = playerCombatState.Stars,
+				public_counters = counters?.PlayerCounts,
 				// The turn-scoped fact the game shows as Spite's glow, as the headless engine publishes it.
-				lost_hp_this_turn = ((CombatManager.Instance.IsInProgress && player.Creature.CombatState != null)
-					? CombatManager.Instance.History.Entries.OfType<DamageReceivedEntry>().Any((DamageReceivedEntry e) =>
-						e.HappenedThisTurn(player.Creature.CombatState) && e.Receiver == player.Creature && e.Result.UnblockedDamage > 0)
-					: ((bool?)null)),
-				hand = playerCombatState.Hand.Cards.Select((CardModel c) => Card(c, inHand: true)).ToArray(),
-				draw = playerCombatState.DrawPile.Cards.Select(Card).ToArray(),
-				discard = playerCombatState.DiscardPile.Cards.Select(Card).ToArray(),
-				exhaust = playerCombatState.ExhaustPile.Cards.Select(Card).ToArray(),
-				play = playerCombatState.PlayPile.Cards.Select(Card).ToArray(),
+				lost_hp_this_turn = counters?.LostHpThisTurn,
+				hand = playerCombatState.Hand.Cards.Select(c => Card(c, true, counters)).ToArray(),
+				draw = playerCombatState.DrawPile.Cards.Select(c => Card(c, false, counters)).ToArray(),
+				discard = playerCombatState.DiscardPile.Cards.Select(c => Card(c, false, counters)).ToArray(),
+				exhaust = playerCombatState.ExhaustPile.Cards.Select(c => Card(c, false, counters)).ToArray(),
+				play = playerCombatState.PlayPile.Cards.Select(c => Card(c, false, counters)).ToArray(),
 				orbs = Value(Read(playerCombatState.OrbQueue, "Orbs")),
 				orb_slots = Read(playerCombatState.OrbQueue, "Capacity")
 			}),
@@ -857,11 +876,20 @@ internal sealed class Snapshot
 		return Card(card, inHand: false);
 	}
 
-	private object Card(CardModel card, bool inHand)
+	private object Card(CardModel card, bool inHand, Spire.PublicHistory.PublicCombatCounters? counters = null)
 	{
 		return new
 		{
 			instance_id = Id(card),
+			public_plays = counters?.InstancePlays(card),
+            modifiers = Spire.PublicHistory.NativeHistory.CostModifiersOf(card),
+            growth_scope = Spire.PublicHistory.NativeHistory.GrowthScope(card),
+            enchantment_status = card.Enchantment?.Status.ToString(),
+            replay_count = card.GetEnchantedReplayCount() is > 0 and var replays ? (int?)replays : null,
+            remaining_replays = counters?.Resolving.TryGetValue(card, out var play) == true
+                ? (int?)(play.PlayCount - play.PlayIndex - 1) : null,
+            resolving_target = counters?.Resolving.TryGetValue(card, out var targeted) == true && targeted.Target != null
+                ? (long?)Id(targeted.Target) : null,
 			id = card.Id.Entry,
 			type = card.GetType().FullName,
 			upgraded = card.IsUpgraded,
@@ -936,18 +964,20 @@ internal sealed class Snapshot
 		return null;
 	}
 
-	private object CreatureState(Creature c)
+	private object CreatureState(Creature c, Dictionary<string, int>? hits = null)
 	{
 		return new
 		{
 			instance_id = Id(c),
+			public_hits = hits,
 			combat_id = Read(c, "CombatId"),
 			id = (c.Monster?.Id.Entry ?? c.ModelId.Entry),
-			hp = c.CurrentHp,
-			max_hp = c.MaxHp,
+			hp_display = c.HpDisplay.ToString(),
+			hp = c.HpDisplay.ShowsNumbers() ? (int?)c.CurrentHp : null,
+			max_hp = c.HpDisplay.ShowsNumbers() ? (int?)c.MaxHp : null,
 			block = c.Block,
 			alive = c.IsAlive,
-			powers = c.Powers.Select(Model).ToArray(),
+			powers = c.Powers.Where(p => p.IsVisible).Select(Model).ToArray(),
 			move = Read(c.Monster?.NextMove, "Id"),
 			intents = (c.Monster?.NextMove?.Intents ?? Array.Empty<AbstractIntent>()).Select((AbstractIntent i) => new
 			{
@@ -972,7 +1002,9 @@ internal sealed class Snapshot
 		return null;
 	}
 
-	private object Model(AbstractModel model)
+	private object Model(AbstractModel model) => Model(model, null);
+
+	private object Model(AbstractModel model, Dictionary<string, int>? flashes)
 	{
 		return new
 		{
@@ -983,7 +1015,11 @@ internal sealed class Snapshot
 			description = Read(model, "Description")?.ToString(),
 			amount = Read(model, "Amount"),
 			counter = Read(model, "DisplayAmount"),
-			show_counter = Read(model, "ShowCounter"),
+			show_counter = model is PowerModel power ? power.StackType == MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter : Read(model, "ShowCounter"),
+			public_flashes = flashes,
+			missing_play_types = model is RelicModel relic ? Spire.PublicHistory.NativeHistory.MissingPlayTypes(relic) : null,
+			public_progress = model is PowerModel tracked ? Spire.PublicHistory.NativeHistory.PowerProgress(tracked) : null,
+			remaining_free_plays = model is PowerModel form ? Spire.PublicHistory.NativeHistory.RemainingFreePlays(form) : null,
 			status = Read(model, "Status")?.ToString(),
             target_type = model is PotionModel potion ? potion.TargetType.ToString() : null,
 			vars = Variables(model),

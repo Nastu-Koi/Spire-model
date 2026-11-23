@@ -3,10 +3,11 @@
 import copy
 import json
 
+import pytest
 import torch
 
 from main.network.config import ModelConfig
-from main.network.model import PolicyNetwork
+from main.network.model import PolicyNetwork, _field_input, numeric_features
 from main.encoding.batch import Fields
 from main.encoding.fields import entity_fields, fields_of, row_digest
 from main.encoding.programs import effect_tree
@@ -64,7 +65,7 @@ def row_vocabulary(rows):
 
 
 def logits(model, vocabulary, frames):
-    observations = [observation(f) for f in frames]
+    observations = [observation(f, **vocabulary.reading) for f in frames]
     with torch.no_grad():
         encoded = model.encode(observations, vocabulary)
         masks = [torch.ones(len(o.slot_refs), dtype=torch.bool) for o in observations]
@@ -103,6 +104,23 @@ def test_rows_and_programs_of_the_same_content_have_the_same_digest():
     assert effect_tree(damage).digest != effect_tree(dict(damage, amount=7)).digest
 
 
+def test_content_keys_distinguish_negative_python_hash_collisions():
+    from main.play.wire import Sent
+
+    entity = {"entity_type": "power", "content_id": "POWER.STRENGTH_POWER"}
+    minus_one, minus_two = [row_digest(entity_fields(dict(entity, stacks=count))) for count in (-1, -2)]
+    assert hash(minus_one) == hash(minus_two)
+    assert minus_one != minus_two
+    sent = Sent(0)
+    first, _ = sent.tokens.place([minus_one])
+    changed, new = sent.tokens.place([minus_two])
+    assert first[0] != changed[0] and new[0]
+    assert not sent.tokens.place([minus_two])[1][0]
+    effects = [effect_tree({"op": "DAMAGE", "amount": count}).digest for count in (-1, -2)]
+    slots, new = sent.programs.place(effects)
+    assert slots[0] != slots[1] and new.all()
+
+
 def test_adjacent_large_numbers_stay_distinct():
     torch.manual_seed(0)
     encoder = PolicyNetwork(ModelConfig.tiny()).eval().encoder
@@ -110,6 +128,84 @@ def test_adjacent_large_numbers_stay_distinct():
     with torch.no_grad():
         a, b = encoder.fields(Fields.pack(rows, row_vocabulary(rows)))
     assert (a - b).abs().max() > 1e-3
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_field_input_matches_eager_bits():
+    generator = torch.Generator(device="cuda").manual_seed(48)
+    identity = torch.randn(3, 17, 37, device="cuda", generator=generator)
+    meta = torch.randn(3, 17, 8, device="cuda", generator=generator)
+    meta[0, :10, 0] = torch.tensor(
+        [-0., 0., 1e-38, -1e-38, 1., 3., 999., -23.75, 1e20, -1e20], device="cuda"
+    )
+    meta[..., 5] = 2
+    meta[:, ::2, 5] = 0
+    with torch.no_grad():
+        for numbers in (meta, meta[..., :4].contiguous(), meta.transpose(0, 1).contiguous().transpose(0, 1)):
+            expected = torch.cat((identity, numeric_features(numbers)), dim=-1)
+            actual = _field_input(identity, numbers)
+            assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_field_input_uses_eager_when_the_optional_compiler_is_missing(monkeypatch):
+    from main.network import model
+    kernels = pytest.importorskip("main.network.field_inputs")
+    if torch.version.cuda is None or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("needs a device eligible for the field kernel")
+    attempts = []
+
+    def unavailable(*args):
+        attempts.append(1)
+        raise RuntimeError("Failed to find C compiler.")
+
+    monkeypatch.setattr(model, "_unavailable_field_devices", set())
+    monkeypatch.setattr(kernels, "pack_field_input", unavailable)
+    with torch.no_grad():
+        identity = torch.randn(3, 4, device="cuda")
+        numbers = torch.randn(3, 8, device="cuda")
+        expected = torch.cat((identity, numeric_features(numbers)), dim=-1)
+        for _ in range(2):
+            assert torch.equal(_field_input(identity, numbers), expected)
+    assert len(attempts) == 1
+
+
+def test_field_pooling_normalizes_each_nonempty_branch_and_preserves_gradients():
+    torch.manual_seed(59)
+    encoder = PolicyNetwork(ModelConfig.tiny()).encoder
+    ids = torch.arange(20).reshape(4, 5)
+    mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 0, 0, 0], [1, 1, 1, 1, 1], [0, 0, 0, 0, 0]]).bool()
+    numbers = torch.randn(4, 5, 8)
+    numbers[..., 4] = torch.tensor([[1, 0, 0, 0, 0], [1, 1, 0, 0, 0], [0]*5, [0]*5])
+    numbers[..., 6] = 0
+    numbers[:3, 0, 6] = 1
+    packed = Fields(ids, ids, numbers, mask)
+    actual = encoder.fields(packed)
+
+    identity = encoder.symbol(ids) + encoder.field(ids)
+    x = identity + encoder.numeric(torch.cat((identity, numeric_features(numbers)), dim=-1))
+    type_state = (identity * numbers[..., 6:7]).sum(1)
+    rows = []
+    for i, fields in enumerate(x):
+        branches = []
+        for j, stable in enumerate((True, False)):
+            values = fields[mask[i] & (numbers[i, :, 4].bool() == stable)]
+            query = encoder.field_queries[j] + encoder.field_query(type_state[i])
+            logits = (values * query).sum(-1) / values.shape[-1] ** 0.5
+            pooled = (values * logits.softmax(0).unsqueeze(1)).sum(0)
+            count = fields.new_tensor([len(values)]).log1p()
+            branches.append(encoder.field_norm(pooled + encoder.field_count(count)))
+        rows.append(encoder.local_norm(encoder.fusion(torch.cat(branches))))
+    expected = torch.stack(rows)
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-5)
+    scale = torch.randn_like(expected)
+    weights = (encoder.field_queries, encoder.field_query.weight, encoder.field_count.weight)
+    gradients = torch.autograd.grad((actual * scale).sum(), weights)
+    reference = torch.autograd.grad((expected * scale).sum(), weights)
+    for grad, ref in zip(gradients, reference, strict=True):
+        torch.testing.assert_close(grad, ref, atol=1e-5, rtol=1e-4)
 
 
 def test_map_keeps_the_current_node_and_its_frontier():
@@ -212,6 +308,71 @@ def test_entity_order_is_not_an_input():
     assert torch.allclose(a, b, atol=1e-5)
 
 
+def test_combat_and_reward_read_their_own_card_inventory():
+    from main.encoding.frames import clean_frame
+    from main.play.fights import state
+
+    player = dict(ref="player", entity_type="player")
+    permanent = dict(ref="original", entity_type="card", content_id="CARD.BASH", zone="deck")
+    deck = [permanent, dict(entity_type="pile_summary", zone="deck", count=1)]
+    zones = ["hand", "draw_pile", "discard_pile", "exhaust_pile", "play"]
+    cards = [dict(ref=z, zone=z, entity_type="card", content_id="CARD.BASH", cost=i)
+             for i, z in enumerate(zones)]
+    cards.append(dict(ref="generated", zone="hand", entity_type="card", content_id="CARD.SHIV"))
+    battle = frame([player, *deck, *cards], [action("hit", source=["hand"])])
+    old = observation(battle, combat_piles_only=False)
+    current = observation(battle)
+    expected = frame([player, deck[1], *cards], battle["legal"]["candidates"])
+    assert current.digest == observation(expected).digest == observation(clean_frame(battle), cleaned=True).digest
+    assert current.capacity_tokens < old.capacity_tokens
+    summary, = [row for row in current.tokens if any(f.symbol == "zone=deck" for f in row)]
+    assert {f.name: f.number[0] for f in summary if f.name in {"count", "pile_count"}} == {"count": 1, "pile_count": 1}
+    assert current.slot_refs == old.slot_refs and set(zones + ["generated"]) <= current.refs.keys()
+    assert (current.action_indices[0], current.refs["hand"], "source") in current.edges
+    assert state(battle)["deck"]["cards"] == 1
+
+    reward = frame([player, *deck], [action("skip", "SKIP")], phase="card_reward")
+    assert observation(reward).digest == observation(reward, combat_piles_only=False).digest
+    assert "original" in observation(reward).refs
+
+
+def test_selection_keeps_only_individually_referenced_deck_cards_in_combat():
+    refs = ["chosen", "offered", "bound", "unrelated"]
+    cards = [dict(ref=r, entity_type="card", zone="deck", content_id="CARD.BASH") for r in refs]
+    pick = action("choose", "SELECT_ONE", source=["offered"])
+    finish = action("stop", "FINISH_SELECTION")
+    raw = frame(cards, [finish], phase="card_select")
+    raw["public"].update(selection_context={"selected_refs": ["chosen"]}, decoder_bank=[pick, finish])
+    pick["program"] = {"kind": "entity", "ref": "bound"}
+    assert set(refs) <= observation(raw).refs.keys()  # Out-of-combat deck choice
+    raw["public"]["entities"].append(dict(entity_type="pile_summary", zone="hand", count=0))
+    obs = observation(raw)
+    assert set(refs) & obs.refs.keys() == {"chosen", "offered", "bound"}
+    assert obs.slot_refs == ["choose", "stop"]
+    assert any(f.name == "selected" for f in obs.tokens[obs.refs["chosen"]])
+    assert (obs.action_indices[0], obs.refs["offered"], "source") in obs.edges
+    assert any(ref == "bound" for effect in obs.effects for _, ref, _ in effect.bindings)
+
+
+def test_older_checkpoint_keeps_full_deck_until_migrated(tmp_path):
+    from main.network.checkpoint import load_model, save_checkpoint
+
+    config = ModelConfig.tiny()
+    vocab = Vocabulary.from_frames([], config)
+    state = vocab.state()
+    del state["combat_piles_only"]
+    old = Vocabulary.from_state(state, config)
+    assert old.digest != vocab.digest and old.expanded().digest == vocab.digest
+    path = tmp_path / "legacy"
+    save_checkpoint(path, PolicyNetwork(config), old)
+    manifest_path = path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    del manifest["vocabulary"]["combat_piles_only"]
+    manifest_path.write_text(json.dumps(manifest))
+    _, loaded, _ = load_model(path)
+    assert loaded.digest == old.digest and not loaded.reading["combat_piles_only"]
+
+
 def duel(owner):
     enemies = [{"ref": ref, "entity_type": "enemy", "content_id": "MONSTER.CULTIST", "hp": 40, "block": 0}
                for ref in ("enemy:0", "enemy:1")]
@@ -232,7 +393,8 @@ def test_identical_entities_differ_through_their_relations():
     assert (attacks[0] - attacks[1]).abs().max() > 1e-5
     a, b = logits(model, vocabulary, [first, second])
     # Moving the power to the other enemy mirrors the two scores, which differ.
-    assert torch.allclose(a, b.flip(0), atol=1e-6) and not torch.allclose(a, b, atol=1e-6)
+    assert torch.allclose(a, b.flip(0), atol=1e-6, rtol=0)
+    assert not torch.allclose(a, b, atol=1e-6, rtol=0)
 
 
 def test_batched_encoding_matches_single_encoding():

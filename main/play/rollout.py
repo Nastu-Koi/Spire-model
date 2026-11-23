@@ -208,6 +208,7 @@ class RolloutRunner:
         ascension=0,
         temperatures=None,
         greedy_fights=False,
+        record_outside_values=False,
         iteration=None,
     ):
         if max_steps < 1 or max_fight_steps < 1 or timeout <= 0:
@@ -248,6 +249,7 @@ class RolloutRunner:
         # round keeps no frames of its fights (`iterate.sample_runs`), so that no update
         # of the outside round learns from them.
         self.greedy_fights = greedy_fights
+        self.record_outside_values = record_outside_values
         # The sampling iteration the runs belong to.
         self.iteration = iteration
         self._digest = None
@@ -378,7 +380,7 @@ class RolloutRunner:
 
         # A policy handed in draws its choices where the network runs; either is told
         # the temperature of each decision here, where the fight it belongs to is known.
-        def choose(frame, fight, *, sample):
+        def choose(frame, fight, *, sample, with_value):
             if hasattr(policy, "set_fight"):
                 policy.set_fight(fight is not None)
             temperature = self.temperature_for(frame, sample, fight)
@@ -386,6 +388,8 @@ class RolloutRunner:
                 # A fight's decision with greedy fights: the most likely action, as a
                 # greedy run takes it, scored at 1.
                 return policy.choose(frame, sample=False, temperature=1.0)
+            if with_value:
+                return policy.choose(frame, sample=sample, temperature=temperature, with_value=True)
             return policy.choose(frame, sample=sample, temperature=temperature)
 
         pending_steps, current_segment, active_macro = [], None, None
@@ -567,7 +571,9 @@ class RolloutRunner:
                     key = segment_key(frame)
                     if key != current_segment:
                         current_segment, pending_steps, active_macro = key, [], None
-                    choice = choose(frame, fight, sample=sample)
+                    with_value = (self.record_outside_values and sample and fight is None
+                                  and branching and active_macro is None)
+                    choice = choose(frame, fight, sample=sample, with_value=with_value)
                     if log is not None:
                         log.chose(frame, fight, choice.candidate_ref)
                     # A frame played inside a fight is kept only where every frame is.
@@ -599,6 +605,8 @@ class RolloutRunner:
                                 "reward": 0.0,
                                 "steps": pending_steps,
                             }
+                            if with_value:
+                                active_macro["sampled_value"] = choice.sampled_value
                             trace["macros"].append(active_macro)
                         active_macro["old_log_prob"] += float(choice.log_prob)
                         _add_base(active_macro, choice)

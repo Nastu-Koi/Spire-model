@@ -1,6 +1,7 @@
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Rewards;
 
@@ -51,6 +52,8 @@ public partial class RunSimulator
                     ["semantic_program"] = OpaqueProgram(type.Name) });
         entities.Add(new() { ["entity_type"] = "card",
             ["keywords"] = Enum.GetNames<CardKeyword>().Order().ToArray() });
+        foreach (var id in Enum.GetNames<MapPointType>())
+            entities.Add(new() { ["entity_type"] = "map_node", ["content_id"] = id });
         string[] verbs = ["PLAY_CARD", "END_TURN", "DISCARD_POTION", "USE_POTION", "MOVE_TO_NODE",
             "CHOOSE_EVENT_OPTION", "CHOOSE_REST_OPTION", "LEAVE_ROOM", "BUY_ITEM", "OPEN_CHEST",
             "TAKE_TREASURE_RELIC", "TAKE_CARD_REWARD", "TAKE_REWARD", "CHOOSE_REWARD_ALTERNATIVE",

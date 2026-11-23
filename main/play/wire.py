@@ -21,10 +21,13 @@ import torch
 from main.encoding.batch import (
     Fields,
     ProgramGroup,
+    ProgramBucket,
     Rows,
     TableBatch,
     on_device,
     program_items,
+    program_group,
+    route_program_rows,
 )
 from main.encoding.fields import row_digest, NUMBER_WIDTH
 from main.network.model import EncoderTables
@@ -148,9 +151,9 @@ class Sent:
     and program content (`main.encoding.fields.row_digest`, `Effect.digest`). A round
     starts with nothing sent: its tables are new."""
 
-    def __init__(self, process):
-        self.tokens = _Rows(process * TOKEN_ROWS, TOKEN_ROWS)
-        self.programs = _Rows(process * PROGRAM_ROWS, PROGRAM_ROWS)
+    def __init__(self, process, *, partitions=1):
+        self.tokens = _Rows(process * TOKEN_ROWS, partitions * TOKEN_ROWS)
+        self.programs = _Rows(process * PROGRAM_ROWS, partitions * PROGRAM_ROWS)
 
 
 def tables(model, processes):
@@ -190,20 +193,20 @@ def pack(decisions, observations, sent):
     token_rows, new_tokens = sent.tokens.place(digests)
     widths[0] = rows(0, 0, batch.tokens, new_tokens)
     # A bound program is told apart by the content of the entities it binds.
-    items, _ = program_items(observations)
+    items = batch.rule_items
+    if items is None:
+        # Also accept independently collated, fully materialized CPU decisions.
+        items, _ = program_items(observations)
     program_rows, new_programs = sent.programs.place(
         [
             (
                 effect.digest
                 if not bindings
-                else hash(
-                    (
-                        effect.digest,
-                        tuple(
-                            (node, digests[source], role)
-                            for node, source, role in bindings
-                        ),
-                    )
+                else (
+                    effect.digest,
+                    tuple(
+                        (node, digests[source], role) for node, source, role in bindings
+                    ),
                 )
             )
             for effect, bindings in items
@@ -232,41 +235,48 @@ def pack(decisions, observations, sent):
         bucket = group.length.bit_length() - 1
         if group.length != 1 << bucket or bucket >= BUCKETS:
             raise ValueError("Program group length is not a supported power of two")
-        slots = group.slots.numpy()
+        slots = np.asarray(group.slots)
         keep = new_programs[slots]
         if not keep.any():
             continue
-        # The group's new programs, numbered again among themselves.
+        selected = slots[keep]
+        if isinstance(group, ProgramBucket):
+            # Preserve the original field padding even if its widest rule is cached.
+            width = max(items[slot][0].field_width for slot in slots)
+            group = program_group(group.length, selected, items, vocabulary, field_width=width)
+            keep = None
+        elif keep.all():
+            keep = None
+
         lengths = group.lengths.numpy()
-        kept_nodes = keep[np.repeat(np.arange(len(slots)), lengths)]
-        widths[1 + bucket] = rows(
-            _group(bucket, "rows"), 1 + bucket, group.fields, kept_nodes
-        )
-        renumber = np.cumsum(keep) - 1
+        nodes = group.nodes.numpy()
         edges = group.edges.numpy()
-        edges = edges[keep[edges[:, 0]]]
-        for column, name in enumerate(GROUP[5:8]):
-            integers[_group(bucket, name)] = edges[:, column + 1]
-        integers[_group(bucket, "edge_program")] = renumber[edges[:, 0]]
-
-        def placed(values):
-            # A place among the group's padded nodes: program and node.
-            return (
-                renumber[values // group.length] * group.length + values % group.length
-            )
-
-        nodes = group.nodes.numpy()[kept_nodes]
-        integers[_group(bucket, "nodes")] = placed(nodes)
         targets = group.binding_targets.numpy()
-        bound = keep[targets // group.length]
-        integers[_group(bucket, "binding_targets")] = placed(targets[bound])
-        integers[_group(bucket, "binding_sources")] = token_rows[
-            group.binding_sources.numpy()[bound]
-        ]
+        bound = kept_nodes = slice(None)
+        if keep is not None:
+            # An eager caller supplied a full group. Compact its original program
+            # coordinates to the same layout as the miss-only materialization.
+            renumber = np.cumsum(keep) - 1
+            kept_nodes = keep[np.repeat(np.arange(len(slots)), lengths)]
+            def placed(values):
+                return renumber[values // group.length] * group.length + values % group.length
+
+            nodes = placed(nodes[kept_nodes])
+            edges = edges[keep[edges[:, 0]]]
+            edges[:, 0] = renumber[edges[:, 0]]
+            bound = keep[targets // group.length]
+            targets = placed(targets[bound])
+            lengths = lengths[keep]
+        widths[1 + bucket] = rows(_group(bucket, "rows"), 1 + bucket, group.fields, kept_nodes)
+        for column, name in enumerate(GROUP[4:8]):
+            integers[_group(bucket, name)] = edges[:, column]
+        integers[_group(bucket, "nodes")] = nodes
+        integers[_group(bucket, "binding_targets")] = targets
+        integers[_group(bucket, "binding_sources")] = token_rows[group.binding_sources.numpy()[bound]]
         integers[_group(bucket, "binding_roles")] = group.binding_roles.numpy()[bound]
-        integers[_group(bucket, "lengths")] = lengths[keep]
-        integers[_group(bucket, "slots")] = program_rows[slots[keep]]
-        counts[GROUPS + bucket] = int(keep.sum())
+        integers[_group(bucket, "lengths")] = lengths
+        integers[_group(bucket, "slots")] = program_rows[selected]
+        counts[GROUPS + bucket] = len(selected)
     widths[-2:] = batch.actions.shape[1], max(
         obs.capacity_tokens for obs in observations
     )
@@ -330,6 +340,24 @@ def _host_field(messages, headers, index):
     ).astype(np.int64)
 
 
+def _host_rules(messages, headers, tables):
+    token_rows = _host_field(messages, headers, GLOBAL.index("token_rows"))
+    new_rows = _host_field(messages, headers, GLOBAL.index("new_token_rows"))
+    if len(new_rows):
+        row_sizes = _host_field(messages, headers, GLOBAL.index("rows"))
+        numeric = np.concatenate(
+            [message[2][: header[INTEGERS]] for message, header in zip(messages, headers)]
+        ).reshape(-1, NUMBER_WIDTH)[:, 7]
+        nonempty = row_sizes > 0
+        counts = np.zeros(len(new_rows), dtype=np.int64)
+        if nonempty.any():
+            starts = row_sizes.cumsum() - row_sizes
+            counts[nonempty] = np.maximum.reduceat(numeric, starts[nonempty])
+        tables.host_counts[new_rows] = counts
+    programs = _host_field(messages, headers, GLOBAL.index("token_programs"))
+    return tables.host_counts[token_rows], programs
+
+
 def _mask(rows, width):
     """Which cells of rows padded to `width` hold one of their `rows` values."""
     return torch.arange(width, device=rows.device).unsqueeze(0) < rows.unsqueeze(1)
@@ -362,7 +390,12 @@ def unpack(messages, tables):
 
     tokens = _mask(field(0), int(widths[0]))
     groups = []
-    for buckets in GROUPED:
+    # A one-node v7 rule uses the shared MLP only, regardless of its neighbours.
+    single_stack = hasattr(tables, "program_vectors")
+    buckets_by_size = ((0,), tuple(range(1, 7)), GROUPED[1]) if single_stack else GROUPED
+    host_rules = _host_rules(messages, headers, tables)
+    wanted_routes = set(host_rules[1][host_rules[0] != 0]) if single_stack else set()
+    for buckets in buckets_by_size:
         present = [bucket for bucket in buckets if counts[:, GROUPS + bucket].any()]
         if not present:
             continue
@@ -430,6 +463,11 @@ def unpack(messages, tables):
                 together("binding_roles"),
                 together("slots"),
                 placed("nodes"),
+                # Same bucket/message order as together("slots"), with absolute
+                # table slots and local rows of the new, regrouped programs.
+                tuple(pair for bucket, start in zip(present, first)
+                      for pair in route_program_rows(_host_field(messages, headers, _group(bucket, "slots")),
+                                                     wanted_routes, int(start))) if wanted_routes else (),
             )
         )
     # Every message padded its actions to a width of its own.
@@ -459,6 +497,7 @@ def unpack(messages, tables):
         field(GLOBAL.index("new_token_rows")),
         tables,
         host_lengths=_host_field(messages, headers, GLOBAL.index("lengths")),
+        host_rules=host_rules,
     )
     legal = _padded(slots, field(GLOBAL.index("legal")).bool())
     return Decisions(batch, legal), sorted(

@@ -78,8 +78,16 @@ def parser():
     x.add_argument("--output", required=True)
     x.add_argument("--checkpoints", required=True)
     x.add_argument("--teachers", default="checkpoints/backups/20261118-pre-rebuild")
+    x.add_argument(
+        "--teacher-transport", choices=("legacy", "clean", "wire", "parallel"), default="legacy",
+        help="Frozen adapter (parallel uses CPU rollout and encoding workers with GPU scoring)",
+    )
     x.add_argument("--profile", default="configs/rtxpro6000.json")
     x.add_argument("--rounds", type=int, default=20)
+    x.add_argument(
+        "--teacher-only-from-round", type=int,
+        help="Use only teacher-executed policy rollouts from this round onward",
+    )
     x.add_argument("--runs", type=int, default=192, help="Whole games per character")
     x.add_argument(
         "--characters", nargs="+", choices=CHARACTERS, default=list(CHARACTERS)

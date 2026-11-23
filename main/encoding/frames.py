@@ -39,6 +39,10 @@ ENTITY_FIELDS = {
     "capacity",
     "slot",
     "position",
+    "min_position",
+    "max_position",
+    "draw_order",
+    "unlimited_travel", "marker_source", "heal", "intent_history", "history_from_start", "intent_origin_slot", "replaced_intent", "page_key", "travel_cost", "hit_scope", "facing", "growth_scope", "enchantment_status", "replay_count", "remaining_replays", "reduce_only",
     "known",
     "applicable",
     "exhausted",
@@ -113,7 +117,28 @@ ENTITY_FIELDS.update(
 ENTITY_FIELDS.update(["rider_effect", "retain", "stars_x", "exhaust_on_next_play"])
 
 
-ENTITY_FIELDS.update(["counter", "free_travel", "ascension", "encounter"])
+ENTITY_FIELDS.update(["counter", "free_travel", "ascension", "encounter", "hp_display", "quest_marker"])
+MISSING_PLAY_TYPES = ("needs_attack", "needs_skill", "needs_power")
+ENTITY_FIELDS.update(MISSING_PLAY_TYPES)
+
+COMBAT_COUNTERS = (
+    "cards_played_this_turn", "attacks_played_this_turn", "skills_played_this_turn",
+    "powers_played_this_turn", "cards_finished_this_turn", "cards_drawn_this_turn",
+    "cards_discarded_this_turn", "cards_exhausted_this_turn", "energy_spent_this_turn",
+    "orbs_channeled_this_combat",
+    "play_series_this_turn", "attacks_finished_this_turn", "skills_finished_this_turn",
+    "shivs_finished_this_turn", "manual_plays_finished_this_turn", "extra_draws_this_turn",
+    "stars_gained_this_turn", "osty_attacks_this_turn", "doom_applications_this_turn",
+    "cards_finished_this_combat", "ethereal_cards_finished_this_combat",
+    "status_cards_drawn_this_turn", "cards_bound_this_turn", "card_block_gains_this_turn",
+    "lightning_channeled_this_combat", "cards_generated_this_combat", "cards_drawn_this_combat",
+    "cards_exhausted_this_combat", "hp_loss_events_this_combat", "unblocked_hits_last_player_turn",
+)
+ENTITY_FIELDS.update(COMBAT_COUNTERS)
+CARD_PLAY_COUNTERS = ("instance_plays_this_turn", "instance_plays_last_player_turn")
+TARGET_HIT_COUNTERS = ("hits_from_player_this_turn", "hits_from_allies_this_turn")
+RELIC_FLASH_COUNTERS = ("flashes_this_combat", "flashes_this_round")
+ENTITY_FIELDS.update((*CARD_PLAY_COUNTERS, *TARGET_HIT_COUNTERS, *RELIC_FLASH_COUNTERS, "counter_visible", "relic_status"))
 
 
 ENTITY_FIELDS.add("probability")
@@ -134,6 +159,7 @@ CONTAINERS = {
     "known_masks",
     "applicable_masks",
     "after_upgrade",
+    "saved_card",
     "fields",
     "properties",
     "numeric",
@@ -387,6 +413,15 @@ def _program(value):
     return result
 
 
+def mask_hidden_health(entity):
+    # Older captures saved the giant's transition sentinel before hp_display existed.
+    if (entity.get("content_id") == "MONSTER.WATERFALL_GIANT"
+            and not entity.get("hp_display") and entity.get("max_hp") == 999999999):
+        entity["hp_display"] = "InfiniteWithoutNumbers"
+    if entity.get("hp_display") == "InfiniteWithoutNumbers":
+        entity["hp"] = entity["max_hp"] = None
+
+
 def clean_entity(value, *, action=False):
     from main.encoding import rules
 
@@ -416,16 +451,24 @@ def clean_entity(value, *, action=False):
             }
             if stats:
                 result[key] = stats
+        elif key == "after_upgrade" and isinstance(item, dict):
+            preview = clean_entity({"content_id": value.get("content_id"), **item})
+            if "content_id" not in item:
+                preview.pop("content_id")
+            result[key] = preview
         elif key in CONTAINERS and isinstance(item, dict):
             result[key] = {
                 k: _public_value(v)
                 for k, v in item.items()
                 if k in ENTITY_FIELDS or k.lower() in STAT_FIELDS or k in BINDING_ROLES
+                or (key in {"known_masks", "applicable_masks"} and k == "stats")
             }
         elif key in CONTAINERS and isinstance(item, list):
             result[key] = [clean_entity(x) if isinstance(x, dict) else x for x in item]
         else:
             result[key] = _public_value(item)
+    if result.get("entity_type") in ("enemy", "summon"):
+        mask_hidden_health(result)
     if result.get("zone") in {"draw_pile", "discard_pile", "exhaust_pile"}:
         # Publicly revealed order has a separate relation, never a raw array index.
         for key in ("position", "slot", "row", "col"):
@@ -447,7 +490,7 @@ def clean_entity(value, *, action=False):
             "revealed",
         }
         if result.get("entity_type") == "previous_intent":
-            public_shape.add("owner_ref")
+            public_shape.update(("owner_ref", "intent_origin_slot", "replaced_intent", "intent_history", "history_from_start"))
         result = {k: v for k, v in result.items() if k in public_shape}
     return result
 

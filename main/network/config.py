@@ -3,8 +3,8 @@ import math
 from dataclasses import asdict, astuple, dataclass, field, fields, replace
 from pathlib import Path
 
-ARCHITECTURE_VERSION = 6
-ARCHITECTURE_VERSIONS = (6,)
+ARCHITECTURE_VERSION = 7
+ARCHITECTURE_VERSIONS = (6, 7)
 
 
 @dataclass
@@ -33,7 +33,7 @@ class ModelConfig:
         return True
 
     def __post_init__(self):
-        if not 0 <= self.pre_layers < self.layers or self.reader_layers < 1:
+        if self.architecture_version == 6 and (not 0 <= self.pre_layers < self.layers or self.reader_layers < 1):
             raise ValueError("Rule reader requires a nonempty posterior stack")
         if self.architecture_version not in ARCHITECTURE_VERSIONS:
             raise ValueError("Unsupported architecture version")
@@ -85,7 +85,7 @@ class ModelConfig:
             local_heads=4,
             local_layers=1,
             pre_layers=1,
-            vocabulary_size=4096,
+            vocabulary_size=8192,
             backend="reference",
         )
 

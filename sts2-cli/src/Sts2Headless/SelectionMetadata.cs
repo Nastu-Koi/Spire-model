@@ -3,12 +3,13 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 
 namespace Sts2Headless;
 
 internal sealed record SelectionMetadata(string Operation = "unknown", string Source = "unknown",
-    string Destination = "unknown", bool Cancelable = false, int? Minimum = null)
+    string Destination = "unknown", bool Cancelable = false, int? Minimum = null, string? Enchantment = null, int? EnchantmentAmount = null)
 {
     public static readonly AsyncLocal<SelectionMetadata?> Current = new();
     private static bool _installed;
@@ -61,14 +62,19 @@ internal sealed record SelectionMetadata(string Operation = "unknown", string So
         string source = pile != null ? PileSource(pile.Type)
             : name.Contains("FromHand") ? "hand" : name.Contains("FromDeck") ? "deck" : previous.Source;
         string destination = operation == "discard" ? "discard_pile" : operation == "exhaust" ? "exhaust_pile"
-            : operation is "upgrade" or "enchant" ? source : operation == "remove" ? "removed" : "unknown";
+            : operation is "upgrade" or "enchant" or "transform" ? source : operation == "remove" ? "removed" : "unknown";
         int? minimum = previous.Minimum;
         if (name == "FromChooseACardScreen")
         {
             int index = Array.FindIndex(parameters, p => p.Name == "canSkip");
             minimum = index >= 0 && (bool)__args[index] ? 0 : 1;
         }
-        Current.Value = new(operation, source, destination, prefs?.Cancelable ?? previous.Cancelable, minimum);
+        var enchantment = __args.OfType<EnchantmentModel>().FirstOrDefault();
+        var amountIndex = Array.FindIndex(parameters, p => p.Name == "amount" && p.ParameterType == typeof(int));
+        Current.Value = new(operation, source, destination, prefs?.Cancelable ?? previous.Cancelable, minimum,
+            operation == "enchant" ? enchantment?.Id.ToString() ?? previous.Enchantment : null,
+            operation == "enchant" && enchantment != null && amountIndex >= 0 ? (int)__args[amountIndex]
+                : operation == "enchant" ? previous.EnchantmentAmount : null);
     }
 
     private static void After(State __state)

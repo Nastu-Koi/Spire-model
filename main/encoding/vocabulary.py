@@ -3,11 +3,23 @@ field names and relation roles, registered from the engine's catalog and the
 representation's own enumerations (`names_from_frames`)."""
 
 import hashlib
+import json
+from functools import lru_cache
+from pathlib import Path
 
 from main.env.protocol import fingerprint
+from main.encoding import mechanisms, operations
 from main.encoding.fields import fields_of
 from main.encoding.frames import BINDING_ROLES, CONTAINERS, ENTITY_FIELDS
 from main.encoding.representation import observation
+
+
+@lru_cache(maxsize=1)
+def native_catalog_symbols():
+    catalog = json.loads(Path(__file__).with_name("native_catalog_symbols.json").read_text())
+    if catalog["version"] != 1:
+        raise ValueError("Unsupported native vocabulary catalog")
+    return frozenset(catalog["symbols"])
 
 
 class Table:
@@ -19,8 +31,10 @@ class Table:
     ``unregistered`` instead of silently sharing a row with one of them.
     """
 
-    def __init__(self, names, capacity):
-        self.names = tuple(sorted(set(names)))
+    def __init__(self, names, capacity, *, ordered=False):
+        self.names = tuple(names) if ordered else tuple(sorted(set(names)))
+        if len(set(self.names)) != len(self.names):
+            raise ValueError("Duplicate frozen name")
         self.capacity = capacity
         self.spare = capacity - 1 - len(self.names)
         if self.spare < 1:
@@ -92,9 +106,18 @@ class Vocabulary:
         monster_behavior=True,
         complex_threshold=32,
         complex_summaries=4,
+        shared_effects=operations.VERSION,
+        combat_piles_only=True,
+        single_stack=False,
     ):
+        self.single_stack = single_stack
         self.complex_threshold = complex_threshold
         self.complex_summaries = complex_summaries
+        if shared_effects not in (0, 1, 2, operations.VERSION):
+            raise ValueError(f"Unknown shared effects version: {shared_effects}")
+        # A boolean in an older manifest denotes reader 0 or 1.
+        self.shared_effects = int(shared_effects)
+        self.combat_piles_only = combat_piles_only
         if not monster_behavior:
             raise ValueError("Version 6 always includes monster behavior")
         self.symbols = (
@@ -115,8 +138,8 @@ class Vocabulary:
             )
         self.capacity = capacity
         self.lookup = {s: i for i, s in enumerate(self.symbols)}
-        self.fields = Table(fields, field_capacity)
-        self.relations = Table(relations, relation_capacity)
+        self.fields = Table(fields, field_capacity, ordered=ordered)
+        self.relations = Table(relations, relation_capacity, ordered=ordered)
         self._reported = set()
         self._unknown_symbols = set()
         # Frames are read with the cards that read alike merged (structure version 4,
@@ -137,6 +160,10 @@ class Vocabulary:
             ]
             + (["merge_cards"] if merge_cards else [])
             + (["monster_behavior", behavior.digest()] if monster_behavior else [])
+            + ([f"shared-effects-v{self.shared_effects}"] if shared_effects else [])
+            + ([mechanisms.digest()] if self.shared_effects >= 3 else [])
+            + (["combat_piles_only"] if combat_piles_only else [])
+            + (["single_stack_v7", behavior.forecast_digest()] if single_stack else [])
         )
 
     @property
@@ -146,6 +173,9 @@ class Vocabulary:
             monster_behavior=self.monster_behavior,
             complex_threshold=self.complex_threshold,
             complex_summaries=self.complex_summaries,
+            shared_effects=self.shared_effects,
+            combat_piles_only=self.combat_piles_only,
+            single_stack=self.single_stack,
         )
 
     @classmethod
@@ -154,6 +184,7 @@ class Vocabulary:
             frames,
             merge_cards=merges_cards(config),
             monster_behavior=config.monster_behavior,
+            single_stack=config.architecture_version >= 7,
             complex_threshold=config.complex_threshold,
             complex_summaries=config.complex_summaries,
         )
@@ -166,12 +197,15 @@ class Vocabulary:
             relation_capacity=config.relation_size,
             merge_cards=merges_cards(config),
             monster_behavior=config.monster_behavior,
+            single_stack=config.architecture_version >= 7,
             complex_threshold=config.complex_threshold,
             complex_summaries=config.complex_summaries,
         )
 
     @classmethod
     def from_state(cls, state, config):
+        if state.get("shared_effects", 0) >= 3 and state.get("mechanism_catalog_sha256") != mechanisms.digest():
+            raise ValueError("Checkpoint reviewed mechanism catalog changed")
         return cls(
             state["symbols"],
             config.vocabulary_size,
@@ -180,24 +214,39 @@ class Vocabulary:
             field_capacity=config.field_size,
             relation_capacity=config.relation_size,
             ordered=True,
+            shared_effects=state.get("shared_effects", False),
+            combat_piles_only=state.get("combat_piles_only", False),
             merge_cards=merges_cards(config),
             monster_behavior=config.monster_behavior,
+            single_stack=config.architecture_version >= 7,
             complex_threshold=config.complex_threshold,
             complex_summaries=config.complex_summaries,
         )
 
-    def expanded(self):
+    def expanded(self, *, native=True, shared_effects=operations.VERSION, combat_piles_only=True):
         """Add current public schema symbols in spare rows, preserving every old ID."""
-        required, _, _ = names_from_frames((), **self.reading)
+        reading = dict(self.reading, shared_effects=shared_effects, combat_piles_only=combat_piles_only)
+        required, schema_fields, schema_relations = names_from_frames((), native=native, **reading)
+        fields = list(self.fields.names)
+        relations = list(self.relations.names)
+        if shared_effects:
+            required_fields = operations.FIELDS | ({"quantity_timing"} if shared_effects >= 2 else set())
+            if shared_effects >= 3:
+                required_fields |= mechanisms.FIELDS
+            fields.extend(sorted(required_fields - self.fields.lookup.keys()))
+            relations.extend(sorted(set(operations.RELATIONS) - self.relations.lookup.keys()))
+        if self.single_stack:
+            fields.extend(sorted(schema_fields - set(fields)))
+            relations.extend(sorted(schema_relations - set(relations)))
         return Vocabulary(
             list(self.symbols) + sorted(required - self.lookup.keys()),
             self.capacity,
-            fields=self.fields.names,
-            relations=self.relations.names,
+            fields=fields,
+            relations=relations,
             field_capacity=self.fields.capacity,
             relation_capacity=self.relations.capacity,
             ordered=True,
-            **self.reading,
+            **reading,
         )
 
     def state(self):
@@ -205,6 +254,9 @@ class Vocabulary:
             "symbols": list(self.symbols),
             "fields": list(self.fields.names),
             "relations": list(self.relations.names),
+            "shared_effects": self.shared_effects,
+            "combat_piles_only": self.combat_piles_only,
+            **({"mechanism_catalog_sha256": mechanisms.digest()} if self.shared_effects >= 3 else {}),
         }
 
     def encode(self, symbol):
@@ -239,11 +291,17 @@ def names_from_frames(
     monster_behavior=True,
     complex_threshold=32,
     complex_summaries=4,
+    native=True,
+    shared_effects=operations.VERSION,
+    combat_piles_only=True,
+    single_stack=False,
 ):
     """Field symbols, field names and relation roles to freeze into a vocabulary."""
     # Schema categories are public constants. Initializing from only a Neow
     # snapshot must not collapse combat/map/shop phases to the same unknown ID.
     categories = {
+        "relic_status": "Normal Active Disabled",
+        "hp_display": "Normal InfiniteWithNumbers InfiniteWithoutNumbers",
         "phase": "combat map event rest_site shop treasure rewards card_reward card_select bundle_select crystal_sphere",
         "entity_type": "global action player card pile_summary enemy summon intent previous_intent history_probability history_rule known_draw_position orb_slots orb power relic potion map_node displayed_variable event event_option rest_option shop_item reward reward_alternative bundle event_state tool board_cell event_context",
         "zone": "deck hand draw_pile discard_pile exhaust_pile play selection reward treasure shop",
@@ -267,7 +325,7 @@ def names_from_frames(
     categories["component_kind"] = " ".join(sorted(CONTAINERS))
     from main.env.public_history import PROBABILITY_SCOPES
 
-    categories["scope"] = " ".join(PROBABILITY_SCOPES)
+    categories["scope"] = " ".join((*PROBABILITY_SCOPES, "history_course_this_turn", "history_course_last_player_turn"))
     symbols = {
         f"{name}={value}"
         for name, values in categories.items()
@@ -308,6 +366,8 @@ def names_from_frames(
     from main.encoding import rules
 
     symbols |= rules.symbols()
+    if native:
+        symbols.update(native_catalog_symbols())
     # The alternatives of a card reward have no model of their own; the reward
     # screen's text table names them.
     symbols.update("content_id=" + name for name in rules.reward_alternatives())
@@ -338,6 +398,8 @@ def names_from_frames(
     for name in DERIVED:
         symbols.add(name + "=<number>")
     fields.update(rules.TEXT_FIELDS)
+    if native:
+        fields.update(("verb", "keywords"))
     if monster_behavior:
         from main.encoding import behavior
 
@@ -360,10 +422,70 @@ def names_from_frames(
     fields.update("binding." + role for role in BINDING_ROLES)
     relations = {"map_" + role for role in MAP_RELATIONS} | set(PROGRAM_RELATIONS)
     relations.update(rules.TEXT_RELATIONS)
+    if shared_effects:
+        symbols.update(operations.SYMBOLS)
+        fields.update(operations.FIELDS)
+        relations.update(operations.RELATIONS)
+    if shared_effects >= 2:
+        symbols.update(operations.PARAPHRASE_SYMBOLS)
+        fields.add("quantity_timing")
+    if shared_effects >= 3:
+        symbols.update(mechanisms.symbols())
+        symbols.update(operations.RESOURCE_SYMBOLS)
+        fields.update(mechanisms.FIELDS)
     for role in REFERENCE_ROLES + ENGINE_RELATIONS:
         relations.update((role, "reverse_" + role))
     if monster_behavior:
         relations.update(behavior.RELATIONS)
+    if single_stack:
+        symbols.update({"entity_type=route_summary", "route_slot=<number>", "in_combat=True", "in_combat=False"})
+        # Smith previews live on their card. Freeze the preview field namespace
+        # even when the first frame used to construct the vocabulary is not a campfire.
+        card_variables = {v for key in rules._tables()["cards"] if key.endswith(".description")
+                          for v in rules.variables("CARD." + key[:-12])}
+        upgraded_numbers = {"after_upgrade.cost", "after_upgrade.star_cost"} | {
+            "after_upgrade.stats." + name for name in card_variables}
+        fields.update(upgraded_numbers | {"after_upgrade.card_type", "after_upgrade.keywords", "trigger"})
+        symbols.update(name + "=<number>" for name in upgraded_numbers)
+        symbols.update("after_upgrade." + name for name in tuple(symbols) if name.startswith(("keywords=", "card_type=")))
+        relations.update({"route_summary", "reverse_route_summary", "uses_power_rule", "reverse_uses_power_rule"})
+        for scope in PROBABILITY_SCOPES:
+            name = ("question_room" if ":" in scope else "potion_drop") + "." + scope
+            fields.add(name)
+            symbols.add(name + "=<number>")
+        symbols.add("entity_type=pending_enchantment")
+        fields.add("question_previous_shop")
+        symbols.update(("operation=COPY_CARD", "operation=GAIN_GOLD", "operation=GAIN_MAX_HP",
+                        "operation=HEAL_HP", "timing=on_deck_entry"))
+        symbols.update(("op=TRADE_RELIC", "op=ENTER_COMBAT", "selection=all", "timing=after_victory",
+                        "timing=after_combats", "source=reward", "quantity=previous_result",
+                        "offered_count=<number>", "hp=<number>"))
+        symbols.update(f"op={verb}_{kind}" for verb in ("OBTAIN", "LOSE") for kind in ("POTION", "RELIC", "CARD", "REWARD"))
+        fields.update(("timing", "offered_count", "turn_limit"))
+        symbols.add("turn_limit=<number>")
+        fields.add("remaining_count")
+        symbols.update(("remaining_count=<number>", "trigger=elite_victory", "trigger=combat_end",
+                        "op=REPLACE_RELIC", "reveal=after_trigger"))
+        relations.update(("trade_cost", "trade_benefit"))
+        symbols.update(("marker_source=CARD.SPOILS_MAP", "marker_source=RELIC.FUR_COAT"))
+        symbols.update(("question_previous_shop=True", "question_previous_shop=False"))
+        symbols.update("op=" + op for op in operations.EVENT_VERBS.values())
+        symbols.update(("selection=player", "selection=random", "selection=rule", "role=cost", "role=benefit",
+                        "reveal=offered", "reveal=after_choice", "quantity=all", "quantity=count",
+                        "scope=before_block", "hit_scope=guaranteed", "hit_scope=if_hit", "facing=Left", "facing=Right",
+                        "growth_scope=combat", "growth_scope=run", "growth_scope=unknown"))
+        symbols.update(("enchantment_status=Normal", "enchantment_status=Disabled",
+                        "scope=energy", "scope=stars", "mode=Absolute", "mode=Relative",
+                        "valid_until=EndOfCombat", "valid_until=EndOfTurn", "valid_until=WhenPlayed",
+                        "valid_until=EndOfTurn, WhenPlayed"))
+        fields.update(("selection", "role", "reveal", "amount_source"))
+        symbols.add("amount_source=stacks")
+        symbols.update({"entity_type=intent_summary", "entity_type=power_rule", "horizon=<number>", "move_probability=<number>"})
+        fields.update({"reference.route_summary", "route_slot", "in_combat", "horizon", "move_probability", "attempt", "min_position",
+                       "max_position", "draw_order"})
+        for entry in behavior.catalog().values():
+            for state in entry["states"]:
+                symbols.update("attempt=" + word for word in behavior._tokens(state["id"]))
     for frame in frames:
         obs = observation(
             frame,
@@ -371,6 +493,9 @@ def names_from_frames(
             monster_behavior=monster_behavior,
             complex_threshold=complex_threshold,
             complex_summaries=complex_summaries,
+            shared_effects=shared_effects,
+            combat_piles_only=combat_piles_only,
+            single_stack=single_stack,
         )
         rows = (
             obs.tokens

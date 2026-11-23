@@ -36,6 +36,50 @@ def number(entity, name):
 
 _RULE_CHANNELS = {}
 
+# Counts relevant to the next eligible play at a decision. A threshold of None
+# uses the power's stacks. The icon's own display counter stays separate.
+_TURN_POWER_PROGRESS = {
+    "POWER.JUGGLING_POWER": (("attacks_played_this_turn",), 3),
+    "POWER.NOSTALGIA_POWER": (("attacks_played_this_turn", "skills_played_this_turn"), None),
+    "POWER.ECHO_FORM_POWER": (("play_series_this_turn",), None),
+    "POWER.PHANTOM_BLADES_POWER": (("shivs_finished_this_turn",), 1),
+    "POWER.LETHALITY_POWER": (("attacks_played_this_turn",), 1),
+    "POWER.SMOGGY_POWER": (("skills_played_this_turn",), 1),
+    "POWER.RINGING_POWER": (("cards_played_this_turn",), 1),
+    "POWER.ITERATION_POWER": (("status_cards_drawn_this_turn",), 1),
+    "POWER.CHAINS_OF_BINDING_POWER": (("cards_bound_this_turn",), None),
+    "POWER.UNMOVABLE_POWER": (("card_block_gains_this_turn",), None),
+    "POWER.PALE_BLUE_DOT_POWER": (("cards_finished_this_turn",), 5),
+}
+
+
+def _counter_progress(entity, player):
+    rule = _TURN_POWER_PROGRESS.get(entity.get("content_id"))
+    if rule and player and entity.get("owner_ref") == player.get("ref"):
+        keys, threshold = rule
+        counts = [number(player, key) for key in keys]
+        progress = sum(counts) if None not in counts else None
+        if threshold is None:
+            threshold = number(entity, "stacks")
+        entity["count"] = progress if progress is not None else {"known": False}
+        entity["remaining"] = (
+            max(0, threshold - progress)
+            if threshold is not None and progress is not None else {"known": False}
+        )
+    elif entity.get("content_id") == "POWER.FERAL_POWER":
+        remaining = number(entity, "counter")
+        entity["remaining"] = remaining if remaining is not None else {"known": False}
+    elif entity.get("content_id") == "RELIC.METRONOME" and number(player, "round") is not None:
+        threshold = number(entity.get("stats", {}), "OrbCount")
+        progress = number(entity, "counter")
+        # In combat its icon hides the counter only after this fight's trigger.
+        if entity.get("counter_visible") is False:
+            entity["remaining"] = 0
+        elif threshold is not None and progress is not None:
+            entity["remaining"] = max(0, threshold - progress)
+        else:
+            entity["remaining"] = {"known": False}
+
 
 def channel_program(program, kind, threshold, summaries):
     key = (id(program), kind, threshold, summaries)
@@ -77,6 +121,7 @@ def enrich(
     aliases=None,
     complex_threshold=32,
     complex_summaries=4,
+    single_stack=False,
 ):
     from main.encoding import behavior
 
@@ -98,8 +143,12 @@ def enrich(
             good = hp is not None and maximum is not None and maximum > 0
             e["hp_ratio"] = hp / maximum if good else {"known": False}
             e["missing_hp"] = maximum - hp if good else {"known": False}
-        if e.get("entity_type") == "pile_summary":
+        if e.get("entity_type") == "pile_summary" and "pile_count" not in e:
             e["pile_count"] = counts[e.get("zone")]
+        if e.get("entity_type") in ("power", "relic"):
+            _counter_progress(e, player)
+        if single_stack and e.get("content_id") == "RELIC.WINGED_BOOTS":
+            e["remaining"] = 0 if e.get("counter_visible") is False else number(e, "counter")
         if e.get("entity_type") == "action":
             targets = [
                 by_ref.get(ref, {})
@@ -179,6 +228,15 @@ def enrich(
             if own_program and own_program.get("op") != "OPAQUE_RULE"
             else "text"
         )
+        if single_stack:
+            if e.get("entity_type") == "map_node" and program is not empty:
+                effects[i] = empty
+                for slot in range(complex_summaries):
+                    additions.append(dict(entity_type="route_summary", owner_ref=e["ref"],
+                                          ref=f"encoding-route:{i}:{slot}", route_slot=slot + 1,
+                                          source_refs=[player["ref"]] if player.get("ref") else []))
+                    added_effects.append(program)
+            continue
         channels = []
         if program is not empty:
             channels.append(
@@ -212,4 +270,9 @@ def enrich(
                     )
                 )
                 added_effects.append(program)
+    for item in entities:
+        item.pop("intent_history", None)
+        item.pop("history_from_start", None)
+        item.pop("intent_origin_slot", None)
+        item.pop("replaced_intent", None)
     return entities + additions, effects + added_effects

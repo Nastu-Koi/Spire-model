@@ -1,6 +1,6 @@
 {
   "model": {
-    "architecture_version": 6,
+    "architecture_version": 7,
     "hidden_size": 288,
     "num_heads": 6,
     "layers": 16,
@@ -13,8 +13,6 @@
     "relation_size": 128,
     "backend": "sdpa",
     "checkpoint_layers": false,
-    "pre_layers": 4,
-    "reader_layers": 2,
     "complex_summaries": 4,
     "complex_threshold": 32
   },

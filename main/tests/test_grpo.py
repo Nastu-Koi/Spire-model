@@ -151,7 +151,7 @@ def test_without_a_kl_the_zero_advantage_samples_stay_in_their_batches_unrun_and
     vocabulary = vocabulary_for(runs, config)
     items = samples(runs)
     torch.manual_seed(3)
-    start = PolicyNetwork(config)
+    start = PolicyNetwork(config).cpu()
     prepared = prepare_replay(vocabulary, [item.macro["steps"] for item in items])
     with torch.no_grad():
         drawn = start.replay(prepared, temperatures=[0.5] * len(items))[0]
@@ -159,8 +159,11 @@ def test_without_a_kl_the_zero_advantage_samples_stay_in_their_batches_unrun_and
                      advantage=(0.0, 0.7, -0.4)[index % 3]) for index, (item, log_prob) in enumerate(zip(items, drawn))]
     unrun = frozenset((item.run_id, item.index) for item in items if item.advantage == 0)
     assert unrun and len(unrun) < len(items)
-    training = TrainConfig(optimizer="adamw", precision="no", loader_workers=0, logical_batch_size=4,
-                           microbatch_size=4, bootstrap_warmup_updates=0)
+    # Keep the nonzero macros' reduction shapes identical in both passes so that
+    # the comparison isolates the skipped loss. Two logical batches form the
+    # first AdamW update; the short final accumulation forms the second.
+    training = TrainConfig(optimizer="adamw", precision="no", loader_workers=0, logical_batch_size=2,
+                           microbatch_size=1, bootstrap_warmup_updates=0)
     found = {}
     for skip in (None, unrun):
         learner = Learner(copy.deepcopy(start), vocabulary, training)
@@ -173,18 +176,19 @@ def test_without_a_kl_the_zero_advantage_samples_stay_in_their_batches_unrun_and
         learner.optimizer.step = recorded
         result = learner._optimize(batches(items, vocabulary, training, skip=skip), total=len(items),
                                    objective=Clipped(None, clip=0.2, kl=0.0), accumulate=2)
-        found[skip is not None] = (result, steps)
-    (ran, ran_steps), (left, left_steps) = found[False], found[True]
+        found[skip is not None] = (result, steps, learner.model)
+    (ran, ran_steps, ran_model), (left, left_steps, left_model) = found[False], found[True]
     assert ran["unrun"] == 0 and left["unrun"] == len(unrun)
-    assert ran["samples"] == left["samples"] == len(items) and ran["updates"] == left["updates"] == len(ran_steps)
+    assert ran["samples"] == left["samples"] == len(items)
+    assert ran["updates"] == left["updates"] == len(ran_steps) == 2
     for ran_step, left_step in zip(ran_steps, left_steps, strict=True):
         for name, gradient in ran_step.items():
             if gradient is None:
                 assert left_step[name] is None
                 continue
-            # The same gradient up to the order of its sums.
-            assert float((left_step[name] - gradient).norm()) <= 1e-4 * float(gradient.norm()) + 1e-10, name
+            assert torch.equal(left_step[name], gradient), name
     assert any(g is not None and g.abs().max() > 0 for step in ran_steps for g in step.values())
+    torch.testing.assert_close(left_model.state_dict(), ran_model.state_dict(), rtol=0, atol=0)
 
 
 def drifted(reference):

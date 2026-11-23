@@ -7,13 +7,13 @@ from functools import lru_cache
 
 from main.env.protocol import ProtocolError
 from main.encoding.fields import fields_of
-from main.encoding.programs import Effect
+from main.encoding.programs import Effect, referenced_entities
 
 
 MAP_DYNAMIC_FIELDS = {"ref", "current", "visited", "selectable"}
 
 
-def compress_map(entities, effects, relations, selected):
+def compress_map(entities, effects, relations, selected, *, summary=False):
     """Keep the current map node and its frontier; fold the rest into programs.
 
     The frontier is every successor of the current node (the entry nodes when
@@ -43,11 +43,14 @@ def compress_map(entities, effects, relations, selected):
     for item, effect in zip(entities, effects):
         if item.get("entity_type") == "map_node":
             continue
-        for role in ("source", "target", "option", "owner"):
-            referenced.update(item.get(role + "_refs", []))
-            referenced.add(item.get(role + "_ref"))
-        referenced.update(ref for _, ref, _ in effect.bindings)
+        referenced.update(referenced_entities(item, effect))
     free = any(x.get("free_travel") is True for x in entities)
+    boots = next((e for e in entities if e.get("content_id") == "RELIC.WINGED_BOOTS"
+                  and e.get("owner_ref") == "player"), None)
+    budget = None
+    if summary and free and boots and not any(e.get("unlimited_travel") is True for e in entities):
+        # In an old recording with a missing counter, only the current off-path step is certain.
+        budget = boots["counter"] if type(boots.get("counter")) is int else 1
     if free:
         floors = {}
         for ref, x in nodes.items():
@@ -67,8 +70,24 @@ def compress_map(entities, effects, relations, selected):
         else set(nodes) - entered
     )
     keep = set(current) | frontier | (referenced & nodes.keys())
+    def remaining(ref):
+        if budget is None:
+            return None
+        used = bool(current) and all(ref not in forward[c] for c in current)
+        return max(0, budget - int(used))
+
+    if summary:
+        held = {e.get("content_id") for e in entities if e.get("owner_ref") == "player"
+                and (e.get("entity_type") == "relic" or e.get("zone") == "deck")}
+        for node in nodes.values():
+            if node.get("quest_marker") is True:
+                # The public marker is generic. In this version only two sources
+                # place one, on disjoint room types. Never inspect the quest list.
+                source = {"Treasure": "CARD.SPOILS_MAP", "Elite": "RELIC.FUR_COAT",
+                          "Monster": "RELIC.FUR_COAT"}.get(node.get("content_id"))
+                node["marker_source"] = source if source and source in held else {"known": False}
     keys = {
-        ref: _map_key(ref, nodes, forward, steps)
+        ref: _map_key(ref, nodes, forward, steps, remaining(ref), summary=summary)
         for ref in sorted(keep - set(current))
     }
     kept_entities, kept_effects = [], []
@@ -78,7 +97,7 @@ def compress_map(entities, effects, relations, selected):
             if ref not in keep:
                 continue
             if ref in keys:
-                effect = _map_program(keys[ref])
+                effect = _route_program(keys[ref]) if summary else _map_program(keys[ref])
         kept_entities.append(item)
         kept_effects.append(effect)
     kept_relations = [
@@ -94,18 +113,22 @@ def compress_map(entities, effects, relations, selected):
     return kept_entities, kept_effects, kept_relations, keys
 
 
-def _map_key(root, nodes, forward, steps):
+def _map_key(root, nodes, forward, steps, budget=None, *, summary=False):
     """Canonical description of the map reachable from root; root is node 0.
 
     ``forward`` holds the drawn paths and ``steps`` the moves actually allowed,
     which also include every next-floor node during free travel.
     """
-    reachable, stack = {root}, [root]
+    cost = {root: 0}
+    stack = [root]
     while stack:
-        for target in steps[stack.pop()]:
-            if target not in reachable:
-                reachable.add(target)
+        source = stack.pop()
+        for target in steps[source]:
+            spent = cost[source] + (target not in forward[source])
+            if (budget is None or spent <= budget) and (target not in cost or spent < cost[target]):
+                cost[target] = spent
                 stack.append(target)
+    reachable = cost.keys()
     order = [root] + sorted(reachable - {root})
     index = {ref: i for i, ref in enumerate(order)}
     static = [
@@ -122,10 +145,10 @@ def _map_key(root, nodes, forward, steps):
         (index[ref], index[target])
         for ref in order
         for target in steps[ref]
-        if target not in forward[ref]
+        if target not in forward[ref] and target in cost and (budget is None or cost[ref] < budget)
     )
     return json.dumps(
-        [static, links, free], sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        [static, links, free, budget] if summary else [static, links, free], sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
 
 
@@ -145,6 +168,58 @@ def _map_program(encoded):
         map_relations(len(static), [tuple(x) for x in links], [tuple(x) for x in free])
     )
     return effect
+
+
+@lru_cache(maxsize=4096)
+def _route_program(encoded):
+    """Count distinct rooms by depth and public type, link only actual path orders."""
+    rooms, links, free, budget = json.loads(encoded)
+    root_floor = rooms[0].get("floor", 0)
+    groups, totals, index = {}, [], []
+    for room in rooms:
+        data = {k: v for k, v in room.items() if k not in {"floor", "row", "col", "x", "y"}}
+        data["depth"] = room.get("floor", root_floor) - root_floor
+        key = json.dumps(data, sort_keys=True)
+        if key not in groups:
+            groups[key] = len(totals)
+            totals.append([data, 0])
+        group = groups[key]
+        totals[group][1] += 1
+        index.append(group)
+    direct = [set() for _ in rooms]
+    flight = [set() for _ in rooms]
+    for source, target in links:
+        direct[source].add(target)
+    for source, target in free:
+        flight[source].add(target)
+    # A suffix must fit the charges left on reaching its first room. Counting
+    # independently reachable rooms as connected would invent impossible routes.
+    def distances(source, allowance):
+        costs, stack = {source: 0}, [source]
+        while stack:
+            node = stack.pop()
+            for target in direct[node] | flight[node]:
+                spent = costs[node] + (target in flight[node])
+                if (allowance is None or spent <= allowance) and spent < costs.get(target, float("inf")):
+                    costs[target] = spent
+                    stack.append(target)
+        return costs
+
+    first = distances(0, budget)
+    edges = {(group, group, "map_self") for group in index}
+    for i, cost in first.items():
+        for j in distances(i, None if budget is None else budget - cost):
+            if i == j:
+                continue
+            if j in direct[i]:
+                roles = "map_forward_direct", "map_reverse_direct"
+            elif j in flight[i] and (budget is None or cost < budget):
+                roles = "map_free_direct", "map_free_reverse"
+            else:
+                roles = "map_forward_indirect", "map_reverse_indirect"
+            edges.add((index[i], index[j], roles[0]))
+            edges.add((index[j], index[i], roles[1]))
+    return Effect(nodes=[fields_of(dict(data, count=count)) for data, count in totals], edges=sorted(edges))
 
 
 def map_relations(count, links, free=()):
@@ -196,3 +271,4 @@ def map_relations(count, links, free=()):
 def forget():
     """Drop the cached map programs."""
     _map_program.cache_clear()
+    _route_program.cache_clear()

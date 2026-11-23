@@ -93,6 +93,216 @@ def settle(game, frame):
     return frame
 
 
+def play_from_frame(game, frame, name):
+    refs = {e["ref"] for e in frame["public"]["entities"] if e.get("zone") == "hand"
+            and e.get("content_id") == "CARD." + name}
+    choices = [c for c in frame["legal"]["candidates"] if c["verb"] == "PLAY_CARD"
+               and refs.intersection(c["source_refs"])]
+    assert choices, (name, frame["public"]["phase"], [e.get("content_id") for e in frame["public"]["entities"]
+                                                      if e.get("zone") == "hand"])
+    return settle(game, execute(game, frame, choices[0]))
+
+
+def test_acquired_powers_count_earlier_plays_and_reset(game):
+    from main.encoding.representation import observation
+
+    deck = ["ANGER", "JUGGLING", "NOSTALGIA", "ANGER", "ANGER"]
+    prepare(game, deck)
+    entered = game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+    assert entered.get("decision") == "combat_play", entered
+    frame = settle(game, advance(game))
+
+    def progress(frame, name):
+        rows = observation(frame, monster_behavior=False)._source[0]
+        power = next(e for e in rows if e.get("content_id") == "POWER." + name)
+        return power["stacks"], power["count"], power["remaining"]
+
+    for name in ("ANGER", "JUGGLING", "NOSTALGIA"):
+        frame = play_from_frame(game, frame, name)
+    assert progress(frame, "JUGGLING_POWER") == (1, 1, 2)
+    assert progress(frame, "NOSTALGIA_POWER") == (1, 1, 0)
+    frame = play_from_frame(game, frame, "ANGER")
+    assert progress(frame, "JUGGLING_POWER") == (1, 2, 1)
+    frame = play_from_frame(game, frame, "ANGER")
+    assert progress(frame, "JUGGLING_POWER") == (1, 3, 0)
+    assert any(e.get("zone") == "hand" and e.get("content_id") == "CARD.ANGER" for e in frame["public"]["entities"])
+    end = next(c for c in frame["legal"]["candidates"] if c["verb"] == "END_TURN")
+    frame = settle(game, execute(game, frame, end))
+    assert progress(frame, "JUGGLING_POWER") == (1, 0, 3)
+    assert progress(frame, "NOSTALGIA_POWER") == (1, 0, 1)
+    frame = play_from_frame(game, frame, "ANGER")
+    assert progress(frame, "JUGGLING_POWER") == (1, 1, 2)
+    assert progress(frame, "NOSTALGIA_POWER") == (1, 1, 0)
+
+
+def test_gardener_first_hit_is_per_enemy_and_resets(game):
+    prepare(game, ["ANGER"] * 5)
+    game.enter_room("combat", encounter="PHANTASMAL_GARDENERS_ELITE")
+    frame = settle(game, advance(game))
+
+    def usage(frame):
+        return {e["owner_ref"]: e["used"] for e in frame["public"]["entities"]
+                if e.get("content_id") == "POWER.SKITTISH_POWER"}
+
+    assert list(usage(frame).values()) == [False] * 4
+    frame = play_from_frame(game, frame, "ANGER")
+    assert sum(usage(frame).values()) == 1
+    end = next(c for c in frame["legal"]["candidates"] if c["verb"] == "END_TURN")
+    assert list(usage(settle(game, execute(game, frame, end))).values()) == [False] * 4
+
+
+def test_pale_blue_dot_and_rainbow_ring_track_separate_conditions(game):
+    prepare(game, ["PALE_BLUE_DOT", "DEFEND_IRONCLAD"] + ["ANGER"] * 3)
+    game.set_player(relics=["RAINBOW_RING"])
+    game.enter_room("combat", encounter="WATERFALL_GIANT_BOSS")
+    frame = play_from_frame(game, settle(game, advance(game)), "PALE_BLUE_DOT")
+
+    def progress(frame):
+        power = next(e for e in frame["public"]["entities"] if e.get("content_id") == "POWER.PALE_BLUE_DOT_POWER")
+        return power["counter"], power["used"]
+
+    def missing(frame):
+        relic = next(e for e in frame["public"]["entities"] if e.get("content_id") == "RELIC.RAINBOW_RING")
+        return relic["needs_attack"], relic["needs_skill"], relic["needs_power"]
+
+    assert progress(frame) == (4, False)
+    assert missing(frame) == (True, True, False)
+    for remaining in (3, 2, 1):
+        frame = play_from_frame(game, frame, "ANGER")
+        assert progress(frame) == (remaining, False)
+        assert missing(frame) == (False, True, False)
+    frame = play_from_frame(game, frame, "DEFEND_IRONCLAD")
+    assert progress(frame) == (0, True)
+    assert missing(frame) == (False, False, False)
+    end = next(c for c in frame["legal"]["candidates"] if c["verb"] == "END_TURN")
+    frame = settle(game, execute(game, frame, end))
+    assert progress(frame) == (5, False)
+    assert missing(frame) == (True, True, True)
+
+
+def test_bound_play_is_distinct_from_the_number_of_afflicted_cards(game):
+    prepare(game, ["ANGER"] * 5)
+    game.enter_room("combat", encounter="QUEEN_BOSS")
+    frame = settle(game, advance(game))
+    end = next(c for c in frame["legal"]["candidates"] if c["verb"] == "END_TURN")
+    frame = settle(game, execute(game, frame, end))
+
+    def used(frame):
+        return next(e["used"] for e in frame["public"]["entities"]
+                    if e.get("content_id") == "POWER.CHAINS_OF_BINDING_POWER")
+
+    bound = {e["ref"] for e in frame["public"]["entities"] if e.get("zone") == "hand"
+             and e.get("affliction") == "AFFLICTION.BOUND"}
+    assert len(bound) == 3 and not used(frame)
+    play = next(c for c in frame["legal"]["candidates"] if c["verb"] == "PLAY_CARD" and bound.intersection(c["source_refs"]))
+    frame = settle(game, execute(game, frame, play))
+    assert used(frame)
+    still_bound = {e["ref"] for e in frame["public"]["entities"] if e.get("zone") == "hand"
+                   and e.get("affliction") == "AFFLICTION.BOUND"}
+    assert len(still_bound) == 2
+    assert not any(c["verb"] == "PLAY_CARD" and still_bound.intersection(c["source_refs"])
+                   for c in frame["legal"]["candidates"])
+
+
+def test_waterfall_giant_infinite_health_and_hellraiser_allowance(game):
+    prepare(game, ["HELLRAISER"] + ["POMMEL_STRIKE"] * 4)
+    game.set_player(hp=500, max_hp=500)
+    game.enter_room("combat", encounter="WATERFALL_GIANT_BOSS")
+    frame = play_from_frame(game, settle(game, advance(game)), "HELLRAISER")
+    for _ in range(10):
+        giant = next(e for e in frame["public"]["entities"] if e.get("content_id") == "MONSTER.WATERFALL_GIANT")
+        power = next(e for e in frame["public"]["entities"] if e.get("content_id") == "POWER.HELLRAISER_POWER")
+        if giant["hp_display"] == "InfiniteWithoutNumbers":
+            assert giant.get("hp") is None and giant.get("max_hp") is None
+            assert power["remaining"] == 0
+            return
+        assert giant["hp_display"] == "Normal" and 0 < giant["hp"] <= giant["max_hp"]
+        assert power["remaining"] == 9
+        choices = frame["legal"]["candidates"]
+        action = next((c for c in choices if c["verb"] == "PLAY_CARD"), None)
+        if action is None:
+            action = next(c for c in choices if c["verb"] == "END_TURN")
+        frame = settle(game, execute(game, frame, action))
+    pytest.fail("the giant did not transition to its infinite-health phase")
+
+
+def test_card_instance_and_target_histories_are_independent(game):
+    prepare(game, ["BOLAS", "BOLAS", "DEFEND_IRONCLAD", "DEFEND_IRONCLAD", "DEFEND_IRONCLAD"])
+    game.set_player(relics=["HISTORY_COURSE"])
+    entered = game.enter_room("combat", encounter="TWO_TAILED_RATS_NORMAL")
+    assert entered.get("decision") == "combat_play", entered
+    frame = play_from_frame(game, settle(game, advance(game)), "BOLAS")
+    entities = frame["public"]["entities"]
+    copies = [e for e in entities if e.get("content_id") == "CARD.BOLAS" and e.get("zone") != "deck"]
+    assert sorted((e["zone"], e["instance_plays_this_turn"]) for e in copies) == [("discard_pile", 1), ("hand", 0)]
+    enemies = [e for e in entities if e.get("entity_type") == "enemy"]
+    assert len(enemies) >= 2
+    assert sorted(e["hits_from_player_this_turn"] for e in enemies) == [0] * (len(enemies) - 1) + [1]
+    assert all(e["hits_from_allies_this_turn"] == 0 for e in enemies)
+    end = next(c for c in frame["legal"]["candidates"] if c["verb"] == "END_TURN")
+    frame = settle(game, execute(game, frame, end))
+    copies = [e for e in frame["public"]["entities"] if e.get("content_id") == "CARD.BOLAS" and e.get("zone") != "deck"]
+    assert sorted(e["instance_plays_last_player_turn"] for e in copies) == [0, 1]
+    assert all(e["instance_plays_this_turn"] == 0 for e in copies)
+    history = {e["scope"]: e for e in frame["public"]["memory"] if e.get("scope", "").startswith("history_course_")}
+    assert history["history_course_last_player_turn"]["content_id"] == "CARD.BOLAS"
+    assert history["history_course_this_turn"]["applicable"] is False
+
+
+def test_first_status_and_zero_cost_attacks_count_before_acquisition(game):
+    from main.encoding.representation import observation
+
+    prepare(game, ["WOUND", "ANGER", "FERAL", "ITERATION", "DEFEND_IRONCLAD"])
+    entered = game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+    assert entered.get("decision") == "combat_play", entered
+    frame = settle(game, advance(game))
+    for name in ("ANGER", "FERAL", "ITERATION"):
+        frame = play_from_frame(game, frame, name)
+    rows = observation(frame, monster_behavior=False)._source[0]
+    feral = next(e for e in rows if e.get("content_id") == "POWER.FERAL_POWER")
+    iteration = next(e for e in rows if e.get("content_id") == "POWER.ITERATION_POWER")
+    assert feral["remaining"] == max(0, feral["stacks"] - 1)
+    assert (iteration["count"], iteration["remaining"]) == (1, 0)
+
+
+def test_void_form_free_plays_are_reset_by_owner_turn(game):
+    prepare(game, ["VOID_FORM", "BASH", "DEFEND_IRONCLAD", "DEFEND_IRONCLAD", "DEFEND_IRONCLAD"])
+    entered = game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+    assert entered.get("decision") == "combat_play", entered
+    frame = play_from_frame(game, settle(game, advance(game)), "VOID_FORM")
+
+    def power(frame):
+        return next(e for e in frame["public"]["entities"] if e.get("content_id") == "POWER.VOID_FORM_POWER")
+
+    assert power(frame)["remaining"] == power(frame)["stacks"] > 0
+    frame = play_from_frame(game, frame, "BASH")
+    assert power(frame)["remaining"] == power(frame)["stacks"] - 1
+
+
+def test_metronome_keeps_completed_progress_after_label_disappears(game):
+    from main.encoding.representation import observation
+
+    game.skip_neow(game.start(character="Defect", seed="metronome-progress"))
+    deck = ["RAINBOW", "BLOODLETTING", "RAINBOW", "BLOODLETTING", "RAINBOW"]
+    game.set_player(hp=80, max_hp=80, deck=deck, relics=["METRONOME"], potions=[])
+    entered = game.enter_room("combat", encounter="SOUL_NEXUS_ELITE")
+    assert entered.get("decision") == "combat_play", entered
+    frame = settle(game, advance(game))
+    for name, channels in [(None, 0), ("RAINBOW", 3), ("BLOODLETTING", 3), ("RAINBOW", 6),
+                           ("BLOODLETTING", 6), ("RAINBOW", 9)]:
+        if name:
+            frame = play_from_frame(game, frame, name)
+        rows = observation(frame, monster_behavior=False)._source[0]
+        relic = next(e for e in rows if e.get("content_id") == "RELIC.METRONOME")
+        player = next(e for e in rows if e.get("ref") == "player")
+        assert player["orbs_channeled_this_combat"] == channels
+        assert relic["remaining"] == max(0, 7 - channels)
+        if channels < 7:
+            assert relic["counter"] == channels and relic["counter_visible"]
+        else:
+            assert relic["flashes_this_combat"] == 1
+
+
 def deck_size(frame):
     # Reading through set_player would invalidate the live decision handle.
     return sum(e.get("entity_type") == "card" and e.get("zone") == "deck"
@@ -214,6 +424,18 @@ def test_rest_boundary_does_not_auto_choose(game):
     assert {c["verb"] for c in frame["legal"]["candidates"]} == {"CHOOSE_REST_OPTION"}
     assert advance(game) == frame
     assert game.set_player()["player"] == state["player"]
+
+
+def test_event_enchantment_is_visible_before_card_selection(game):
+    prepare(game)
+    game.enter_room("event", event="SAPPHIRE_SEED")
+    page = advance(game)["public"]
+    assert next(e for e in page["entities"] if e["entity_type"] == "event")["page_key"] == "SAPPHIRE_SEED.pages.INITIAL"
+    game.act("choose_option", option_index=1)
+    selection = advance(game)["public"]
+    assert selection["selection_context"]["operation"] == "enchant"
+    assert any(e["entity_type"] == "pending_enchantment" and e["content_id"] == "ENCHANTMENT.SOWN"
+               and e["stacks"] == 1 for e in selection["entities"])
 
 
 def test_public_packet_has_no_internal_routing_or_rng(game):

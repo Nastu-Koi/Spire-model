@@ -13,6 +13,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
+from main.encoding import mechanisms, operations
 from main.encoding.fields import fields_of
 from main.encoding.programs import Effect
 
@@ -139,6 +140,20 @@ def _words(text):
         yield ("number", float(word) if "." in word else int(word)) if word[0].isdigit() else ("word", word.lower())
 
 
+@lru_cache(maxsize=1)
+def _event_item_titles():
+    """Exact displayed titles, excluding names shared by different objects."""
+    names = {}
+    for category in ("CARD", "POTION", "RELIC", "ENCHANTMENT"):
+        table, _ = CATEGORIES[category]
+        for key, title in _tables()[table].items():
+            if key.endswith(".title") and key.count(".") == 1:
+                words = tuple(_words(title))
+                content_id = category + "." + key[:-6]
+                names[words] = content_id if words not in names else None
+    return names
+
+
 def _render(text, values, current=None):
     """Tokens of a template: words, literal numbers and displayed variables."""
     tokens, position = [], 0
@@ -230,29 +245,45 @@ def _values(entity):
             values[name.lower()] = rider == name if isinstance(rider, str) else None
     if entity.get("entity_type") == "power":
         values["onplayer"] = entity.get("owner_ref") == "player"
-    amount = entity.get("stacks", entity.get("counter"))
+    amount = public("stacks" if "stacks" in entity else "counter")
     if amount is not None:
         values.setdefault("amount", amount)
+        if entity.get("entity_type") == "pending_enchantment":
+            for name in variables(entity.get("content_id")):
+                values.setdefault(name.lower(), amount)
     return values
 
 
-def program(entity):
+def program(entity, *, shared_effects=operations.VERSION, compact=False):
     """The rule text of an entity as a program, or None when it has none."""
-    content = entity.get("content_id")
+    content = entity.get("page_key") or entity.get("content_id")
     if not isinstance(content, str) or template(content) is None:
         return None
+    if shared_effects >= 3:
+        if not mechanisms.visible_id(entity):
+            return None
+        # A masked stats container cannot supply an application amount or text variable.
+        if any((entity.get(key) or {}).get("stats") is False for key in ("known_masks", "applicable_masks")):
+            entity = dict(entity, stats={})
     parts = [(content, _values(entity))]
     for key in ("enchantment", "affliction"):
+        if shared_effects >= 3 and not mechanisms.visible_id(entity, key):
+            continue
         if isinstance(entity.get(key), str) and template(entity[key]) is not None:
             # An enchantment displays one amount, under whichever name its text uses.
             amount = entity.get(key + "_amount")
+            if shared_effects >= 3:
+                if any((entity.get(mask) or {}).get(key + "_amount") is False
+                       for mask in ("known_masks", "applicable_masks")):
+                    amount = None
+                amount = _shown(amount)
             parts.append((entity[key], {name.lower(): amount for name in variables(entity[key])}))
     key = tuple((content, tuple(sorted(values.items()))) for content, values in parts)
     try:
-        return _program(key)
+        return _program(key, shared_effects, compact)
     except TypeError:
         # A value that cannot be hashed is rendered without the cache.
-        return _program.__wrapped__(key)
+        return _program.__wrapped__(key, shared_effects, compact)
 
 
 def forget():
@@ -261,13 +292,32 @@ def forget():
 
 
 @lru_cache(maxsize=16384)
-def _program(parts):
+def _program(parts, shared_effects, compact=False):
     tokens = []
+    descriptions = []
     for content, values in parts:
-        tokens.extend(_render(template(content), dict(values)))
-    tokens = tokens[:TOKEN_LIMIT]
+        text = template(content)
+        if compact and content.startswith("ENCHANTMENT."):
+            # The full tooltip includes first-use conditions omitted from card text.
+            text = _tables()["enchantments"].get(content.split(".", 1)[1] + ".description", text)
+        rendered = _render(text, dict(values))[:TOKEN_LIMIT - len(tokens)]
+        if shared_effects:
+            descriptions.append((content, 1 + len(tokens), rendered))
+        tokens.extend(rendered)
     if not tokens:
         return None
+    if compact and len(parts) == 1:
+        # Only elide prose when the entire sentence matches one unconditional
+        # operation. Multi-clause, modified and unknown rules keep their text.
+        words = [str(t[-1]).lower() if t[0] != "variable" else "#" for t in tokens if t[-1] != "."]
+        simple = {("deal", "#", "damage"): "DAMAGE", ("gain", "#", "block"): "BLOCK",
+                  ("draw", "#", "cards"): "DRAW", ("draw", "#", "card"): "DRAW",
+                  ("discard", "#", "cards"): "DISCARD", ("discard", "#", "card"): "DISCARD"}
+        op = simple.get(tuple(words))
+        if op is not None:
+            amount = next(t[-1] for t in tokens if t[0] == "variable")
+            return Effect(nodes=[fields_of({"op": op, "amount": _number(amount),
+                                            "mode": "apply", "timing": "resolution"})])
     effect = Effect(nodes=[fields_of({"kind": "rule_text"})])
     for kind, *token in tokens:
         if kind == "variable":
@@ -290,6 +340,34 @@ def _program(parts):
                 effect.edges += [(i, j, "text_after"), (j, i, "text_before")]
             else:
                 effect.edges += [(i, j, "text_next" + near), (j, i, "text_previous" + near)]
+    for content, offset, rendered in descriptions:
+        accepted = mechanisms.catalog()["models"].get(content, ()) if shared_effects >= 3 else ()
+        operations.annotate(effect, rendered, offset, shared_effects, accepted)
+        if compact and ".options." in content:
+            operations.event_steps(effect, rendered, offset, content, _event_item_titles())
+        if compact and content == "BATTLEWORN_DUMMY.pages.INITIAL":
+            for i in range(1, len(rendered)):
+                if rendered[i] == ("word", "turns") and rendered[i - 1][0] == "number":
+                    effect.nodes[0].extend(fields_of({"turn_limit": rendered[i - 1][1]}))
+                    break
+        if compact and content in ("RELIC.SWORD_OF_STONE", "RELIC.WONGOS_MYSTERY_TICKET"):
+            values = dict(parts[0][1])
+            if content == "RELIC.SWORD_OF_STONE":
+                threshold, progress = _number(values.get("elites")), _number(values.get("amount"))
+                remaining = max(0, threshold - progress) if threshold is not None and progress is not None else None
+                data = dict(op="REPLACE_RELIC", trigger="elite_victory", remaining_count=remaining)
+            else:
+                data = dict(op="OBTAIN_RELIC", trigger="combat_end", amount=_number(values.get("repeat")),
+                            remaining_count=_number(values.get("remainingcombats")))
+            # Neither tooltip identifies which relic will appear.
+            effect.nodes[0].extend(fields_of(dict(data, reveal="after_trigger")))
+    if shared_effects >= 3:
+        content, values = parts[0]
+        application = mechanisms.apply_power_node(content, dict(values))
+        if application is not None:
+            i = len(effect.nodes)
+            effect.nodes.append(fields_of(application))
+            effect.edges.extend(((0, i, "program_child"), (i, 0, "program_parent")))
     return effect
 
 

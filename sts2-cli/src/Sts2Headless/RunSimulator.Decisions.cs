@@ -260,6 +260,9 @@ public partial class RunSimulator
             pair => snapshot.AddCard(options[pair.index], "selection"));
         var bindings = new List<CandidateBinding>();
         var metadata = _cardSelector.Metadata;
+        if (metadata.Enchantment != null)
+            snapshot.Entities.Add(new() { ["entity_type"] = "pending_enchantment",
+                ["content_id"] = metadata.Enchantment, ["stacks"] = metadata.EnchantmentAmount });
         var legalItems = session.LegalItems().ToHashSet();
         foreach (var pair in bank.Where(pair => legalItems.Contains(pair.index)))
         {

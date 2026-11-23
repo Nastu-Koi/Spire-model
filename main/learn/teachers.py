@@ -1,5 +1,6 @@
 """Frozen public-frame teachers; no old model, vocabulary or tensors enter this process."""
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -11,16 +12,51 @@ import queue
 import time
 from concurrent.futures import Future
 
+import orjson
+
+
+def adapter_hash(transport):
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    adapter = scripts / {
+        "legacy": "frozen_teacher.py",
+        "clean": "frozen_teacher_clean.py",
+        "wire": "frozen_teacher_clean.py",
+        "parallel": "frozen_teacher_parallel.py",
+    }[transport]
+    digest = hashlib.sha256(adapter.read_bytes())
+    if transport == "wire":
+        digest.update(b"\0wire\0")
+        digest.update((scripts / "frozen_table_keys.py").read_bytes())
+    if transport == "parallel":
+        digest.update((scripts / "frozen_table_keys.py").read_bytes())
+        digest.update(Path(__file__).with_name("distillation_workers.py").read_bytes())
+    return digest.hexdigest()
+
 
 class FrozenTeacher:
-    def __init__(self, backup, name, timeout=120, device="cpu"):
+    def __init__(
+        self,
+        backup,
+        name,
+        timeout=120,
+        device="cpu",
+        *,
+        cleaned_frames=False,
+        batch_wait_ms=2.0,
+        cache_tables=False,
+    ):
+        if not math.isfinite(batch_wait_ms) or not 0 <= batch_wait_ms <= 30:
+            raise ValueError("Teacher batch wait must be between 0 and 30 ms")
+        if cache_tables and not cleaned_frames:
+            raise ValueError("Teacher table cache requires the clean transport")
         backup = Path(backup).resolve()
         self.timeout = timeout
         self.lock = threading.Lock()
         self.counter = 0
+        self.cleaned_frames = cleaned_frames
+        self.batch_wait = batch_wait_ms / 1000
+        self._profile = [0, 0, 0.0, 0.0, 0.0]
         manifest = json.loads((backup / "backup.json").read_text())
-        import hashlib
-
         for relative in [
             "serve.py",
             f"models/{name}/weights.pt",
@@ -35,18 +71,27 @@ class FrozenTeacher:
         self.process = subprocess.Popen(
             [
                 sys.executable,
-                str(Path(__file__).resolve().parents[2] / "scripts/frozen_teacher.py"),
+                str(
+                    Path(__file__).resolve().parents[2]
+                    / "scripts"
+                    / (
+                        "frozen_teacher_clean.py"
+                        if cleaned_frames
+                        else "frozen_teacher.py"
+                    )
+                ),
                 "--root",
                 str(backup / "source"),
                 "--checkpoint",
                 str(backup / "models" / name),
                 "--device",
                 device,
-            ],
+            ]
+            + (["--cache-tables"] if cache_tables else []),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            text=not cleaned_frames,
+            bufsize=-1 if cleaned_frames else 1,
         )
         try:
             self.ready = self._read()
@@ -65,7 +110,8 @@ class FrozenTeacher:
             if first is None:
                 return
             pending = [first]
-            deadline = time.monotonic() + 0.002
+            dequeued = time.monotonic()
+            deadline = dequeued + self.batch_wait
             while len(pending) < 32:
                 try:
                     item = self.requests.get(
@@ -77,21 +123,35 @@ class FrozenTeacher:
                     self.requests.put(None)
                     break
                 pending.append(item)
-            frames = [f for batch, _ in pending for f in batch]
+            frames = [f for batch, _, _ in pending for f in batch]
             try:
+                began = time.monotonic()
                 rows = self._score(frames)
+                self._profile[0] += 1
+                self._profile[1] += len(frames)
+                self._profile[2] += time.monotonic() - began
+                self._profile[3] += began - dequeued
+                self._profile[4] += sum(
+                    (began - enqueued) * len(batch) for batch, _, enqueued in pending
+                )
                 offset = 0
-                for batch, future in pending:
+                for batch, future, _ in pending:
                     future.set_result(rows[offset : offset + len(batch)])
                     offset += len(batch)
             except BaseException as exc:
-                for _, future in pending:
+                for _, future, _ in pending:
                     future.set_exception(exc)
 
-    def score(self, frames):
+    def submit(self, frames):
         future = Future()
-        self.requests.put((frames, future), timeout=self.timeout)
-        return future.result(timeout=self.timeout)
+        self.requests.put((frames, future, time.monotonic()), timeout=self.timeout)
+        return future
+
+    def score(self, frames):
+        return self.submit(frames).result(timeout=self.timeout)
+
+    def profile(self):
+        return tuple(self._profile)
 
     def _read(self):
         with selectors.DefaultSelector() as selector:
@@ -101,7 +161,7 @@ class FrozenTeacher:
         line = self.process.stdout.readline()
         if not line:
             raise RuntimeError(f"Frozen teacher exited ({self.process.poll()})")
-        answer = json.loads(line)
+        answer = orjson.loads(line) if self.cleaned_frames else json.loads(line)
         if "error" in answer:
             raise RuntimeError(answer["error"])
         return answer
@@ -109,9 +169,13 @@ class FrozenTeacher:
     def _score(self, frames):
         with self.lock:
             self.counter += 1
-            self.process.stdin.write(
-                json.dumps(dict(id=self.counter, frames=frames), allow_nan=False) + "\n"
+            packet = dict(id=self.counter, frames=frames)
+            payload = (
+                orjson.dumps(packet) + b"\n"
+                if self.cleaned_frames
+                else json.dumps(packet, allow_nan=False) + "\n"
             )
+            self.process.stdin.write(payload)
             self.process.stdin.flush()
             answer = self._read()
             if answer.get("id") != self.counter:
@@ -179,3 +243,8 @@ class Teachers:
 
     def score(self, character, frame, *, fight):
         return self.source(character, fight).score([frame])[0]
+
+    def defer(self, character, frame, *, fight):
+        source = self.source(character, fight)
+        waiting = source.submit([frame])
+        return lambda: waiting.result(timeout=source.timeout)[0]

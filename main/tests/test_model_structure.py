@@ -1,4 +1,4 @@
-"""Version-6 public architecture and optimizer boundaries."""
+"""Versioned public architecture and optimizer boundaries."""
 
 from dataclasses import replace
 import pytest
@@ -13,7 +13,7 @@ from main.encoding.representation import observation
 from main.tests.test_encoding import frame, action
 
 
-def test_default_model_is_contextual_v6_and_near_budget():
+def test_default_model_is_single_stack_and_near_budget():
     config = ModelConfig()
     model = PolicyNetwork(config)
     assert (config.layers, config.pre_layers, config.hidden_size, config.num_heads) == (
@@ -22,7 +22,8 @@ def test_default_model_is_contextual_v6_and_near_budget():
         288,
         6,
     )
-    assert 20_000_000 < sum(p.numel() for p in model.parameters()) < 23_000_000
+    assert config.architecture_version == 7 and not hasattr(model, "reader")
+    assert 19_000_000 < sum(p.numel() for p in model.parameters()) < 23_000_000
     assert sum(isinstance(m, torch.nn.Linear) for m in model.value_head.modules()) == 5
     for version in (3, 4, 5):
         with pytest.raises(ValueError):
@@ -50,7 +51,7 @@ def test_value_backward_cannot_change_backbone_and_actor_optimizer_excludes_head
 
 @pytest.mark.parametrize("backend", ["reference", "sdpa"])
 def test_rules_are_contextual_differentiable_and_do_not_remove_candidates(backend):
-    config = replace(ModelConfig.tiny(), backend=backend)
+    config = replace(ModelConfig.tiny(), architecture_version=6, backend=backend)
     f = frame(
         [
             dict(

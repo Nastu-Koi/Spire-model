@@ -1,8 +1,8 @@
 using System.Text.Json;
 using MegaCrit.Sts2.Core.Combat;
-using MegaCrit.Sts2.Core.Combat.History.Entries;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Powers;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
@@ -17,6 +17,7 @@ public partial class RunSimulator
 {
     private sealed class PublicSnapshot
     {
+        public Spire.PublicHistory.PublicCombatCounters? Counters { get; init; }
         public List<Dictionary<string, object?>> Entities { get; } = new();
         public List<object> Relations { get; } = new();
         public List<Dictionary<string, object?>> Memory { get; set; } = new();
@@ -29,7 +30,23 @@ public partial class RunSimulator
         // arguments; keep the name unique and the signature unchanged.
         public string AddCard(CardModel card, string zone, int? position = null) =>
             Cards.TryGetValue(card, out var existing) ? existing
-                : AddDescribedCard(card, PublicSelectionCard(card), zone, position);
+                : AddDescribedCard(card, DescribeCard(card, zone), zone, position);
+
+        private Dictionary<string, object?> DescribeCard(CardModel card, string zone)
+        {
+            var entity = PublicSelectionCard(card);
+            if (zone is "hand" or "draw_pile" or "discard_pile" or "exhaust_pile" or "play"
+                && Counters?.InstancePlays(card) is { } counts)
+                foreach (var (name, value) in counts) entity[name] = value;
+            if (card.GetEnchantedReplayCount() is > 0 and var replays) entity["replay_count"] = replays;
+            if (card.Enchantment is { } enchantment) entity["enchantment_status"] = enchantment.Status.ToString();
+            if (Spire.PublicHistory.NativeHistory.CostModifiersOf(card) is { } modifiers)
+                entity["modifiers"] = modifiers;
+            if (Spire.PublicHistory.NativeHistory.GrowthScope(card) is { } scope) entity["growth_scope"] = scope;
+            if (zone == "play" && Counters?.Resolving.TryGetValue(card, out var play) == true)
+                entity["remaining_replays"] = play.PlayCount - play.PlayIndex - 1;
+            return entity;
+        }
 
         private string AddDescribedCard(CardModel card, Dictionary<string, object?> entity, string zone, int? position)
         {
@@ -47,7 +64,7 @@ public partial class RunSimulator
         {
             // Describing a card runs the game's cost and keyword hooks, and every pile is
             // exported on every frame: describe each card once and reuse it as the sort key.
-            var list = cards.Select(card => (card, entity: PublicSelectionCard(card))).ToList();
+            var list = cards.Select(card => (card, entity: DescribeCard(card, zone))).ToList();
             if (!ordered)
                 list = list.OrderBy(pair => JsonSerializer.Serialize(pair.entity), StringComparer.Ordinal).ToList();
             for (int i = 0; i < list.Count; i++)
@@ -60,8 +77,8 @@ public partial class RunSimulator
 
     private PublicSnapshot BuildPublicSnapshot()
     {
-        var snapshot = new PublicSnapshot();
         var player = _runState!.Players[0];
+        var snapshot = new PublicSnapshot { Counters = Spire.PublicHistory.PublicCombatCounters.Read(player) };
         var pcs = player.PlayerCombatState;
         var combat = player.Creature.CombatState;
         snapshot.Entities.Add(new()
@@ -76,13 +93,13 @@ public partial class RunSimulator
             // The same rule the map screen applies: while it holds, every room of
             // the next floor can be entered, whatever the drawn paths.
             ["free_travel"] = Hook.ShouldAllowFreeTravel(_runState),
+            ["unlimited_travel"] = _runState.Modifiers.Any(m => m is MegaCrit.Sts2.Core.Models.Modifiers.Flight),
             // Same visible, turn-scoped damage fact used by Spite's glow. Healing
             // afterwards does not undo the event; no hidden history is exported.
-            ["lost_hp_this_turn"] = combat != null && CombatManager.Instance.IsInProgress
-                ? CombatManager.Instance.History.Entries.OfType<DamageReceivedEntry>().Any(e =>
-                    e.HappenedThisTurn(combat) && e.Receiver == player.Creature && e.Result.UnblockedDamage > 0)
-                : (bool?)null,
+            ["lost_hp_this_turn"] = snapshot.Counters?.LostHpThisTurn,
         });
+        if (snapshot.Counters?.PlayerCounts is { } counters)
+            foreach (var (name, value) in counters) snapshot.Entities[0][name] = value;
         snapshot.Creatures[player.Creature] = "player";
         snapshot.AddPile(player.Deck.Cards, "deck");
         if (CombatManager.Instance.IsInProgress && pcs != null)
@@ -106,9 +123,15 @@ public partial class RunSimulator
                         ["ref"] = reference,
                         ["entity_type"] = creature.Side == player.Creature.Side ? "summon" : "enemy",
                         ["content_id"] = creature.Monster?.Id.ToString(),
-                        ["hp"] = creature.CurrentHp, ["max_hp"] = creature.MaxHp, ["block"] = creature.Block,
+                        ["hp_display"] = creature.HpDisplay.ToString(),
+                        ["hp"] = creature.HpDisplay.ShowsNumbers() ? creature.CurrentHp : null,
+                        ["max_hp"] = creature.HpDisplay.ShowsNumbers() ? creature.MaxHp : null, ["block"] = creature.Block,
                         ["known"] = true,
                     });
+                    if (creature.Side != player.Creature.Side)
+                        snapshot.Entities[^1]["position"] = combat.Enemies.ToList().IndexOf(creature);
+                    if (creature.Side != player.Creature.Side && snapshot.Counters is { } history)
+                        foreach (var (name, value) in history.TargetHits(creature)) snapshot.Entities[^1][name] = value;
                     // NextMove's identity and internal AI state are not serialized. Only
                     // the public intent icons and displayed attack amounts are exported.
                     foreach (var intent in creature.Monster?.NextMove?.Intents ?? [])
@@ -140,18 +163,36 @@ public partial class RunSimulator
         }
         // Powers and relics export the values their hover text displays, and a
         // relic its counter when the game draws one on its icon.
+        if (snapshot.Counters is { } counts)
+            foreach (var (card, play) in counts.Resolving)
+                if (card.Pile?.Type == PileType.Play && play.Target is { } target &&
+                    snapshot.Cards.TryGetValue(card, out var source) && snapshot.Creatures.TryGetValue(target, out var receiver))
+                    snapshot.Relations.Add(new { source, target = receiver, role = "target" });
         foreach (var (creature, reference) in snapshot.Creatures)
-            foreach (var power in creature.Powers)
-                snapshot.Entities.Add(new() { ["entity_type"] = "power", ["content_id"] = power.Id.ToString(),
+            foreach (var power in creature.Powers.Where(p => p.IsVisible))
+            {
+                var entity = new Dictionary<string, object?> { ["entity_type"] = "power", ["content_id"] = power.Id.ToString(),
                     ["owner_ref"] = reference, ["stacks"] = power.Amount,
-                    ["stats"] = power.DynamicVars.Values.ToDictionary(v => v.Name, v => (object?)v.BaseValue) });
+                    ["stats"] = power.DynamicVars.Values.ToDictionary(v => v.Name, v => (object?)v.BaseValue) };
+                if (power.StackType == PowerStackType.Counter) entity["counter"] = power.DisplayAmount;
+                if (Spire.PublicHistory.NativeHistory.RemainingFreePlays(power) is int remaining) entity["remaining"] = remaining;
+                if (Spire.PublicHistory.NativeHistory.PowerProgress(power) is { } progress)
+                    foreach (var (name, value) in progress) entity[name] = value;
+                snapshot.Entities.Add(entity);
+            }
         foreach (var relic in player.Relics)
         {
             var entity = new Dictionary<string, object?> { ["entity_type"] = "relic",
                 ["content_id"] = relic.Id.ToString(), ["owner_ref"] = "player",
                 ["stats"] = relic.DynamicVars.Values.ToDictionary(v => v.Name, v => (object?)v.BaseValue),
                 ["effect_coverage"] = "opaque", ["semantic_program"] = OpaqueProgram(relic.Id.ToString()) };
+            entity["relic_status"] = relic.Status.ToString();
+            entity["counter_visible"] = relic.ShowCounter;
             if (relic.ShowCounter) entity["counter"] = relic.DisplayAmount;
+            if (Spire.PublicHistory.NativeHistory.RelicFlashes(combat, relic) is { } flashes)
+                foreach (var (name, value) in flashes) entity[name] = value;
+            if (Spire.PublicHistory.NativeHistory.MissingPlayTypes(relic) is { } needed)
+                foreach (var (name, value) in needed) entity[name] = value;
             snapshot.Entities.Add(entity);
         }
         for (int i = 0; i < player.MaxPotionCount; i++)
@@ -175,6 +216,7 @@ public partial class RunSimulator
                 snapshot.Map[point.coord] = reference;
                 var node = new Dictionary<string, object?> { ["ref"] = reference, ["entity_type"] = "map_node",
                     ["content_id"] = point.PointType.ToString(), ["floor"] = (int)point.coord.row,
+                    ["quest_marker"] = point.Quests.Count > 0,
                     ["col"] = (int)point.coord.col, ["current"] = _runState.CurrentMapCoord == point.coord,
                     ["visited"] = _runState.VisitedMapCoords.Contains(point.coord) };
                 // The map shows who ends the act from the moment the act begins.
@@ -193,9 +235,9 @@ public partial class RunSimulator
             CardModel card when snapshot.Cards.TryGetValue(card, out var reference) => reference,
             Creature creature when snapshot.Creatures.TryGetValue(creature, out var reference) => reference,
             _ => null,
-        });
+        }, snapshot.Counters);
         var known = snapshot.Memory.Where(m => Equals(m["entity_type"], "known_draw_position"))
-            .OrderBy(m => (int)m["position"]!).ToArray();
+            .OrderBy(m => (int)m["draw_order"]!).ToArray();
         for (int i = 1; i < known.Length; i++)
             snapshot.Relations.Add(new { source = known[i - 1]["owner_ref"], target = known[i]["owner_ref"], role = "known_draw_before" });
         return snapshot;

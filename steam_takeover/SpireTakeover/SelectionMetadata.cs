@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Text.Json.Serialization;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Models;
 
 namespace SpireTakeover;
 
@@ -12,7 +13,9 @@ namespace SpireTakeover;
 internal sealed record SelectionMetadata(
     [property: JsonPropertyName("operation")] string Operation = "unknown",
     [property: JsonPropertyName("source")] string Source = "unknown",
-    [property: JsonPropertyName("destination")] string Destination = "unknown")
+    [property: JsonPropertyName("destination")] string Destination = "unknown",
+    [property: JsonPropertyName("enchantment")] string? Enchantment = null,
+    [property: JsonPropertyName("enchantment_amount")] int? EnchantmentAmount = null)
 {
     [JsonPropertyName("known_masks")]
     public object KnownMasks => new
@@ -27,7 +30,11 @@ internal sealed record SelectionMetadata(
     {
         var prefs = args.OfType<CardSelectorPrefs>().Select(p => (CardSelectorPrefs?)p).FirstOrDefault();
         var pile = args.OfType<CardPile>().FirstOrDefault();
-        return Derive(method.Name, prefs, pile?.Type, previous);
+        var metadata = Derive(method.Name, prefs, pile?.Type, previous);
+        if (metadata.Operation != "enchant" || args.OfType<EnchantmentModel>().FirstOrDefault() is not { } enchantment)
+            return metadata;
+        var index = Array.FindIndex(method.GetParameters(), p => p.Name == "amount" && p.ParameterType == typeof(int));
+        return metadata with { Enchantment = enchantment.Id.ToString(), EnchantmentAmount = index >= 0 ? (int)args[index] : null };
     }
 
     internal static SelectionMetadata Derive(string method, CardSelectorPrefs? prefs = null,
@@ -59,11 +66,12 @@ internal sealed record SelectionMetadata(
         {
             "discard" => "discard_pile",
             "exhaust" => "exhaust_pile",
-            "upgrade" or "enchant" => source,
+            "upgrade" or "enchant" or "transform" => source,
             "remove" => "removed",
             _ => "unknown"
         };
-        return new(operation, source, destination);
+        return new(operation, source, destination, operation == "enchant" ? previous?.Enchantment : null,
+            operation == "enchant" ? previous?.EnchantmentAmount : null);
     }
 
     private static string PileSource(PileType pile) => pile switch

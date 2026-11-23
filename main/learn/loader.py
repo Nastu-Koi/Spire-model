@@ -51,10 +51,11 @@ from torch.utils.data import DataLoader, Dataset, Subset
 
 from main.data.shards import batch_pad_size, microbatches, sample_lengths, samples
 from main.network.policy import prepare_replay
+from main.env.control import is_policy_frame
 from main.env.processes import end, end_with
 from main.encoding.representation import observation
 
-def pack(logical, start, vocabulary, config, skip=None):
+def pack(logical, start, vocabulary, config, skip=None, *, first_only=False):
     """The parts of one logical batch, each as (positions of its samples, Replay). The samples
     whose (run, index) is in `skip` are not packed: they come last as one part without a
     Replay, still members of the batch (`trainer.Learner.fit` passes over them)."""
@@ -72,6 +73,14 @@ def pack(logical, start, vocabulary, config, skip=None):
         return seen[id(frame)]
 
     position = {id(item): start + index for index, item in enumerate(logical)}
+    if first_only:
+        first_samples = []
+        for item in kept:
+            first = next(step for step in item.macro["steps"] if is_policy_frame(step["frame"]))
+            sample = replace(item, macro=dict(item.macro, steps=[first]), _lengths=None)
+            position[id(sample)] = position[id(item)]
+            first_samples.append(sample)
+        kept = first_samples
     for item in kept:
         if item._lengths is None:
             item._lengths = sample_lengths(item, observe)
@@ -93,8 +102,9 @@ def pack(logical, start, vocabulary, config, skip=None):
 
 
 class _Logicals(Dataset):
-    def __init__(self, items, vocabulary, config, skip=None):
+    def __init__(self, items, vocabulary, config, skip=None, *, first_only=False):
         self.items, self.vocabulary, self.config, self.skip = items, vocabulary, config, skip
+        self.first_only = first_only
 
     def __len__(self):
         return -(-len(self.items) // self.config.logical_batch_size)
@@ -102,7 +112,7 @@ class _Logicals(Dataset):
     def __getitem__(self, index):
         start = index * self.config.logical_batch_size
         logical = self.items[start : start + self.config.logical_batch_size]
-        return pack(logical, start, self.vocabulary, self.config, self.skip)
+        return pack(logical, start, self.vocabulary, self.config, self.skip, first_only=self.first_only)
 
 
 def _share_by_name():
@@ -244,11 +254,11 @@ def _report(vocabulary, parts):
             vocabulary.report(prepared.batch.unregistered)
 
 
-def batches(items, vocabulary, config, skip=None):
+def batches(items, vocabulary, config, skip=None, *, first_only=False):
     """The logical batches of `items`, in order: each a list of (samples, Replay), one
     entry per part the budgets split it into; the samples `skip` names in a last entry
     without a Replay (`pack`)."""
-    for parts in _stream(_Logicals(items, vocabulary, config, skip), config.loader_workers, release=True):
+    for parts in _stream(_Logicals(items, vocabulary, config, skip, first_only=first_only), config.loader_workers, release=True):
         _report(vocabulary, parts)
         yield [([items[index] for index in positions], prepared) for positions, prepared in parts]
 
@@ -256,6 +266,9 @@ def batches(items, vocabulary, config, skip=None):
 # A feeder sends something every few seconds while it packs. Silence this long is
 # checked against the feeder processes being alive.
 FEEDER_SILENCE_SECONDS = 60
+
+INLINE_MACROS = 256
+INLINE_SHARDS = 2
 
 
 def _send(connection, message):
@@ -270,7 +283,7 @@ def _send(connection, message):
 FEEDER_NICE = 5
 
 
-def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None):
+def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False):
     """Feeder process: the packed logical batches of its windows, then its number,
     written to its own pipe. It holds no thread when it forks its workers; what it
     sent stays mapped for the trainer by the shared files' own reference counts."""
@@ -294,12 +307,12 @@ def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, see
         random.seed(seed)
         carry = []
         for names in windows:
-            items = carry + samples(shards.read(names), weights=weights)
+            items = carry + samples(shards.read(names), weights=weights, validated=True)
             if shuffle:
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
             carry, items = items[boundary:], items[:boundary]
-            for parts in _stream(_Logicals(items, vocabulary, config, skip), config.loader_workers,
+            for parts in _stream(_Logicals(items, vocabulary, config, skip, first_only=first_only), config.loader_workers,
                                  report=lambda pids: connection.send(("packers", pids))):
                 # What the trainer reads of a sample fits in a few fields; its frames stay here.
                 connection.send(("batch", [
@@ -330,7 +343,7 @@ def _forget_server():
     server._forkserver_alive_fd = server._forkserver_address = server._forkserver_pid = None
 
 
-def _feeders():
+def _feeders(preload=()):
     """The context feeders are started in: forked from the feeder server, a process
     that imported this module and nothing of the trainer's (see the module's notes).
     The server starts with the first stream and exits when this process does: it
@@ -349,11 +362,17 @@ def _feeders():
             _forget_server()
     context = multiprocessing.get_context("forkserver")
     # Never `__main__`, the default: `python -m main` runs its command at import.
-    context.set_forkserver_preload([__name__, "main.learn.feeder_server"])
+    context.set_forkserver_preload([__name__, "main.learn.feeder_server", *preload])
     return context
 
 
-def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, skip=None):
+def start_replay_server(*preload):
+    """Start the shared server before a caller forks workers outside the loader."""
+    _feeders(preload)
+    forkserver.ensure_running()
+
+
+def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, skip=None, first_only=False):
     """The logical batches of sharded runs, as `batches` yields them, with samples that
     carry no frames. `window_shards` shards are in memory at a time. With workers
     they are split between `loader_feeders` feeders: the samples of a feeder's shards
@@ -364,16 +383,36 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
     if type(window_shards) is not int or window_shards < 1:
         raise ValueError("Window shard count must be positive")
     weights = shards.weights if weights is None else weights
+    small = (
+        shards.macros <= min(INLINE_MACROS, config.logical_batch_size)
+        and len(shards.window_names(INLINE_SHARDS, False)) <= 1
+    )
+    if small and config.loader_workers:
+        windows = shards.window_names(max(1, window_shards // config.loader_feeders), shuffle)
+        count = min(config.loader_feeders, len(windows))
+        items = []
+        for index in range(count):
+            randomizer = random.Random(random.getrandbits(64))
+            carry = []
+            for names in windows[index::count]:
+                carry += samples(shards.read(names), weights=weights, validated=True)
+                if shuffle:
+                    randomizer.shuffle(carry)
+            items += carry
+        for logical in batches(items, vocabulary, replace(config, loader_workers=0), skip, first_only=first_only):
+            yield [([replace(item, macro=None, _lengths=None) for item in part], prepared)
+                   for part, prepared in logical]
+        return
     if not config.loader_workers:
         carry = []
         for names in shards.window_names(window_shards, shuffle):
-            items = carry + samples(shards.read(names), weights=weights)
+            items = carry + samples(shards.read(names), weights=weights, validated=True)
             if shuffle:
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
             carry, items = items[boundary:], items[:boundary]
-            yield from batches(items, vocabulary, config, skip)
-        yield from batches(carry, vocabulary, config, skip)
+            yield from batches(items, vocabulary, config, skip, first_only=first_only)
+        yield from batches(carry, vocabulary, config, skip, first_only=first_only)
         return
     _share_by_name()
     _release_shared()
@@ -392,7 +431,7 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
             receiver, sender = context.Pipe(duplex=False)
             process = context.Process(target=_feed, args=(
                 sender, shards, (index, windows[index::count]), weights, vocabulary, config,
-                shuffle, random.getrandbits(64), skip))
+                shuffle, random.getrandbits(64), skip, first_only))
             process.start()
             sender.close()
             feeders.append(process)
@@ -430,7 +469,7 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
         remainder = [item for index in sorted(tails) for item in tails[index]]
         # Pack this bounded remainder locally, then keep the same sample-summary
         # contract as complete batches from the feeders.
-        for logical in batches(remainder, vocabulary, replace(config, loader_workers=0), skip):
+        for logical in batches(remainder, vocabulary, replace(config, loader_workers=0), skip, first_only=first_only):
             yield [([replace(item, macro=None, _lengths=None) for item in items], prepared)
                    for items, prepared in logical]
     finally:

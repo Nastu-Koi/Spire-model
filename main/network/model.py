@@ -1,7 +1,9 @@
 """Version 6: typed entities, contextual rule reads and a detached value head."""
 
 import math
+import subprocess
 from dataclasses import dataclass
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -13,6 +15,7 @@ from main.encoding.representation import Observation
 from main.env.clock import Laps
 
 NUMERIC_FEATURES = 11
+_unavailable_field_devices = set()
 
 
 def numeric_features(numbers, frequencies=None):
@@ -40,6 +43,28 @@ def numeric_features(numbers, frequencies=None):
         ],
         dim=-1,
     )
+
+
+def _field_input(identity, numbers):
+    if (
+        identity.is_cuda and not torch.is_grad_enabled() and torch.version.cuda is not None
+        and identity.dtype == numbers.dtype == torch.float32 and identity.device == numbers.device
+        and identity.is_contiguous() and numbers.is_contiguous()
+        and identity.shape[:-1] == numbers.shape[:-1] and numbers.shape[-1] >= 6
+        and 0 < identity.shape[-1] <= 1024 and torch.cuda.get_device_capability(identity.device)[0] >= 8
+        and identity.device not in _unavailable_field_devices
+    ):
+        try:
+            from main.network.field_inputs import pack_field_input
+            return pack_field_input(identity, numbers)
+        except (ImportError, PermissionError, FileNotFoundError, subprocess.CalledProcessError):
+            pass
+        except RuntimeError as error:
+            if not str(error).startswith(("Failed to find C compiler.", "Failed to find C++ compiler.")):
+                raise
+        # CUDA inference can also run on hosts without a working Triton toolchain.
+        _unavailable_field_devices.add(identity.device)
+    return torch.cat((identity, numeric_features(numbers)), dim=-1)
 
 
 class SwiGLU(nn.Module):
@@ -77,13 +102,8 @@ class Block(nn.Module):
         self.norm2 = nn.RMSNorm(width)
         self.ffn = SwiGLU(width, ffn_size)
 
-    def forward(self, x, valid, bias, slots=None):
-        """`x` is [sequences, tokens, width], padding zeroed by `valid`; or, with `slots`,
-        only the real tokens ([real tokens, width]), each at its slot of the padded
-        [sequences × tokens] layout that attention alone needs (`Attention.forward`)."""
-        if slots is not None:
-            x = x + self.attention(self.norm1(x), valid, bias, slots)
-            return x + self.ffn(self.norm2(x))
+    def forward(self, x, valid, bias):
+        """`x` is [sequences, tokens, width], padding zeroed by `valid`."""
         x = x + self.attention(self.norm1(x), valid, bias)
         return (x + self.ffn(self.norm2(x))) * valid.unsqueeze(-1)
 
@@ -109,11 +129,12 @@ class ValueHead(nn.Module):
         nn.init.zeros_(self.output.bias)
 
     def forward(self, state):
-        return (
-            self.output(self.norm(self.blocks(state.detach().float())))
-            .squeeze(-1)
-            .tanh()
-        )
+        with torch.autocast(device_type=state.device.type, enabled=False):
+            return (
+                self.output(self.norm(self.blocks(state.detach().float())))
+                .squeeze(-1)
+                .tanh()
+            )
 
 
 class SharedEncoder(nn.Module):
@@ -129,14 +150,16 @@ class SharedEncoder(nn.Module):
             nn.Linear(d, d, bias=False),
         )
         ffn = 8 * math.ceil(d / 3)
-        self.field_block = Block(d, config.local_heads, ffn, backend=config.backend)
+        self.single_stack = config.architecture_version >= 7
+        self.field_block = None if self.single_stack else Block(d, config.local_heads, ffn, backend=config.backend)
         self.local_blocks = nn.ModuleList(
             [
                 Block(d, config.local_heads, ffn, backend=config.backend)
                 for _ in range(config.local_layers)
             ]
         )
-        scale_residual_outputs([self.field_block])
+        if self.field_block is not None:
+            scale_residual_outputs([self.field_block])
         scale_residual_outputs(self.local_blocks)
         self.field_queries = nn.Parameter(torch.randn(2, d) / math.sqrt(d))
         self.field_query = nn.Linear(d, d, bias=False)
@@ -150,34 +173,40 @@ class SharedEncoder(nn.Module):
         self.reference = nn.Linear(d, d, bias=False)
         self.local_norm = nn.RMSNorm(d)
         self.projection = nn.Linear(d, config.hidden_size, bias=False)
-        self.rule_projection = nn.Linear(d, config.hidden_size, bias=False)
+        if self.single_stack:
+            self.route_queries = nn.Parameter(torch.randn(config.complex_summaries, d) / math.sqrt(d))
+        else:
+            self.rule_projection = nn.Linear(d, config.hidden_size, bias=False)
 
     def fields(self, packed):
         identity = self.symbol(packed.ids) + self.field(packed.kinds)
-        x = identity + self.numeric(
-            torch.cat([identity, numeric_features(packed.numbers)], dim=-1)
-        )
+        x = identity + self.numeric(_field_input(identity, packed.numbers))
         valid = packed.mask.bool()
-        bias = x.new_zeros((len(x), 1, 1, valid.shape[1])).masked_fill(
-            (~valid & valid.any(1, keepdim=True))[:, None, None, :], -float("inf")
-        )
-        x = self.field_block(x, valid, bias)
+        if self.field_block is not None:
+            bias = x.new_zeros((len(x), 1, 1, valid.shape[1])).masked_fill(
+                (~valid & valid.any(1, keepdim=True))[:, None, None, :], -float("inf")
+            )
+            x = self.field_block(x, valid, bias)
         meta = packed.numbers
         stable = meta[..., 4].bool() if meta.shape[-1] > 4 else torch.zeros_like(valid)
         types = meta[..., 6].bool() if meta.shape[-1] > 6 else torch.zeros_like(valid)
         type_state = (identity * types.unsqueeze(-1)).sum(1)
-        branches = []
-        for i, mask in enumerate((valid & stable, valid & ~stable)):
-            query = self.field_queries[i] + self.field_query(type_state)
-            logits = (x * query.unsqueeze(1)).sum(-1) / math.sqrt(x.shape[-1])
-            logits = logits.masked_fill(~mask, -1e9)
-            weights = logits.softmax(-1) * mask
-            pooled = (x * weights.unsqueeze(-1)).sum(1)
-            pooled = pooled + self.field_count(
-                mask.sum(-1, keepdim=True).float().log1p()
-            )
-            branches.append(self.field_norm(pooled))
-        return self.local_norm(self.fusion(torch.cat(branches, dim=-1)))
+        queries = self.field_query(type_state).unsqueeze(1) + self.field_queries
+        if torch.is_grad_enabled():
+            # Keep only the per-row queries for backward. An expanded query
+            # would save another [rows, fields, width] activation.
+            logits = torch.stack([(x * q.unsqueeze(1)).sum(-1) for q in queries.unbind(1)], dim=1)
+        else:
+            # A valid field belongs to exactly one branch. Score it once.
+            query = torch.where(stable.unsqueeze(-1), queries[:, 0:1], queries[:, 1:2])
+            logits = (x * query).sum(-1).unsqueeze(1)
+        logits = logits / math.sqrt(x.shape[-1])
+        masks = torch.stack((valid & stable, valid & ~stable), dim=1)
+        weights = logits.masked_fill(~masks, -1e9).softmax(-1) * masks
+        pooled = torch.stack([(x * w.unsqueeze(-1)).sum(1) for w in weights.unbind(1)], dim=1)
+        counts = masks.sum(-1, keepdim=True).float().log1p()
+        branches = self.field_norm(pooled + self.field_count(counts))
+        return self.local_norm(self.fusion(branches.flatten(1)))
 
     _fields = fields
 
@@ -195,6 +224,8 @@ class SharedEncoder(nn.Module):
             )
             x = x.flatten(0, 1).index_add(0, group.binding_targets, added).view_as(x)
         valid = torch.arange(length, device=x.device)[None, :] < group.lengths[:, None]
+        if self.single_stack and length == 1:
+            return x, valid
         bias = relation_bias(self.program_relation, group.edges, valid)
         for block in self.local_blocks:
             x = block(x, valid, bias)
@@ -207,6 +238,12 @@ class SharedEncoder(nn.Module):
             base.index_select(0, batch.reference_sources)
             + self.field(batch.reference_roles)
         )
+        if self.single_stack and base.is_cuda:
+            # Atomic additions in a different order can flip close BF16 scores
+            # later in the stack. Targets arrive in stable, grouped order.
+            boundaries = torch.arange(len(base) + 1, device=base.device)
+            offsets = torch.searchsorted(batch.reference_targets, boundaries)
+            return base + torch.segment_reduce(contributions, "sum", offsets=offsets, unsafe=True)
         return base.index_add(0, batch.reference_targets, contributions)
 
     @staticmethod
@@ -214,7 +251,73 @@ class SharedEncoder(nn.Module):
         # Metadata copied into the wire by field_tensors; no vocabulary IDs in this decision.
         return fields.numbers[..., 7].amax(-1).long()
 
+    def _single_tokens(self, batch):
+        """Fuse each program with its owner before the first global layer.
+        The inference tables cache only static program values. Route reads
+        use the current frame and are recomputed on every decision."""
+        cached = isinstance(batch, TableBatch)
+        if cached:
+            if torch.is_grad_enabled():
+                raise ValueError("Encoder tables are inference-only")
+            table = batch.tables
+            if len(batch.new_token_rows):
+                table.tokens.index_copy_(0, batch.new_token_rows, self.fields(batch.tokens))
+            entity_table = table.tokens
+            base = entity_table[batch.token_rows]
+            vectors = table.program_vectors
+            route_nodes = table.nodes
+        else:
+            entity_table = self.fields(batch.tokens)
+            if batch.token_index is not None:
+                entity_table = entity_table[batch.token_index]
+            base = entity_table
+            vectors = base.new_zeros((batch.program_count, base.shape[-1]))
+            route_nodes = {}
+
+        slots, program_ids = batch.host_rules
+        route_rows = np.flatnonzero(slots)
+        for group in batch.programs:
+            nodes, mask = self.program_nodes(group, self.fields(group.fields), entity_table)
+            # Complete alternative moves carry their own probability. Ordinary rules
+            # and unknown mixtures have zero total weight and use the masked mean.
+            node_weights = group.fields.numbers[..., 7].amax(-1)
+            weights = nodes.new_zeros(mask.numel()).index_copy_(0, group.nodes, node_weights).view_as(mask)
+            total = weights.sum(1, keepdim=True)
+            weights = torch.where((total - 1).abs() < 1e-5, weights, mask / group.lengths[:, None])
+            pooled = (nodes * weights.unsqueeze(-1)).sum(1)
+            vectors.index_copy_(0, group.slots, pooled)
+            for i, program in group.route_programs:
+                route_nodes[program] = (nodes[i], mask[i])
+
+        base = base + vectors[batch.token_programs]
+        inputs = self._referenced(base, batch)
+        if len(route_rows):
+            # All four queries of a frontier share the same node matrix. Several
+            # frames may also use that program with different player states.
+            rows_by_program = {}
+            for row in route_rows:
+                rows_by_program.setdefault(program_ids[row], []).append(row)
+            groups = {}
+            for program, rows in rows_by_program.items():
+                memory, mask = route_nodes[program]
+                groups.setdefault((len(rows), len(memory)), []).append((rows, memory, mask))
+            for group in groups.values():
+                rows, memories, masks = zip(*group)
+                host_indices = np.asarray(rows)
+                indices = torch.as_tensor(host_indices, device=base.device)
+                slots_in_group = torch.as_tensor(slots[host_indices] - 1, device=base.device)
+                q = self.route_queries[slots_in_group] + inputs[indices]
+                memory = torch.stack(memories)
+                logits = torch.bmm(q, memory.transpose(1, 2)) / math.sqrt(base.shape[-1])
+                weights = logits.masked_fill(~torch.stack(masks)[:, None, :], -torch.inf).softmax(-1)
+                summary = torch.bmm(weights, memory)
+                base = base.index_add(0, indices.flatten(), summary.flatten(0, 1))
+            inputs = self._referenced(base, batch)
+        return self.projection(self.local_norm(inputs))
+
     def encode(self, batch):
+        if self.single_stack:
+            return self._single_tokens(batch), None, None
         if isinstance(batch, TableBatch):
             if torch.is_grad_enabled():
                 raise ValueError("Encoder tables are inference-only")
@@ -257,15 +360,15 @@ class SharedEncoder(nn.Module):
 
 
 class EncoderTables:
-    def __init__(self, model, token_rows, program_rows):
+    def __init__(self, model, token_rows, program_rows=None):
         self.tokens = torch.zeros(
             (token_rows, model.config.local_size), device=model.device
         )
-        self.programs = torch.zeros(
-            (program_rows, model.config.local_size), device=model.device
-        )
         self.counts = torch.zeros(token_rows, dtype=torch.long, device=model.device)
+        self.host_counts = np.zeros(token_rows, dtype=np.int64)
         self.nodes = {}
+        if model.encoder.single_stack:
+            self.program_vectors = self.tokens.new_zeros((program_rows or token_rows, self.tokens.shape[1]))
 
 
 class RuleRead(nn.Module):
@@ -320,6 +423,62 @@ class DecisionOutput:
         return indices, values
 
 
+class SamplingGraphs:
+    """Replay the complete v7 global stack for recurring, bounded inference shapes."""
+
+    MAX_ROWS = 16
+
+    def __init__(self):
+        self.entries = {}
+        self.seen = {}
+        self.replays = 0
+
+    @staticmethod
+    def key(tensor, shape):
+        return (tensor.device, tensor.dtype, shape, torch.is_autocast_enabled("cuda"),
+                torch.get_autocast_dtype("cuda"))
+
+    def shape(self, tensor, rows, length):
+        if rows > self.MAX_ROWS or length > 192:
+            return None
+        batch = 1 << (rows - 1).bit_length()
+        width = (length + 15) // 16 * 16
+        if batch * width * width > 131072:
+            return None
+        shape = batch, width
+        key = self.key(tensor, shape)
+        if key not in self.entries:
+            self.seen[key] = self.seen.get(key, 0) + 1
+            if self.seen[key] < 3 or len(self.entries) >= 12:
+                return None
+        return shape
+
+    def run(self, layers, hidden, valid, biases):
+        autocast = torch.is_autocast_enabled("cuda")
+        dtype = torch.get_autocast_dtype("cuda")
+        key = self.key(hidden, tuple(valid.shape))
+        entry = self.entries.get(key)
+        if entry is None:
+            inputs = (hidden.clone(), valid.clone(), torch.stack(biases))
+            stream = torch.cuda.Stream(device=hidden.device)
+            current = torch.cuda.current_stream(hidden.device)
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream), torch.autocast("cuda", enabled=autocast, dtype=dtype, cache_enabled=False):
+                layers(*inputs)
+            current.wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream), torch.autocast("cuda", enabled=autocast, dtype=dtype, cache_enabled=False):
+                result = layers(*inputs)
+            entry = self.entries[key] = graph, inputs, result
+        graph, inputs, result = entry
+        inputs[0].copy_(hidden)
+        inputs[1].copy_(valid)
+        torch.stack(biases, out=inputs[2])
+        self.replays += 1
+        graph.replay()
+        return result.clone()
+
+
 class PolicyNetwork(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -339,15 +498,16 @@ class PolicyNetwork(nn.Module):
                 for _ in self.blocks
             ]
         )
-        self.reader = nn.ModuleList(
-            [RuleRead(config) for _ in range(config.reader_layers)]
-        )
-        self.rule_queries = nn.Parameter(
-            torch.randn(config.complex_summaries, d) / math.sqrt(d)
-        )
-        self.summary_relation = nn.Parameter(
-            torch.zeros(config.layers, 2, config.num_heads)
-        )
+        if config.architecture_version == 6:
+            self.reader = nn.ModuleList(
+                [RuleRead(config) for _ in range(config.reader_layers)]
+            )
+            self.rule_queries = nn.Parameter(
+                torch.randn(config.complex_summaries, d) / math.sqrt(d)
+            )
+            self.summary_relation = nn.Parameter(
+                torch.zeros(config.layers, 2, config.num_heads)
+            )
         self.final_norm = nn.RMSNorm(d)
         self.query = nn.Linear(d, d, bias=False)
         self.key = nn.Linear(d, d, bias=False)
@@ -356,14 +516,34 @@ class PolicyNetwork(nn.Module):
         self.value_head = ValueHead(d)
         self.encoder_calls = 0
         self.decoder_calls = 0
+        self._graphs = None
 
     @property
     def device(self):
         return self.query.weight.device
 
+    def train(self, mode=True):
+        if mode:
+            self._graphs = None
+        return super().train(mode)
+
+    def _apply(self, fn, recurse=True):
+        # A captured graph retains pointers to parameters on its original device.
+        self._graphs = None
+        return super()._apply(fn, recurse=recurse)
+
     def graphed(self, enabled=True):
-        # The sequence grows between the two stacks. A single old fixed-layout graph is invalid.
+        if enabled and self.encoder.single_stack:
+            if self._graphs is None:
+                self._graphs = SamplingGraphs()
+        else:
+            self._graphs = None
         return self
+
+    def _global_layers(self, hidden, valid, biases):
+        for block, bias in zip(self.blocks, biases):
+            hidden = self._block(block, hidden, valid, bias)
+        return self.final_norm(hidden)
 
     def _entities(self, batch):
         with torch.autocast(device_type=self.device.type, enabled=False):
@@ -378,8 +558,14 @@ class PolicyNetwork(nn.Module):
         lengths = batch.lengths
         rows = len(lengths)
         pad = max(batch.host_lengths) if batch.host_lengths is not None else batch.pad
+        actual_rows, actual_pad = rows, pad
+        graph_shape = (self._graphs.shape(tokens, rows, pad)
+                       if self._graphs is not None and tokens.is_cuda and not self.training
+                       and not torch.is_grad_enabled() else None)
+        if graph_shape:
+            rows, pad = graph_shape
         row = torch.repeat_interleave(
-            torch.arange(rows, device=tokens.device), lengths, output_size=len(tokens)
+            torch.arange(actual_rows, device=tokens.device), lengths, output_size=len(tokens)
         )
         starts = lengths.cumsum(0) - lengths
         positions = torch.arange(len(tokens), device=tokens.device) - starts[row]
@@ -390,20 +576,40 @@ class PolicyNetwork(nn.Module):
             .view(rows, pad, -1)
         )
         valid = torch.arange(pad, device=tokens.device)[None, :] < lengths[:, None]
+        if rows > actual_rows:
+            # Give each dummy sequence one valid key to keep softmax finite.
+            valid = F.pad(valid, (0, 0, 0, rows - actual_rows))
+            valid[actual_rows:, 0] = True
         laps("network_layout")
+        if self.encoder.single_stack:
+            sdpa_dtype = None
+            if (
+                isinstance(batch, TableBatch) and h.is_cuda and h.dtype == torch.float32
+                and self.config.backend == "sdpa" and torch.is_autocast_enabled("cuda")
+            ):
+                sdpa_dtype = torch.get_autocast_dtype("cuda")
+            biases = relation_biases(self.relation, batch.relations, valid, sdpa_dtype=sdpa_dtype)
+            if graph_shape:
+                out = self._graphs.run(self._global_layers, h, valid, biases)[:actual_rows, :actual_pad]
+            else:
+                out = self._global_layers(h, valid, biases)
+            laps("network_layers")
+            return out
         biases = relation_biases(
             list(self.relation[: self.config.pre_layers]), batch.relations, valid
         )
         for block, bias in zip(self.blocks[: self.config.pre_layers], biases):
             h = self._block(block, h, valid, bias)
         # One bounded host transfer per metadata vector, rather than a scalar synchronization per rule.
-        host_counts = counts.tolist()
+        if batch.host_rules is None:
+            host_counts, host_programs = counts.tolist(), batch.token_programs.tolist()
+        else:
+            host_counts, host_programs = (values.tolist() for values in batch.host_rules)
         host_lengths = (
             batch.host_lengths.tolist()
             if batch.host_lengths is not None
             else lengths.tolist()
         )
-        host_programs = batch.token_programs.tolist()
         requests = []
         groups = {}
         cursor = 0
@@ -435,6 +641,7 @@ class PolicyNetwork(nn.Module):
             extras[r].append(summaries[index])
             owners[r].extend([pos] * n)
         extra = max(map(len, owners), default=0)
+        summary_links = None
         summary_cells = []
         owner_cells = []
         if extra:
@@ -462,25 +669,21 @@ class PolicyNetwork(nn.Module):
             )
             valid = torch.arange(newpad, device=h.device)[None, :] < newlengths[:, None]
             cells = torch.tensor(summary_cells + owner_cells, device=h.device)
+            directions = torch.tensor(
+                [0] * len(summary_cells) + [1] * len(owner_cells), device=h.device
+            )
+            summary_links = (
+                cells,
+                directions,
+                self.summary_relation[self.config.pre_layers :],
+            )
         biases = relation_biases(
-            list(self.relation[self.config.pre_layers :]), batch.relations, valid
+            list(self.relation[self.config.pre_layers :]),
+            batch.relations,
+            valid,
+            summary_links=summary_links,
         )
-        for offset, (block, bias) in enumerate(
-            zip(self.blocks[self.config.pre_layers :], biases), self.config.pre_layers
-        ):
-            if extra:
-                values = torch.cat(
-                    [
-                        self.summary_relation[offset, 0].expand(len(summary_cells), -1),
-                        self.summary_relation[offset, 1].expand(len(owner_cells), -1),
-                    ]
-                )
-                added = bias.new_zeros(
-                    (rows * h.shape[1] * h.shape[1], self.config.num_heads)
-                ).index_add(0, cells, values.to(bias.dtype))
-                bias = bias + added.view(
-                    rows, h.shape[1], h.shape[1], self.config.num_heads
-                ).permute(0, 3, 1, 2)
+        for block, bias in zip(self.blocks[self.config.pre_layers :], biases):
             h = self._block(block, h, valid, bias)
         result = self.final_norm(h)
         laps("network_layers")
@@ -550,7 +753,8 @@ class PolicyNetwork(nn.Module):
             if mask.dtype != torch.bool or mask.shape != (encoded.actions.shape[0],):
                 raise ValueError("Invalid engine mask")
         legal_counts = torch.stack([mask.sum() for mask in legal_masks])
-        if bool((legal_counts < 2).any()):
+        if any(n == 0 or (n == 1 and not item.observation.slot_aliases)
+               for n, item in zip(legal_counts.tolist(), encoded_list)):
             raise ValueError("Forced actions must bypass every model head")
         self.decoder_calls += count
         state = torch.stack([encoded.hidden[0] for encoded in encoded_list])
@@ -643,7 +847,7 @@ class PolicyNetwork(nn.Module):
             result.append(kl.new_zeros(macros).index_add(0, prepared.owners, kl))
         return tuple(result)
 
-    def choose(self, decisions, *, sample=True, temperature=1.0, distributions=False):
+    def choose(self, decisions, *, sample=True, temperature=1.0, distributions=False, value_rows=None):
         """One action for every decision of a packed batch, in a single pass.
 
         Returns the chosen slot, its log-probability and its log-probability at
@@ -651,7 +855,7 @@ class PolicyNetwork(nn.Module):
         log-probability at the decision's temperature [decisions, slots] (−inf off its
         legal slots): drawn from the scores divided by
         `temperature` (one number, or one per decision), or the most likely slot
-        when not sampling.
+        when not sampling. With value_rows, append the values of those rows in order.
         """
         batch = decisions.batch
         hidden = self.hidden(batch)
@@ -674,8 +878,12 @@ class PolicyNetwork(nn.Module):
             log_probs.gather(1, at).squeeze(1),
             scores.log_softmax(-1).gather(1, at).squeeze(1),
         )
+        if distributions:
+            chosen += (log_probs,)
+        if value_rows is not None:
+            chosen += (self.value_head(state.index_select(0, value_rows)),)
         laps("network_heads")
-        return (*chosen, log_probs) if distributions else chosen
+        return chosen
 
     def decode(self, encoded, legal_mask):
         return self.decode_batch([encoded], [legal_mask])[0]

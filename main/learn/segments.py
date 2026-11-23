@@ -34,6 +34,7 @@ class Decision:
     phase: str | None = None  # the frame's phase
     # (act, floor, hp, max_hp, gold, relics) as the digest has them.
     state: tuple | None = None
+    sampled_value: float | None = None
 
 
 @dataclass(slots=True)
@@ -69,10 +70,12 @@ def _digested(entry):
     decisions = []
     count = len(digests.STATE)
     for index, key, action, act, floor, *rest in entry["decisions"]:
-        state, (fight, phase) = rest[:count], rest[count:]
+        state = rest[:count]
+        fight, phase, *baseline = rest[count:]
         values = dict(zip(digests.STATE, state))
         decisions.append(Decision(index, key, tuple(action), bool(fight), phase,
-                                  (act, floor, values["hp"], values["max_hp"], values["gold"], values["relics"])))
+                                  (act, floor, values["hp"], values["max_hp"], values["gold"], values["relics"]),
+                                  baseline[0] if baseline else None))
     return Segment(entry["run_id"], entry["group"], entry["character"], entry["outcome"], decisions,
                    entry.get("ascension"), entry.get("frameless", 0))
 

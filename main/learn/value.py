@@ -22,6 +22,7 @@ def fight_keys(shards):
     from main.play import digests
 
     allowed = shards.identities
+    fight = digests.FIELDS.index("fight")
     found = set()
     for directory in shards.directories:
         path = directory / digests.FILE
@@ -29,7 +30,7 @@ def fight_keys(shards):
             for run in digests.entries(path):
                 if run["run_id"] in allowed:
                     found.update(
-                        (run["run_id"], row[0]) for row in run["decisions"] if row[-2]
+                        (run["run_id"], row[0]) for row in run["decisions"] if row[fight]
                     )
     return found
 
@@ -79,7 +80,7 @@ class Values:
         return sum(p.numel() for p in self.net.parameters())
 
     @torch.no_grad()
-    def read(self, shards, vocabulary):
+    def read(self, shards, vocabulary, *, skip=()):
         part = replace(self.config, logical_batch_size=READ_BATCH)
         table = {}
         training = self.model.training
@@ -91,7 +92,8 @@ class Values:
                 part,
                 window_shards=8,
                 shuffle=False,
-                skip=fight_keys(shards),
+                skip=fight_keys(shards).union(skip),
+                first_only=True,
             ):
                 for micro, prepared in logical:
                     if prepared is None:
@@ -111,7 +113,8 @@ class Values:
 
     def fit(self, shards, vocabulary, returns):
         part = replace(self.config, logical_batch_size=FIT_BATCH)
-        total = count = steps = 0
+        total = torch.zeros((), dtype=torch.float64, device=self.device)
+        count = steps = 0
         training = self.model.training
         self.model.eval()
         # No cross-update feature cache: hidden() reads the present policy weights.
@@ -123,6 +126,7 @@ class Values:
                 window_shards=FIT_WINDOW,
                 shuffle=True,
                 skip=fight_keys(shards),
+                first_only=True,
             ):
                 macros = sum(
                     sum(not item.fight for item in micro) for micro, _ in logical
@@ -143,11 +147,12 @@ class Values:
                     )
                     loss = (
                         (self.model.values(prepared.to(self.device)) - target)
-                        .square()[mask]
+                        .square()
+                        .masked_fill(~mask, 0)
                         .sum()
                     )
                     (loss / macros).backward()
-                    total += float(loss.detach())
+                    total += loss.detach()
                 torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
                 self.head.step()
                 count += macros
@@ -157,7 +162,9 @@ class Values:
         self.head.zero_grad(set_to_none=True)
         self.steps += steps
         self.model.value_steps = self.steps
-        return dict(mse=round(total / max(count, 1), 5), steps=steps, decisions=count)
+        return dict(
+            mse=round(total.item() / max(count, 1), 5), steps=steps, decisions=count
+        )
 
 
 def value_reader(checkpoint, model, vocabulary):

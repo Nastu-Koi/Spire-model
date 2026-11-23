@@ -102,6 +102,7 @@ public partial class RunSimulator
                     snapshot.Entities.Add(new() { ["entity_type"] = "reward_alternative", ["ref"] = altRef,
                         ["content_id"] = alternate.OptionId, ["effect_coverage"] = "opaque",
                         ["semantic_program"] = OpaqueProgram(alternate.OptionId) });
+                    snapshot.Relations.Add(new { source = reference, target = altRef, role = "offers" });
                     bindings.Add(new(Candidate("CHOOSE_REWARD_ALTERNATIVE", altRef, altRef), Legal,
                         () => menu.Submit(async () =>
                         {
@@ -140,10 +141,13 @@ public partial class RunSimulator
         var cards = _cardSelector.PendingRewardCards!;
         var alternatives = _cardSelector.PendingRewardAlternatives!;
         var snapshot = BuildPublicSnapshot();
+        const string group = "reward:active";
+        snapshot.Entities.Add(new() { ["entity_type"] = "reward", ["ref"] = group, ["content_id"] = "CardReward" });
         var bindings = new List<CandidateBinding>();
         foreach (var (result, index) in cards.Select((c, i) => (c, i)))
         {
             var reference = snapshot.AddCard(result.Card, "reward");
+            snapshot.Relations.Add(new { source = group, target = reference, role = "offers" });
             bindings.Add(new(Candidate("TAKE_CARD_REWARD", "take:" + reference, reference),
                 () => ReferenceEquals(_cardSelector.PendingRewardCards, cards), () => _cardSelector.ResolveReward(index)));
         }
@@ -153,6 +157,7 @@ public partial class RunSimulator
             snapshot.Entities.Add(new() { ["entity_type"] = "reward_alternative", ["ref"] = reference,
                 ["content_id"] = alternate.OptionId, ["effect_coverage"] = "opaque",
                 ["semantic_program"] = OpaqueProgram(alternate.OptionId) });
+            snapshot.Relations.Add(new { source = group, target = reference, role = "offers" });
             bindings.Add(new(Candidate("CHOOSE_REWARD_ALTERNATIVE", reference, reference),
                 () => ReferenceEquals(_cardSelector.PendingRewardAlternatives, alternatives),
                 () => _cardSelector.ResolveRewardAlternative(index)));

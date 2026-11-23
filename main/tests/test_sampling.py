@@ -14,7 +14,7 @@ from main.encoding.batch import Packed
 from main.play.testing import vocabulary_for
 from main.network.config import ModelConfig, TrainConfig
 from main.data.shards import validate_run
-from main.network.model import PolicyNetwork
+from main.network.model import PolicyNetwork, SamplingGraphs
 from main.network.policy import prepare_decisions, prepare_replay
 from main.env.protocol import CHARACTERS, ProtocolError, execution_command
 from main.encoding.representation import observation
@@ -62,7 +62,7 @@ def scored(model, vocabulary, run, temperatures=None, by_phase=False):
             if step["forced"]:
                 continue
             frame = step["frame"]
-            obs = observation(frame)
+            obs = observation(frame, **vocabulary.reading)
             slots = {c["candidate_ref"]: c["decoder_slot_ref"] for c in frame["legal"]["candidates"]}
             mask = torch.tensor([slot in set(slots.values()) for slot in obs.slot_refs])
             with torch.no_grad():
@@ -131,6 +131,17 @@ def crossed(model, *packs):
 
 def assert_chosen_alike(model, arrived, decisions):
     """The table pass encodes and chooses as the pass of the decisions' own batch."""
+    counts, programs = arrived.batch.host_rules
+    assert counts.tolist() == model.encoder.summary_counts(decisions.batch.tokens).tolist()
+    assert programs.tolist() == arrived.batch.token_programs.tolist()
+    # Dense batches use batch-local slots. The wire combines length buckets
+    # and messages and names only the slots newly filled in a worker's table.
+    for batch in (decisions.batch, arrived.batch):
+        slot, program = batch.host_rules
+        routes = set(program[slot != 0])
+        for group in batch.programs:
+            assert group.route_programs == tuple((row, slot) for row, slot in enumerate(group.slots.tolist())
+                                                 if slot in routes)
     with torch.no_grad():
         assert torch.allclose(model._entities(arrived.batch), model._entities(decisions.batch), atol=1e-5)
         found, expected = model.choose(arrived, sample=False), model.choose(decisions, sample=False)
@@ -202,11 +213,45 @@ def test_a_bound_program_is_sent_again_when_what_it_binds_changes():
     assert sent_programs[2] == 1
 
 
+def test_deferred_pack_resolves_bindings_once_and_materializes_only_misses(monkeypatch):
+    from main.encoding import batch
+
+    frames = [bound_duel(hp) for hp in (40, 40, 30)]
+    _, vocabulary = build(frames)
+    sent = Sent(0)
+    layouts, materialized = [], []
+    resolve, materialize = batch.program_items, wire.program_group
+
+    def record_layout(observations):
+        items, slots = resolve(observations)
+        layouts.append(items)
+        return items, slots
+
+    def record_group(length, slots, items, vocabulary, **kwargs):
+        assert items is layouts[-1]
+        materialized.extend(items[slot] for slot in slots)
+        return materialize(length, slots, items, vocabulary, **kwargs)
+
+    monkeypatch.setattr(batch, "program_items", record_layout)
+    monkeypatch.setattr(wire, "program_items", lambda _: pytest.fail("send resolved bindings a second time"))
+    monkeypatch.setattr(wire, "program_group", record_group)
+    monkeypatch.setattr(batch, "program_group", lambda *args, **kw: pytest.fail("packed before cache lookup"))
+    counts = []
+    for frame in frames:
+        materialized.clear()
+        observations, decisions = prepare_decisions(vocabulary, [frame], tensors=False)
+        pack(decisions, observations, sent)
+        counts.append(len(materialized))
+    assert len(layouts) == len(frames)
+    assert counts[0] > 1 and counts[1:] == [0, 1]
+    assert materialized[0][1]  # The one miss is bound to the enemy whose HP changed.
+
+
 def test_a_process_that_fills_its_rows_starts_over_without_spoiling_what_it_sent(monkeypatch):
     """Rows are filled half by half; a pass that changes halves between two packs of one
     process reads the rows the first pack named as they were."""
-    monkeypatch.setattr(wire, "TOKEN_ROWS", 80)
-    monkeypatch.setattr(wire, "PROGRAM_ROWS", 32)
+    monkeypatch.setattr(wire, "TOKEN_ROWS", 60)
+    monkeypatch.setattr(wire, "PROGRAM_ROWS", 20)
     frames = FRAMES + [bound_duel(hp) for hp in range(40, 0, -4)]
     model, vocabulary = build(frames)
     sent, table = Sent(1), tables(model, 2)
@@ -284,6 +329,31 @@ def samplers(runner, factory=engine, *, engines=4, processes=2):
     return Samplers(factory, runner.model, runner.vocabulary, engines=engines, processes=processes)
 
 
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA autocast")
+def test_bf16_sampler_refreshes_global_weights_between_rounds(tmp_path, monkeypatch):
+    _, runner, _ = setup_round()
+    model = runner.model.cuda()
+    runner.precision = "bf16"
+    monkeypatch.setattr(model, "graphed", lambda enabled: model)
+    projection = model.blocks[0].attention.qkv
+    compared = []
+
+    def compare(module, inputs, result):
+        with torch.autocast("cuda", enabled=False):
+            expected = torch.nn.functional.linear(inputs[0].bfloat16(), module.weight.bfloat16())
+            compared.append(torch.equal(result, expected))
+
+    with samplers(runner, engines=1, processes=1) as pool, projection.register_forward_hook(compare):
+        for iteration in range(2):
+            if iteration:
+                with torch.no_grad():
+                    projection.weight.add_(0.25)
+            compared.clear()
+            collect_round(pool, runner, {"Ironclad": ["weight-refresh"]}, tmp_path / str(iteration))
+            assert compared and all(compared)
+
+
 def test_a_round_sampled_in_processes_replays_as_it_was_stored(tmp_path):
     learner, runner, seeds = setup_round()
     done = []
@@ -348,7 +418,7 @@ def test_greedy_runs_in_processes_take_the_steps_the_runner_takes_alone(tmp_path
     assert [run["temperature"] for run in apart] == [None] * 20
 
 
-def test_sampling_processes_stay_for_the_rounds_of_later_policies(tmp_path):
+def test_sampling_processes_stay_for_the_rounds_of_later_policies(tmp_path, monkeypatch):
     learner, runner, seeds = setup_round()
     started = []
 
@@ -358,6 +428,8 @@ def test_sampling_processes_stay_for_the_rounds_of_later_policies(tmp_path):
 
     with samplers(runner, counted, engines=2, processes=2) as pool:
         collect_round(pool, runner, seeds, tmp_path / "first")
+        assert learner.model._graphs is not None
+        monkeypatch.setattr(SamplingGraphs, "MAX_ROWS", 1)
         with torch.no_grad():
             for parameter in learner.model.parameters():
                 parameter.add_(0.05 * torch.randn_like(parameter))
@@ -365,6 +437,7 @@ def test_sampling_processes_stay_for_the_rounds_of_later_policies(tmp_path):
         later = RolloutRunner(learner.model, runner.vocabulary, version=learner.policy_version,
                               precision="no", ascension=0)
         runs = read(collect_round(pool, later, seeds, tmp_path / "second"))
+        assert learner.model._graphs is None
     assert {run["policy_version"] for run in runs} == {later.version}
     assert {run["policy_digest"] for run in runs} == {later.digest} != {runner.digest}
     # The second round is the changed policy's own, played by the processes of the first.
@@ -618,7 +691,7 @@ def branching_steps(run):
 def rank_of(model, vocabulary, step):
     """Where the step's candidate stands in the policy's order of the frame's legal candidates."""
     frame = step["frame"]
-    obs = observation(frame)
+    obs = observation(frame, **vocabulary.reading)
     slots = {c["candidate_ref"]: c["decoder_slot_ref"] for c in frame["legal"]["candidates"]}
     mask = torch.tensor([slot in set(slots.values()) for slot in obs.slot_refs])
     with torch.no_grad():
@@ -709,7 +782,52 @@ class Rewarding(SyntheticEngine):
         return result
 
 
+class OutsideSelection(SyntheticEngine):
+    def __init__(self):
+        super().__init__(count=4, select=3, forced_first=True)
+
+    def frame(self):
+        frame = super().frame()
+        frame["events"] = [event for event in frame["events"] if not event["type"].startswith("encounter_")]
+        return frame
+
+
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
+def test_sampled_value_uses_first_policy_frame_of_outside_selection(tmp_path, precision):
+    from main.play.rollout import precision_context
+
+    learner, _, _ = setup_round()
+    model, vocabulary = learner.model, learner.vocabulary
+    runner = RolloutRunner(model, vocabulary, precision=precision, record_outside_values=True)
+    with torch.no_grad():
+        model.value_head.output.weight.normal_(std=0.1)
+    direct = runner.run(OutsideSelection(), "Ironclad", "direct")
+    with samplers(runner, OutsideSelection, engines=2, processes=1) as pool:
+        paths = collect_round(pool, runner, {"Ironclad": ["one", "two"]}, tmp_path)
+    for run in [direct, *read(paths)]:
+        macro = run["macros"][0]
+        assert macro["steps"][0]["forced"] and sum(not step["forced"] for step in macro["steps"]) == 2
+        first = next(step for step in macro["steps"] if not step["forced"])
+        replay = prepare_replay(vocabulary, [[first]])
+        with torch.no_grad():
+            fp32 = float(model.values(replay)[0])
+            with precision_context(model, precision):
+                reference = float(model.values(replay)[0])
+        assert macro["sampled_value"] == pytest.approx(reference, abs=1e-5 if precision == "fp32" else 0.005)
+        assert macro["sampled_value"] == pytest.approx(fp32, abs=0.01)
+
+
 def top_of(model, vocabulary, frame):
     """The candidate the network likes most among the frame's legal ones."""
     return next(c["candidate_ref"] for c in frame["legal"]["candidates"]
                 if rank_of(model, vocabulary, dict(frame=frame, candidate_ref=c["candidate_ref"])) == 0)
+
+
+def test_sampling_budget_uses_expanded_sequence_capacity():
+    from main.play.sampling import _width
+    from main.play.wire import HEADER, WIDTHS
+
+    header = [0] * HEADER
+    header[-WIDTHS] = 12
+    header[-1] = 172
+    assert _width((None, [header])) == 172

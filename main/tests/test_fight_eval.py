@@ -462,9 +462,11 @@ def test_the_probability_of_using_a_potion_is_the_policys_at_both_temperatures()
     assert probability == pytest.approx(odds["c-potion"])
     assert tempered == pytest.approx(odds["c-potion"] ** 2 / sum(value ** 2 for value in odds.values()))
     assert score_danger(policy.model, policy.vocabulary, "no", [frame], 1.0)[0][1] == pytest.approx(probability)
-    # Several at once score as each alone.
+    # Identical rows in one batch have the same odds. FP32 matrix products for
+    # one row and two rows can round differently before temperature scaling.
     both = score_danger(policy.model, policy.vocabulary, "no", [frame, danger_frame()], 0.5)
-    assert both[1] == pytest.approx((probability, tempered))
+    assert both[0] == both[1]
+    assert both[1] == pytest.approx((probability, tempered), abs=2**-23, rel=1e-6)
 
 
 # ---- Playing the set ----

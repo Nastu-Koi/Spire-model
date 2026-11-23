@@ -26,6 +26,7 @@ memory for whatever learns from it.
 """
 
 from collections import Counter, deque
+from contextlib import nullcontext
 from functools import partial
 import gc
 import multiprocessing
@@ -39,7 +40,8 @@ from multiprocessing.connection import wait
 
 import torch
 
-from main.network.policy import Choice, SessionPolicy, prepare_decisions
+from main.network.model import SamplingGraphs
+from main.network.policy import Choice, SessionPolicy, native_choice, native_logs, prepare_decisions
 from main.env import clock
 from main.env.processes import end, end_with, release_memory
 from main.encoding.representation import forget, observation
@@ -47,12 +49,12 @@ from main.play import digests
 from main.play.fights import handed_records
 from main.play.rollout import FULL_RUNS, RolloutRunner, packed_line, play, precision_context
 from main.encoding.batch import on_device
-from main.play.wire import WIDTHS, Sent, pack, tables, unpack
+from main.play.wire import Sent, pack, tables, unpack
 
 
 def _width(entry):
-    """A packed decision's token count: the first of its header's widths (`wire.unpack`)."""
-    return int(entry[1][0][-WIDTHS])
+    """A packed decision's expanded token capacity: the last header width (`wire.unpack`)."""
+    return int(entry[1][0][-1])
 
 
 # A sampling process says something whenever a decision or a run is ready. Silence
@@ -86,7 +88,7 @@ class _Waiting:
             def reset(self):
                 session.reset()
 
-            def choose(self, frame, *, sample=True, temperature=1.0):
+            def choose(self, frame, *, sample=True, temperature=1.0, with_value=False):
                 candidates = session.advance(frame)
                 # A forced action needs no network, hence no trip to it.
                 if len(candidates) == 1:
@@ -95,7 +97,7 @@ class _Waiting:
                 with clock.timed("choice_wait"):
                     # Not sampling, the decision takes the most likely action, even in a
                     # round that samples the rest (`RolloutRunner.greedy_fights`).
-                    requests.put((job, frame, temperature, not sample, result))
+                    requests.put((job, frame, temperature, not sample, with_value, result))
                     return result.result()
 
         return Remote()
@@ -114,19 +116,20 @@ class _Waiting:
                 break
         observations, messages = [], []
         laps = clock.Laps()
-        for job, frame, temperature, _, _ in waiting:
+        for job, frame, temperature, _, with_value, _ in waiting:
             # Fields become tensors in `pack`, of what it sends alone.
             (obs,), decisions = prepare_decisions(self.vocabulary, [frame], observe=self._observe, tensors=False)
             laps("preparing")
             observations.append(obs)
-            messages.append((job, pack(decisions, [obs], self.sent), temperature))
+            messages.append((job, pack(decisions, [obs], self.sent), temperature, with_value))
             laps("wire_packing")
         self.send(("decisions", messages))
         laps("sending")
         chosen, drawn = self.connection.recv()
         laps("collector_wait")
-        for number, ((_, frame, _, greedy, result), obs, (slot, log_prob, base)) in enumerate(
+        for number, ((_, frame, _, greedy, with_value, result), obs, choice) in enumerate(
                 zip(waiting, observations, chosen)):
+            slot, log_prob, base = choice[:3]
             # The distribution the pass returned for the decision: none for a greedy pass.
             row = None if drawn is None else drawn[number]
             if greedy and row is not None:
@@ -135,24 +138,20 @@ class _Waiting:
                 # of equals as a greedy pass's `argmax` takes it, in place of the draw.
                 slot = int(row.argmax())
                 log_prob = base = float(row[slot])
-            slot = obs.slot_refs[int(slot)]
-            candidates = frame["legal"]["candidates"]
-            if row is None:
-                distribution = None
-            else:
-                # Each candidate's log-probability at its temperature, in the frame's order.
-                place = {ref: index for index, ref in enumerate(obs.slot_refs)}
-                distribution = [round(float(row[place[c["decoder_slot_ref"]]]), 6) for c in candidates]
+            indices, members = obs.candidate_layout(frame["legal"]["candidates"])
+            distribution = None if row is None else [
+                round(v, 6) for v in native_logs(row, indices, members)]
             result.set_result(Choice(
-                next(c["candidate_ref"] for c in candidates if c["decoder_slot_ref"] == slot),
-                log_prob, base_log_prob=base, log_probs=distribution))
+                native_choice(members[int(slot)], row is not None and not greedy),
+                log_prob, base_log_prob=base, log_probs=distribution,
+                sampled_value=choice[3] if with_value else None))
         laps("answering")
 
 
-def _observe(frame, merge_cards=True, monster_behavior=True, complex_threshold=32, complex_summaries=4):
+def _observe(frame, **reading):
     # The frames a policy is asked about are `clean_frame`'s (`RolloutRunner.run`).
     with clock.timed("observation"):
-        return observation(frame, cleaned=True, merge_cards=merge_cards, monster_behavior=monster_behavior, complex_threshold=complex_threshold, complex_summaries=complex_summaries)
+        return observation(frame, cleaned=True, **reading)
 
 
 def _without_frames(run):
@@ -319,8 +318,9 @@ class _Pass:
     many decisions it carries, its choices on their way to pinned host memory, and the event
     that says they are there (None: they are)."""
 
-    def __init__(self, asked, count, host, event, sample):
+    def __init__(self, asked, count, host, event, sample, scalar_columns):
         self.asked, self.count, self.host, self.event, self.sample = asked, count, host, event, sample
+        self.scalar_columns = scalar_columns
 
     def done(self):
         return self.event is None or self.event.query()
@@ -370,6 +370,7 @@ class Samplers:
         if type(engines) is not int or type(processes) is not int or min(engines, processes) < 1:
             raise ValueError("Sampling needs positive numbers of engines and processes")
         self.model, self.vocabulary = model, vocabulary
+        self.engines = engines
         # The most rows × width² one pass may hold (`_answer`), or no bound.
         self.bias_budget = bias_budget
         # A round's decisions by the channel that took them, and how often a pass was split.
@@ -451,7 +452,15 @@ class Samplers:
         if not self.samplers:
             raise RuntimeError("The sampling processes have ended")
         try:
-            return self._collect(runner, jobs, sample, on_run, FULL_RUNS if layout is None else dict(layout))
+            # AMP releases its cached linear weights on leaving the outermost
+            # scope. A disabled outer scope keeps the copies for this round
+            # while _launch enables BF16 only for individual passes.
+            scope = nullcontext()
+            if (runner.precision == "bf16" and self.model.device.type == "cuda"
+                    and not torch.is_autocast_enabled("cuda")):
+                scope = torch.autocast("cuda", enabled=False)
+            with scope:
+                return self._collect(runner, jobs, sample, on_run, FULL_RUNS if layout is None else dict(layout))
         except BaseException:
             self.close()
             raise
@@ -462,10 +471,10 @@ class Samplers:
 
     def _collect(self, runner, jobs, sample, on_run, layout):
         self.model.eval()
-        # A pass of a few decisions is bound by the host: the global layers replay as
-        # CUDA graphs (`PolicyNetwork.graphed`); training's replay is untouched.
+        # Small pools reuse a few hot shapes. Large pools spend most of their
+        # decisions in eager batches and seldom amortize small graph captures.
         if hasattr(self.model, "graphed"):
-            self.model.graphed(True)
+            self.model.graphed(min(self.engines, len(jobs)) <= SamplingGraphs.MAX_ROWS)
         self.taken.value = 0
         self.channels.clear()
         self.split.clear()
@@ -473,7 +482,7 @@ class Samplers:
         self._tables = tables(self.model, len(self.samplers))
         settings = {name: getattr(runner, name) for name in (
             "precision", "version", "max_steps", "max_fight_steps", "timeout", "ascension", "temperatures",
-            "greedy_fights", "iteration")}
+            "greedy_fights", "record_outside_values", "iteration")}
         for connection in self.connections:
             connection.send((settings, runner.digest, jobs, sample, layout))
         active = dict(enumerate(self.connections))
@@ -606,11 +615,17 @@ class Samplers:
             unpacked = time.monotonic()
         with torch.no_grad(), precision_context(network, runner.precision):
             temperatures = on_device(torch.tensor([entry[2] for entry in tagged], dtype=torch.float32), network.device)
-            chosen = network.choose(decisions, sample=sample, distributions=sample, temperature=temperatures)
-            # One transfer for the whole pass: (slot, log-probability, at temperature 1) rows,
-            # and when sampling every slot's log-probability after them, which the
-            # update's KL may take for its reference's (`main/learn/grpo.py`).
+            requested = [row for row, entry in enumerate(tagged) if entry[3]]
+            value_rows = on_device(torch.tensor(requested), network.device) if requested else None
+            chosen = network.choose(decisions, sample=sample, distributions=sample, temperature=temperatures,
+                                    value_rows=value_rows)
+            # One transfer for the whole pass: chosen slot, drawn/base log-probabilities,
+            # optional baseline, then the distribution for PPO's KL.
             columns = [column.float().unsqueeze(1) for column in chosen[:3]]
+            if requested:
+                values = temperatures.new_zeros(len(tagged))
+                values.index_copy_(0, value_rows, chosen[-1])
+                columns.append(values.unsqueeze(1))
             table = torch.cat(columns + [chosen[3].float()] if sample else columns, dim=1)
             if table.is_cuda:
                 host = torch.empty(table.shape, dtype=table.dtype, pin_memory=True)
@@ -620,7 +635,7 @@ class Samplers:
             else:
                 host, event = table, None
         timing.choosing += time.monotonic() - unpacked
-        return _Pass(asked, len(tagged), host, event, sample)
+        return _Pass(asked, len(tagged), host, event, sample, len(columns))
 
     def _finish(self, launched):
         """Answer the processes of a launched pass once its choices are on the host."""
@@ -632,8 +647,9 @@ class Samplers:
             table = launched.host.numpy()
         chose = time.monotonic()
         timing.choosing += chose - waited
-        rows = [row[:3].tolist() for row in table]
-        drawn = [row[3:] for row in table] if launched.sample else None
+        columns = launched.scalar_columns
+        rows = table[:, :columns].tolist()
+        drawn = table[:, columns:] if launched.sample else None
         start = 0
         for connection, entries in launched.asked:
             end = start + len(entries)

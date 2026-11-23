@@ -142,6 +142,50 @@ def test_a_round_plays_each_run_at_its_seeds_ascension(tmp_path):
     assert sum(entry["written"] for entry in summary[WAVE]["by_ascension"].values()) == len(CHARACTERS)
 
 
+def test_outside_gae_reuses_sampled_values_and_replays_only_missing_macros(tmp_path):
+    from main.iterate import Driver, Settings
+    from main.learn import advantage
+    from main.learn.value import Values
+
+    policy = learner()
+    with torch.no_grad():
+        policy.model.value_head.output.weight.normal_(std=0.1)
+    driver = Driver(tmp_path, Settings(checkpoint="test"), checkpoints=tmp_path / "policies")
+    driver.learner = policy
+    driver.value_vocabulary = policy.vocabulary
+    driver.values = Values(tmp_path / "value.pt", policy.model, policy.config, "cpu")
+    wave = driver.wave(0)
+    play_round(policy, wave.parent, played=driver.runner(0, greedy_fights=True),
+               seeds={"Ironclad": ["seed"]})
+    shards = RunShards(wave)
+    (run,) = next(shards.windows())
+    (segment,) = driver.segments(0)
+    replayed = driver.values.read(shards, policy.vocabulary)
+    for d in segment.decisions:
+        assert d.sampled_value == run["macros"][d.index]["sampled_value"]
+        assert d.sampled_value == pytest.approx(replayed[segment.run_id, d.index], abs=1e-5)
+    assert all("sampled_value" not in m for m in run["macros"] if m["fight"] is not None)
+
+    before = policy.model.encoder_calls
+    driver.advantages(0)
+    assert policy.model.encoder_calls == before
+    expected = advantage.read([wave])
+    # Mix a historical decision with cached ones. A real zero baseline must survive.
+    first, second, *_ = segment.decisions
+    first.sampled_value = None
+    second.sampled_value = 0.0
+    rows = []
+    hook = policy.model.value_head.register_forward_pre_hook(lambda _, args: rows.append(len(args[0])))
+    try:
+        driver.advantages(0)
+    finally:
+        hook.remove()
+    assert rows == [1]
+    result = advantage.read([wave])
+    assert result[segment.run_id, first.index] == pytest.approx(expected[segment.run_id, first.index], abs=1e-5)
+    assert result[segment.run_id, second.index] == (1 if segment.outcome == "win" else -1)
+
+
 def test_a_run_keeps_the_distribution_each_of_its_decisions_was_drawn_from(tmp_path):
     policy = learner()
     summary = play_round(policy, tmp_path / "round")

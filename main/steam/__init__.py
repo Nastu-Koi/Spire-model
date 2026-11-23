@@ -195,6 +195,9 @@ def live_frame(message, selected=()):
             or (action["command"] == "finish_selection" and len(selected) >= minimum)
             or action["command"] == "cancel"
         ]
+        if described.get("operation") == "enchant" and described.get("enchantment"):
+            public["entities"].append(dict(entity_type="pending_enchantment", content_id=described["enchantment"],
+                                           stacks=described.get("enchantment_amount")))
         public["selection_context"] = {
             "mode": "buffered",
             "min_total": minimum,
@@ -226,6 +229,7 @@ def live_frame(message, selected=()):
             "routing": routing,
             "contract": {
                 "fixed_ascension": ascension,
+                **({"game_assembly_sha256": state["game_assembly_sha256"]} if state.get("game_assembly_sha256") else {}),
                 "training_ready": True,
                 "adapter_version": "steam-live-v1",
                 "observation_schema": "public-state-v7",

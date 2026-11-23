@@ -17,9 +17,9 @@ import json
 from main.env.protocol import fingerprint
 
 FILE = "decisions.jsonl.gz"
-# A decision's entries in its digest, in order.
+# The trailing sampled_value is present only for valued outside decisions.
 FIELDS = ("index", "key", "action", "act", "floor", "hp", "max_hp", "gold", "deck", "relics", "potions",
-          "fight", "phase")
+          "fight", "phase", "sampled_value")
 STATE = ("hp", "max_hp", "gold", "deck", "relics", "potions")
 # What the state counts, by entity type: the cards count only in the deck.
 STATE_COUNTS = {"card": "deck", "relic": "relics", "potion": "potions"}
@@ -53,8 +53,11 @@ def decision(index, macro, frame):
     `frame` its first step's frame."""
     act, floor, state = where(frame)
     steps = macro["steps"]
-    return [index, frame_key(frame), [step["candidate_ref"] for step in steps], act, floor,
-            *(state[key] for key in STATE), macro.get("fight") is not None, frame["public"].get("phase")]
+    row = [index, frame_key(frame), [step["candidate_ref"] for step in steps], act, floor,
+           *(state[key] for key in STATE), macro.get("fight") is not None, frame["public"].get("phase")]
+    if "sampled_value" in macro:
+        row.append(macro["sampled_value"])
+    return row
 
 
 def frameless(run):

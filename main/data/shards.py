@@ -26,6 +26,10 @@ def _finite(macro):
     for key in ("old_log_prob", "reward"):
         if not isinstance(macro.get(key), (float, int)) or not math.isfinite(macro[key]):
             raise ProtocolError(f"Missing or non-finite sampled {key}")
+    if "sampled_value" in macro:
+        value = macro["sampled_value"]
+        if macro.get("fight") is not None or type(value) not in (int, float) or not -1 <= value <= 1:
+            raise ProtocolError("A sampled value must be an outside baseline in [-1, 1]")
 
 
 def validate_run(run, *, on_policy=False):
@@ -354,19 +358,21 @@ def _sample(run, macro, weight, source, index):
                   fight=macro.get("fight") is not None)
 
 
-def samples(runs, *, weights=None):
+def samples(runs, *, weights=None, validated=False):
     """Weighted samples of the policy macro-actions of `runs`: every (character, phase)
     group weighs the same, shared equally within (`group_weights`).
 
     `weights` is the weight of a macro-action of every (character, phase, source) of
     the whole data set (`RunShards.weights`), when `runs` is only a window of it; the
-    weights follow the whole set, not the window.
+    weights follow the whole set, not the window. `validated` is for runs just
+    read by RunShards, which already checks every trajectory.
     """
     if weights is None:
         weights = group_weights(source_counts_of(runs))
     result = []
     for run in runs:
-        validate_run(run)
+        if not validated:
+            validate_run(run)
         source = sample_source(run)
         place = {id(macro): index for index, macro in enumerate(run["macros"])}
         for macro in policy_macros(run):

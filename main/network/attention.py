@@ -35,7 +35,16 @@ BIAS_ELEMENTS = 1 << 26
 
 
 def relation_biases(
-    tables, edges, valid, *, dtype=None, elements=BIAS_ELEMENTS, allowed=None, out=None
+    tables,
+    edges,
+    valid,
+    *,
+    dtype=None,
+    sdpa_dtype=None,
+    elements=BIAS_ELEMENTS,
+    allowed=None,
+    out=None,
+    summary_links=None,
 ):
     """The biases of several layers' tables at once, equal in value to `relation_bias`
     of each: the tables are looked up side by side, so that a pass makes a few
@@ -47,10 +56,15 @@ def relation_biases(
     gets the same rounded value, one with several has their sum rounded in that dtype
     rather than in FP32, within one unit of its last place.
 
+    `sdpa_dtype` converts the completed chunk to the attention dtype and aligns
+    its row strides for CUDA SDPA, preserving the accumulation precision above.
+
     `allowed` ([sequences, tokens, tokens]) replaces the mask of padded keys: the pairs
     that may attend, every other one −inf (several decisions packed in one sequence,
     `model.pack_rows`). `out` ([tables, sequences, heads, tokens, tokens]) is the buffer to
-    build in, whatever it held."""
+    build in, whatever it held. `summary_links` carries the flat cells linking
+    summaries and their owners, direction indices, and per-layer direction weights.
+    These cells are disjoint from the original token relations."""
     sequences, tokens = valid.shape
     pairs = sequences * tokens * tokens
     heads = tables[0].embedding_dim
@@ -61,7 +75,14 @@ def relation_biases(
         # layers read, so that no pass over the dense bias is spent rearranging it:
         # an edge's cell in every (layer, head) plane.
         cells = (sequence * heads * tokens + query) * tokens + key
-        planes = torch.arange(heads, device=edges.device) * tokens * tokens
+    if summary_links is not None:
+        link_pairs, directions, link_weights = summary_links
+        pair_width = tokens * tokens
+        link_cells = (
+            link_pairs // pair_width * heads * pair_width + link_pairs % pair_width
+        )
+    if edges.numel() or summary_links is not None:
+        planes = torch.arange(heads, device=valid.device) * tokens * tokens
     biases = []
     excluded = (
         ~valid[None, :, None, None, :] if allowed is None else ~allowed[None, :, None]
@@ -80,21 +101,40 @@ def relation_biases(
             )
         else:
             bias = out[start : start + len(part)].zero_()
-        if edges.numel():
+        if edges.numel() or summary_links is not None:
             layers = (
-                torch.arange(len(part), device=edges.device)
+                torch.arange(len(part), device=valid.device)
                 * sequences
                 * heads
                 * tokens
                 * tokens
             )
+        if edges.numel():
             targets = (
                 cells[:, None, None] + layers[None, :, None] + planes[None, None, :]
             )
             values = F.embedding(role, weight, padding_idx=0).to(bias.dtype)
             # In place into the fresh buffer: one pass over the dense bias fewer.
             bias.view(-1).index_add_(0, targets.reshape(-1), values.reshape(-1))
+        if summary_links is not None:
+            targets = (
+                link_cells[:, None, None] + layers[None, :, None] + planes[None, None, :]
+            )
+            values = (
+                link_weights[start : start + len(part)]
+                .index_select(1, directions)
+                .transpose(0, 1)
+            )
+            bias.view(-1).index_add_(
+                0, targets.reshape(-1), values.to(bias.dtype).reshape(-1)
+            )
         bias = bias.masked_fill_(excluded, -float("inf"))
+        if sdpa_dtype is not None:
+            # Round after all relations have been summed. Give SDPA aligned row
+            # strides even for odd sequence lengths, without adding visible keys.
+            aligned = (tokens + 7) // 8 * 8
+            packed = bias.new_empty((*bias.shape[:-1], aligned), dtype=sdpa_dtype)
+            bias = packed[..., :tokens].copy_(bias)
         biases.extend(bias.unbind(0))
     return biases
 
@@ -183,49 +223,27 @@ class Attention(nn.Module):
         self.output = nn.Linear(width, width, bias=False)
         self.backend = backend
 
-    def forward(self, x, valid, bias, slots=None):
-        """Attention over [sequences, tokens, width]; or, with `slots`, over the real tokens
-        only ([real tokens, width], each at its slot of the [sequences × tokens] layout
-        `valid` describes): the projections and norms see no padding, and only q, k and v
-        are laid out padded for the attention itself."""
-        if slots is not None:
-            return self._packed(x, valid, bias, slots)
+    def forward(self, x, valid, bias):
+        """Attention over [sequences, tokens, width]; padding zeroed by `valid`."""
         batch_size, tokens, width = x.shape
-        q, k, v = (
+        qkv = (
             self.qkv(x)
             .view(batch_size, tokens, 3, self.heads, self.head_dim)
             .permute(2, 0, 3, 1, 4)
-            .unbind(0)
         )
+        if (qkv.is_cuda and qkv.dtype == torch.bfloat16 and torch.is_autocast_enabled("cuda")
+                and not torch.is_grad_enabled()):
+            # RMSNorm under CUDA autocast reads contiguous FP32 rows. Convert
+            # and reorder Q and K together, leaving V in its projected layout.
+            q, k = qkv[:2].to(torch.float32, memory_format=torch.contiguous_format).unbind(0)
+            v = qkv[2]
+        else:
+            q, k, v = qkv.unbind(0)
         # Under autocast the norm may return float32; SDPA wants q, k and v alike.
         q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
         out = self._attend(q, k, v, bias, x.device.type)
         out = out.transpose(1, 2).reshape(batch_size, tokens, width)
         return self.output(out) * valid.unsqueeze(-1)
-
-    def _packed(self, x, valid, bias, slots):
-        sequences, tokens = valid.shape
-        width = x.shape[-1]
-        q, k, v = self.qkv(x).view(-1, 3, self.heads, self.head_dim).unbind(1)
-        q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
-        # A padded slot's q, k and v are zero, as the padded path's are (the norm of zero is
-        # zero): its key is masked by the bias, its query's output never read.
-        packed = torch.stack([q, k, v], 1).view(-1, 3 * width)
-        padded = packed.new_zeros((sequences * tokens, 3 * width)).index_copy(
-            0, slots, packed
-        )
-        q, k, v = (
-            padded.view(sequences, tokens, 3, self.heads, self.head_dim)
-            .permute(2, 0, 3, 1, 4)
-            .unbind(0)
-        )
-        out = self._attend(q, k, v, bias, x.device.type)
-        out = (
-            out.transpose(1, 2)
-            .reshape(sequences * tokens, width)
-            .index_select(0, slots)
-        )
-        return self.output(out)
 
     def _attend(self, q, k, v, bias, device_type):
         if isinstance(bias, FlexBias):

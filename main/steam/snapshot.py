@@ -5,6 +5,10 @@ rewards stay out."""
 
 import json
 
+from main.encoding.frames import (
+    CARD_PLAY_COUNTERS, COMBAT_COUNTERS, MISSING_PLAY_TYPES, RELIC_FLASH_COUNTERS,
+    TARGET_HIT_COUNTERS, mask_hidden_health,
+)
 from main.env.public_history import draw_relations, recorded_memory
 from main.env.protocol import ProtocolError
 
@@ -65,9 +69,15 @@ def card_fields(raw):
         "content_id": content_id(raw, "card"),
         "effect_coverage": "opaque",
         "rider_effect": None,
+        **{k: v for k, v in (raw.get("public_plays") or {}).items() if k in CARD_PLAY_COUNTERS},
     }
     for src, dst in {
         "current_cost": "cost",
+        "enchantment_status": "enchantment_status",
+        "modifiers": "modifiers",
+        "growth_scope": "growth_scope",
+        "replay_count": "replay_count",
+        "remaining_replays": "remaining_replays",
         "costs_x": "x_cost",
         "upgraded": "upgraded",
         "upgrade_level": "upgrade_level",
@@ -79,7 +89,7 @@ def card_fields(raw):
         "stars_x": "stars_x",
         "exhaust_on_next_play": "exhaust_on_next_play",
     }.items():
-        if src in raw:
+        if src in raw and (raw[src] is not None or src not in {"modifiers", "growth_scope", "replay_count", "remaining_replays", "enchantment_status"}):
             result[dst] = raw[src]
     # The engine's star cost is the current one; recordings also carry the printed one.
     for src in ("current_star_cost", "star_cost"):
@@ -144,7 +154,9 @@ class PublicSnapshot:
                 "capacity": player.get("max_potions"),
                 # Absent from recordings made before the mod exported it: unknown.
                 "free_travel": run.get("free_travel"),
+                **({"unlimited_travel": run["unlimited_travel"]} if "unlimited_travel" in run else {}),
                 "lost_hp_this_turn": fighting.get("lost_hp_this_turn"),
+                **{k: v for k, v in (fighting.get("public_counters") or {}).items() if k in COMBAT_COUNTERS},
             },
         )
         self.powers(player["creature"], "player")
@@ -163,9 +175,13 @@ class PublicSnapshot:
             if played:
                 self.pile(played, "play", ordered=True)
             for i, creature in enumerate(combat.get("enemies", [])):
-                self.creature(creature, "enemy", f"creature:{i + 1}")
+                self.creature(creature, "enemy", f"creature:{i + 1}", position=i)
             if player.get("osty"):
                 self.creature(player["osty"], "summon", "osty")
+            for card in played:
+                target_ref = self.refs.get(card.get("resolving_target"))
+                if target_ref is not None:
+                    self.relations.append({"source": self.refs[card["instance_id"]], "target": target_ref, "role": "target"})
             self.entities.append(
                 {"entity_type": "orb_slots", "capacity": pcs.get("orb_slots")}
             )
@@ -192,8 +208,16 @@ class PublicSnapshot:
                 "effect_coverage": "opaque",
                 "semantic_program": opaque(cid),
             }
+            if relic.get("status") in ("Normal", "Active", "Disabled"):
+                entity["relic_status"] = relic["status"]
+            if isinstance(relic.get("show_counter"), bool):
+                entity["counter_visible"] = relic["show_counter"]
             if relic.get("show_counter"):
                 entity["counter"] = relic.get("counter")
+            flashes = relic.get("public_flashes") or {}
+            entity.update({k: flashes[k] for k in RELIC_FLASH_COUNTERS if k in flashes})
+            needed = relic.get("missing_play_types") or {}
+            entity.update({k: needed[k] for k in MISSING_PLAY_TYPES if isinstance(needed.get(k), bool)})
             self.entities.append(entity)
         for slot in player.get("potions", []):
             potion = slot.get("potion")
@@ -232,6 +256,8 @@ class PublicSnapshot:
             }
             if bosses.get(ref):
                 entity["encounter"] = "ENCOUNTER." + bosses[ref]
+            if isinstance(node.get("quest_marker"), bool):
+                entity["quest_marker"] = node["quest_marker"]
             self.entities.append(entity)
             self.relations.extend(
                 {"source": ref, "target": self.map_ref(child), "role": "map_edge"}
@@ -268,21 +294,26 @@ class PublicSnapshot:
                     "content_id": content_id(power, "power"),
                     "owner_ref": ref,
                     "stacks": power.get("amount"),
+                    **({"counter": power.get("counter")} if power.get("show_counter") else {}),
+                    **({"remaining": power["remaining_free_plays"]} if power.get("remaining_free_plays") is not None else {}),
+                    **{k: v for k, v in (power.get("public_progress") or {}).items() if k in ("count", "remaining", "used", "facing", "saved_card")},
                     "stats": base_values(power),
                 }
             )
 
-    def creature(self, raw, kind, ref):
-        self.add(
-            raw,
-            kind,
-            ref,
-            {
-                "content_id": content_id(raw, "monster"),
-                "known": True,
-                **{k: raw.get(k) for k in ("hp", "max_hp", "block")},
-            },
-        )
+    def creature(self, raw, kind, ref, position=None):
+        entity = {
+            "content_id": content_id(raw, "monster"),
+            "known": True,
+            **{k: raw.get(k) for k in ("hp", "max_hp", "block")},
+            **{k: v for k, v in (raw.get("public_hits") or {}).items() if k in TARGET_HIT_COUNTERS},
+        }
+        if position is not None:
+            entity["position"] = position
+        if raw.get("hp_display"):
+            entity["hp_display"] = raw["hp_display"]
+        mask_hidden_health(entity)
+        self.add(raw, kind, ref, entity)
         self.powers(raw, ref)
         for intent in raw.get("intents") or []:
             visible = {
@@ -343,8 +374,10 @@ class PublicSnapshot:
         scope, context = legal["scope"], legal.get("context")
         if scope == "event_choice":
             self.entities.append(
-                {"entity_type": "event", "content_id": "EVENT." + context["event_id"]}
+                {"entity_type": "event", "ref": "current_event", "content_id": "EVENT." + context["event_id"],
+                 **({"page_key": context["page_key"]} if context.get("page_key") else {})}
             )
+            self.displayed(context, "current_event")
             for i, option in enumerate(context["options"]):
                 self.add(
                     option,
@@ -357,12 +390,18 @@ class PublicSnapshot:
                         "semantic_program": opaque(option["text_key"]),
                     },
                 )
+                if shown := option.get("shown_relic"):
+                    self.entities.append(dict(entity_type="relic", owner_ref=f"option:{i}", zone="reward",
+                                              content_id=shown["content_id"], stats=shown.get("stats", {})))
                 self.displayed(option, f"option:{i}")
         elif scope in {"rest_site", "treasure"}:
             for item in context:
                 i = item["index"]
                 if scope == "rest_site":
                     kind, cid = "rest_option", item["option_id"]
+                    for upgrade in item.get("upgrades") or ():
+                        ref = self.refs[upgrade["instance_id"]]
+                        next(e for e in self.entities if e.get("ref") == ref)["after_upgrade"] = upgrade["preview"]
                 else:
                     kind, cid = "relic", content_id(item["relic"], "relic")
                 ref = f"option:{i}"
@@ -372,6 +411,7 @@ class PublicSnapshot:
                     ref,
                     {
                         "content_id": cid,
+                        **({"heal": item["heal"]} if item.get("heal") is not None else {}),
                         # A rest option can be shown disabled; a relic in an open chest is its zone.
                         **({"enabled": item.get("enabled", True)} if scope == "rest_site" else {"zone": "treasure"}),
                         "effect_coverage": "opaque",
@@ -419,6 +459,7 @@ class PublicSnapshot:
                             "semantic_program": opaque(cid),
                         }
                     )
+                    self.relations.append({"source": reward, "target": ref, "role": "offers"})
                     self.keys[(scope, item["instance_id"], cid)] = ref
         elif scope == "shop":
             for i, item in enumerate(context):
@@ -450,12 +491,16 @@ class PublicSnapshot:
             self.pile(context, "selection", summary=False)
         elif scope == "card_reward":
             cards = context["cards"]
+            group = "reward:active"
+            self.entities.append(dict(ref=group, entity_type="reward", content_id="CardReward"))
             for i, ref in enumerate(self.offer(cards, "reward")):
+                self.relations.append(dict(source=group, target=ref, role="offers"))
                 self.keys[(scope, i)] = ref
             for i, option in enumerate(context["alternatives"], len(cards)):
                 cid = option.get("OptionId")
                 require(isinstance(cid, str), "Unknown reward alternative")
                 ref = f"alternative:{i}"
+                self.relations.append(dict(source=group, target=ref, role="offers"))
                 self.entities.append(
                     {
                         "entity_type": "reward_alternative",
@@ -578,6 +623,24 @@ class PublicSnapshot:
                 require(args["tool"] in {"Small", "Big"}, "Unknown crystal sphere tool")
                 result["source_ref"] = "tool:" + args["tool"]
                 result["target_refs"] = [self.keys[(scope, (args["x"], args["y"]))]]
+        if command == "play_card" and args.get("previews") is not None:
+            previews = []
+            for item in args["previews"]:
+                if item.get("value") is None:
+                    continue
+                preview = dict(item["value"], target_refs=[self.refs[item["target"]]])
+                if preview.get("hit_scope") == "if_hit":
+                    hits = preview.pop("hits", None)
+                    if hits is not None:
+                        result["hits"] = hits
+                previews.append(preview)
+            result["public_previews"] = previews
+        if command == "select_map_node" and any(e.get("content_id") == "RELIC.WINGED_BOOTS"
+                and type(e.get("counter")) is int and e["counter"] > 0 for e in self.entities):
+            origin = next((e["ref"] for e in self.entities if e.get("current") and e.get("entity_type") == "map_node"), None)
+            target_node = result["source_ref"]
+            result["travel_cost"] = int(bool(origin) and not any(edge["source"] == origin and edge["target"] == target_node
+                                       and edge["role"] == "map_edge" for edge in self.relations))
         target = args.get("target_instance_id")
         if target is not None:
             require(target in self.refs, "Candidate refers to an unobserved target")

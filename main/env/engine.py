@@ -189,6 +189,17 @@ class CliEngine:
             raise ProtocolError("reseed: " + str(reply.get("message") or reply))
         return reply
 
+    def stderr_tail(self, max_bytes=16384):
+        """Return bounded native diagnostics before the temporary file closes."""
+        try:
+            fd = self.stderr.fileno()
+            size = os.fstat(fd).st_size
+            return os.pread(fd, max_bytes, max(0, size - max_bytes)).decode(
+                "utf-8", errors="replace"
+            )
+        except (OSError, ValueError):
+            return ""
+
     def close(self):
         if self.closed:
             return

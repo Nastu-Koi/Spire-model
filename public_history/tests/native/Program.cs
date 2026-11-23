@@ -9,7 +9,8 @@ using System.Text.Json.Serialization;
 var root = Path.GetFullPath(args[0]);
 var config = JsonDocument.Parse(File.ReadAllText(args[1])).RootElement;
 var steamPath = Path.GetFullPath(args[2]);
-var dirs = new[] { Path.GetDirectoryName(config.GetProperty("worker_dll").GetString())!,
+var dirs = new[] { Path.Combine(root, "sts2-cli/src/Sts2Headless/bin/Debug/net9.0"),
+    Path.GetDirectoryName(config.GetProperty("worker_dll").GetString())!,
     Path.Combine(root, "sts2-cli/lib"), Path.GetDirectoryName(config.GetProperty("solver_dll").GetString())! }
     .Concat(config.GetProperty("dependency_dirs").EnumerateArray().Select(x => x.GetString()!));
 AssemblyLoadContext.Default.Resolving += (ctx, name) => {
@@ -72,20 +73,41 @@ void Verify(JsonElement frame, bool checkOdds = true) {
     var cards = (IDictionary)Get(snapshot, "Cards")!;
     var creatures = (IDictionary)Get(snapshot, "Creatures")!;
     string? Reference(object obj) => (cards.Contains(obj) ? cards[obj] : creatures.Contains(obj) ? creatures[obj] : null) as string;
-    var fromSteam = Element(historyType.GetMethod("Capture")!.Invoke(null, [Run(), (Func<object, string?>)Reference]));
-    var fromEngine = frame.GetProperty("public").GetProperty("memory");
-    Check(fromSteam.GetRawText() == fromEngine.GetRawText(), "independent Steam/headless histories diverged");
     var player = Items(Get(Run(), "Players")).First();
+    var counts = steam.GetType("Spire.PublicHistory.PublicCombatCounters")!.GetMethod("Read")!.Invoke(null, [player]);
+    var fromSteam = Element(historyType.GetMethod("Capture")!.Invoke(null, [Run(), (Func<object, string?>)Reference, counts]));
+    var fromEngine = frame.GetProperty("public").GetProperty("memory");
+    if (fromSteam.GetRawText() != fromEngine.GetRawText()) {
+        var a = fromSteam.EnumerateArray().Select(e => e.GetRawText()).ToHashSet();
+        var b = fromEngine.EnumerateArray().Select(e => e.GetRawText()).ToHashSet();
+        throw new Exception($"history divergence at frame {frames}: Steam-only {string.Join(" ", a.Except(b))}, headless-only {string.Join(" ", b.Except(a))}");
+    }
+    int previousDraw = -1;
     foreach (var item in fromEngine.EnumerateArray()) {
         string kind = item.GetProperty("entity_type").GetString()!;
         if (kind == "known_draw_position") {
             string owner = item.GetProperty("owner_ref").GetString()!;
             var card = cards.Keys.Cast<object>().Single(c => Equals(cards[c], owner));
             var draw = Items(Get(Get(Get(player, "PlayerCombatState")!, "DrawPile")!, "Cards")).ToArray();
-            Check(ReferenceEquals(draw[item.GetProperty("position").GetInt32()], card), "published draw position disagrees with native pile");
+            int position = Array.IndexOf(draw, card);
+            Check(item.GetProperty("min_position").GetInt32() <= position && position <= item.GetProperty("max_position").GetInt32()
+                && position > previousDraw, "published draw bounds or order disagree with native pile");
+            if (item.TryGetProperty("position", out var exact))
+                Check(position == exact.GetInt32(), "exact position disagrees with native pile");
+            previousDraw = position;
             positions++;
         }
         if (kind == "previous_intent" && item.TryGetProperty("intent", out _)) previousIntents++;
+        if (kind == "previous_intent" && item.TryGetProperty("intent", out _) && item.TryGetProperty("intent_history", out var turns)) {
+            var owner = item.GetProperty("owner_ref").GetString();
+            var last = turns.EnumerateArray().Last().GetString()!.Split('>').Last();
+            var visible = fromEngine.EnumerateArray().Where(row =>
+                row.GetProperty("entity_type").GetString() == "previous_intent"
+                && row.GetProperty("owner_ref").GetString() == owner && row.TryGetProperty("intent", out _))
+                .Select(row => row.GetProperty("intent").GetString() +
+                    (row.TryGetProperty("hits", out var hits) ? $":{hits}" : ""));
+            Check(string.Join(",", visible) == last, "intent history differs from the last performed public display");
+        }
         if (checkOdds && kind == "history_probability" && item.GetProperty("content_id").GetString() == "potion_drop") {
             string scope = item.GetProperty("scope").GetString()!;
             var native = Convert.ToSingle(Get(Get(Get(player, "PlayerOdds")!, "PotionReward")!, "CurrentValue"));
@@ -153,7 +175,6 @@ for (int i = 0; controlled.GetProperty("public").GetProperty("phase").GetString(
 string[] deck = ["HEADBUTT", "DEFEND_IRONCLAD", "STRIKE_IRONCLAD", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD",
     "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD", "BASH"];
 Send(new { cmd = "set_player", hp = 500, max_hp = 500, relics = Array.Empty<string>(), potions = Array.Empty<string>(), deck });
-Send(new { cmd = "set_draw_order", cards = deck });
 Send(new { cmd = "enter_room", type = "combat", encounter = "SHRINKER_BEETLE_WEAK" });
 controlled = Settle(Send(new { cmd = "advance_to_boundary" }));
 foreach (var type in new[] { historyType, engine.GetType("Spire.PublicHistory.NativeHistory")! }) {
@@ -179,16 +200,95 @@ JsonElement CardCandidate(JsonElement f, string verb, string content) {
 Verify(controlled);
 controlled = Execute(controlled, CardCandidate(controlled, "PLAY_CARD", "CARD.DEFEND_IRONCLAD"));
 controlled = Execute(controlled, CardCandidate(controlled, "PLAY_CARD", "CARD.STRIKE_IRONCLAD"));
-controlled = Execute(controlled, CardCandidate(controlled, "PLAY_CARD", "CARD.HEADBUTT"));
+var headbutt = CardCandidate(controlled, "PLAY_CARD", "CARD.HEADBUTT");
+var preview = headbutt.GetProperty("public_previews")[0];
+Check(preview.GetProperty("hits").GetInt32() == 1 && preview.GetProperty("damage").GetInt32() > 0 &&
+    preview.GetProperty("target_refs")[0].GetString() == headbutt.GetProperty("target_refs")[0].GetString(),
+    "Headbutt must preview its chosen enemy");
+controlled = Execute(controlled, headbutt);
+var inPlay = controlled.GetProperty("public").GetProperty("entities").EnumerateArray().Single(e =>
+    e.TryGetProperty("zone", out var zone) && zone.GetString() == "play" && e.GetProperty("entity_type").GetString() == "card");
+Check(inPlay.GetProperty("remaining_replays").GetInt32() == 0 && controlled.GetProperty("public").GetProperty("relations")
+    .EnumerateArray().Any(e => e.GetProperty("source").GetString() == inPlay.GetProperty("ref").GetString() &&
+    e.GetProperty("role").GetString() == "target"), "selection lost resolving card, target or remaining replays");
 controlled = Execute(controlled, CardCandidate(controlled, "SELECT_ONE", "CARD.DEFEND_IRONCLAD"));
 controlled = Execute(controlled, controlled.GetProperty("legal").GetProperty("candidates").EnumerateArray().Single(c => c.GetProperty("verb").GetString() == "FINISH_SELECTION"));
 Verify(controlled);
 Check(controlled.GetProperty("public").GetProperty("memory").EnumerateArray().Any(m =>
-    m.GetProperty("entity_type").GetString() == "known_draw_position" && m.GetProperty("position").GetInt32() == 0), "Headbutt did not expose its public top placement");
+    m.GetProperty("entity_type").GetString() == "known_draw_position" && m.TryGetProperty("position", out var exact) && exact.GetInt32() == 0), "Headbutt did not expose its public top placement");
+// Insert a visible discarded card at a random position via the real card command.
+var hero = Items(Get(Run(), "Players")).First();
+var pcs = Get(hero, "PlayerCombatState")!;
+var discard = Get(pcs, "DiscardPile")!;
+var inserted = Items(Get(discard, "Cards")).First();
+var cardType = game.GetType("MegaCrit.Sts2.Core.Models.CardModel")!;
+var array = Array.CreateInstance(cardType, 1);
+array.SetValue(inserted, 0);
+var add = game.GetType("MegaCrit.Sts2.Core.Commands.CardPileCmd")!.GetMethods(flags)
+    .Single(m => m.Name == "Add" && m.GetParameters().Length == 6 && m.GetParameters()[1].ParameterType.Name == "CardPile"
+        && m.GetParameters()[0].ParameterType.IsGenericType);
+var random = Enum.Parse(add.GetParameters()[2].ParameterType, "Random");
+((Task)add.Invoke(null, [array, Get(pcs, "DrawPile"), random, null, true, false])!).GetAwaiter().GetResult();
+sim.GetType().GetMethod("InvalidateDecisionProtocol", flags)!.Invoke(sim, null);
+controlled = Settle(Send(new { cmd = "advance_to_boundary" }));
+Verify(controlled);
+var shifted = controlled.GetProperty("public").GetProperty("memory").EnumerateArray()
+    .Single(m => m.GetProperty("entity_type").GetString() == "known_draw_position");
+Check(shifted.GetProperty("min_position").GetInt32() == 0 && shifted.GetProperty("max_position").GetInt32() == 1
+    && !shifted.TryGetProperty("position", out _), "random insertion lost the old top range or revealed the new position");
 controlled = Execute(controlled, controlled.GetProperty("legal").GetProperty("candidates").EnumerateArray().Single(c => c.GetProperty("verb").GetString() == "END_TURN"));
 Verify(controlled);
 Check(!controlled.GetProperty("public").GetProperty("memory").EnumerateArray().Any(m => m.GetProperty("entity_type").GetString() == "known_draw_position"), "draw/shuffle retained a stale known position");
 Check(positions > 0 && previousIntents > 0, $"native coverage missing: positions={positions}, previous={previousIntents}");
+var nightmare = Start("Silent", "history-nightmare", training: false);
+while (nightmare.GetProperty("public").GetProperty("phase").GetString() != "map")
+    nightmare = Execute(nightmare, nightmare.GetProperty("legal").GetProperty("candidates")[0]);
+string[] dreamDeck = ["NIGHTMARE", "THE_SCYTHE", "ICE_LANCE", "SPITE", "RAMPAGE"];
+Send(new { cmd = "set_player", hp = 500, max_hp = 500, relics = Array.Empty<string>(), potions = Array.Empty<string>(), deck = dreamDeck });
+Send(new { cmd = "enter_room", type = "combat", encounter = "SHRINKER_BEETLE_WEAK" });
+nightmare = Settle(Send(new { cmd = "advance_to_boundary" }));
+foreach (var attack in new[] { "CARD.ICE_LANCE", "CARD.SPITE" }) {
+    var attackPreview = CardCandidate(nightmare, "PLAY_CARD", attack).GetProperty("public_previews")[0];
+    Check(attackPreview.GetProperty("hits").GetInt32() == 1, $"{attack} unconditionally used its secondary-effect repeat count");
+}
+Check(nightmare.GetProperty("public").GetProperty("entities").EnumerateArray().Any(e =>
+    e.TryGetProperty("content_id", out var id) && id.GetString() == "CARD.RAMPAGE" && e.GetProperty("growth_scope").GetString() == "combat"),
+    "Rampage's intrinsic growth was not scoped to combat");
+nightmare = Execute(nightmare, CardCandidate(nightmare, "PLAY_CARD", "CARD.NIGHTMARE"));
+nightmare = Execute(nightmare, CardCandidate(nightmare, "SELECT_ONE", "CARD.THE_SCYTHE"));
+nightmare = Execute(nightmare, nightmare.GetProperty("legal").GetProperty("candidates").EnumerateArray().Single(c => c.GetProperty("verb").GetString() == "FINISH_SELECTION"));
+var power = nightmare.GetProperty("public").GetProperty("entities").EnumerateArray().Single(e =>
+    e.TryGetProperty("content_id", out var id) && id.GetString() == "POWER.NIGHTMARE_POWER");
+var dreamHero = Items(Get(Run(), "Players")).First();
+var nativePower = Items(Get(Get(dreamHero, "Creature")!, "Powers")).Single(p => p.GetType().Name == "NightmarePower");
+var steamSaved = Element(historyType.GetMethod("PowerProgress")!.Invoke(null, [nativePower])).GetProperty("saved_card");
+Check(steamSaved.GetRawText() == power.GetProperty("saved_card").GetRawText(), "Steam and headless captured different Nightmare clones");
+var savedCard = power.GetProperty("saved_card")[0];
+Check(savedCard.GetProperty("content_id").GetString() == "CARD.THE_SCYTHE" &&
+    savedCard.GetProperty("stats").GetProperty("Damage").GetInt32() == 13 &&
+    savedCard.GetProperty("growth_scope").GetString() == "combat", "Nightmare lost the chosen snapshot");
+nightmare = Execute(nightmare, nightmare.GetProperty("legal").GetProperty("candidates").EnumerateArray().Single(c => c.GetProperty("verb").GetString() == "END_TURN"));
+var scythes = nightmare.GetProperty("public").GetProperty("entities").EnumerateArray().Where(e =>
+    e.TryGetProperty("content_id", out var id) && id.GetString() == "CARD.THE_SCYTHE").ToArray();
+Check(scythes.Count(e => e.GetProperty("zone").GetString() == "hand" && e.GetProperty("growth_scope").GetString() == "combat") == 3 &&
+    scythes.Count(e => e.GetProperty("zone").GetString() == "hand" && e.GetProperty("growth_scope").GetString() == "run") == 1,
+    "newly created hand copies were conflated with the original");
+// The original and a generated card now have identical faces. Moving both to
+// unknown positions must erase our ability to attribute permanent growth.
+var dreamPcs = Get(dreamHero, "PlayerCombatState")!;
+var handScythes = Items(Get(Get(dreamPcs, "Hand")!, "Cards")).Where(c => c.GetType().Name == "TheScythe").ToArray();
+var steamGrowth = historyType.GetMethod("GrowthScope")!;
+var sourcePair = new[] { handScythes.First(c => Equals(steamGrowth.Invoke(null, [c]), "run")),
+    handScythes.First(c => Equals(steamGrowth.Invoke(null, [c]), "combat")) };
+var mixed = Array.CreateInstance(cardType, 2);
+Array.Copy(sourcePair, mixed, 2);
+((Task)add.Invoke(null, [mixed, Get(dreamPcs, "DrawPile"), random, null, true, false])!).GetAwaiter().GetResult();
+sim.GetType().GetMethod("InvalidateDecisionProtocol", flags)!.Invoke(sim, null);
+nightmare = Settle(Send(new { cmd = "advance_to_boundary" }));
+var indistinguishable = nightmare.GetProperty("public").GetProperty("entities").EnumerateArray().Where(e =>
+    e.TryGetProperty("content_id", out var id) && id.GetString() == "CARD.THE_SCYTHE" && e.GetProperty("zone").GetString() == "draw_pile");
+Check(indistinguishable.Count(e => e.GetProperty("growth_scope").GetString() == "unknown") == 2 &&
+    sourcePair.All(c => Equals(steamGrowth.Invoke(null, [c]), "unknown")), "a hidden original and generated copy remained identifiable");
 var fresh = Start("Ironclad", "history-load");
 var path = Path.Combine(Path.GetTempPath(), "public-history-test-" + Guid.NewGuid().ToString("N") + ".save");
 try {

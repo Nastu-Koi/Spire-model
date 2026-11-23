@@ -14,17 +14,17 @@ from main.encoding.fields import field_tensors, row_digest
 from main.encoding.vocabulary import REFERENCE_ROLES
 
 
-def _move(value, device):
+def _move(value, device, *, pin_host=True):
     if isinstance(value, torch.Tensor):
-        if value.device.type == "cpu" and torch.device(device).type == "cuda" and not value.is_pinned():
+        if pin_host and value.device.type == "cpu" and torch.device(device).type == "cuda" and not value.is_pinned():
             # A copy from pageable memory makes the host wait for everything queued on the
             # stream; one from pinned memory is queued behind it.
             value = value.pin_memory()
         return value.to(device, non_blocking=True)
     if isinstance(value, list):
-        return [_move(item, device) for item in value]
+        return [_move(item, device, pin_host=pin_host) for item in value]
     if isinstance(value, Packed):
-        return value.to(device)
+        return value.to(device, pin_host=pin_host)
     return value
 
 
@@ -40,8 +40,11 @@ def given(values, device, dtype=torch.float32):
 
 
 class Packed:
-    def to(self, device):
-        return type(self)(**{f.name: _move(getattr(self, f.name), device) for f in fields(self)})
+    def to(self, device, *, pin_host=True):
+        return type(self)(**{
+            f.name: _move(getattr(self, f.name), device, pin_host=pin_host)
+            for f in fields(self)
+        })
 
 
 @dataclass
@@ -90,6 +93,14 @@ class Rows:
 
 
 @dataclass
+class ProgramBucket:
+    """CPU slots of same-length programs awaiting the sampling table lookup."""
+
+    length: int
+    slots: np.ndarray
+
+
+@dataclass
 class ProgramGroup(Packed):
     """Local programs padded to one length. The fields are those of the real nodes
     only: `nodes` says where each stands among the padded `programs * length` rows,
@@ -105,6 +116,12 @@ class ProgramGroup(Packed):
     binding_roles: torch.Tensor  # field-name index of the binding role
     slots: torch.Tensor  # [programs] row in the batch's program table
     nodes: torch.Tensor  # [nodes] row of each node in the padded [programs * length] layout
+    # (local row, program-table slot) for the route memories read by v7.
+    route_programs: tuple[tuple[int, int], ...] = ()
+
+
+def route_program_rows(slots, wanted, offset=0):
+    return tuple((offset + row, int(slot)) for row, slot in enumerate(slots) if slot in wanted)
 
 
 @dataclass
@@ -115,18 +132,23 @@ class Batch(Packed):
     reference_targets: torch.Tensor
     reference_sources: torch.Tensor
     reference_roles: torch.Tensor
-    programs: list[ProgramGroup]
+    programs: list[ProgramGroup | ProgramBucket]
     program_count: int
     token_programs: torch.Tensor  # [tokens] program row of each token
     relations: torch.Tensor  # [edges, 4]: observation, query token, key token, relation
     actions: torch.Tensor  # [observations, max actions] token index, 0 where padded
     unregistered: list[str]  # names met here which the vocabulary never registered
+    # CPU decisions retain the effect and resolved bindings used to assign each slot.
+    # Training batches do not carry these Python objects into loader workers' output.
+    rule_items: tuple | None = dataclass_field(default=None, kw_only=True)
     # Where `tokens` holds each distinct row once (`collate(distinct=True)`): the row of
     # every token. None: one row per token.
     token_index: torch.Tensor | None = dataclass_field(default=None, kw_only=True)
     # `lengths` on the host (numpy), for what lays out a pass before the device has it;
     # None where nobody kept them.
     host_lengths: object = dataclass_field(default=None, kw_only=True)
+    # Host (summary counts, program rows), in the order of the original tokens.
+    host_rules: tuple | None = dataclass_field(default=None, kw_only=True)
 
 
 @dataclass
@@ -171,12 +193,37 @@ def program_items(observations):
                 items.append((effect, bindings))
             token_programs.append(index[key])
         offset += len(obs.tokens)
-    return items, token_programs
+    return tuple(items), token_programs
 
 
-def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=False):
-    """The batch of `observations`. Without `tensors`, the token and program fields are
-    `Rows`, left for `main.play.wire.pack` to make tensors of what it sends.
+def program_group(length, slots, items, vocabulary, *, wanted_routes=(), field_width=None):
+    """Materialize only the specified slots, numbered locally in their original order."""
+    rows, lengths, edges, nodes = [], [], [], []
+    binding_targets, binding_sources, binding_roles = [], [], []
+    for row, slot in enumerate(slots):
+        effect, bindings = items[slot]
+        rows.extend(effect.nodes)
+        nodes.extend(row * length + node for node in range(len(effect.nodes)))
+        lengths.append(len(effect.nodes))
+        table = effect.edge_table(vocabulary)
+        if len(table):
+            edges.append(F.pad(table, (1, 0), value=row))
+        for node, source, role in bindings:
+            binding_targets.append(row * length + node)
+            binding_sources.append(source)
+            binding_roles.append(vocabulary.fields.encode("binding." + role))
+    return ProgramGroup(
+        Fields(*field_tensors(rows, vocabulary, width=field_width)),
+        length, _long(lengths), torch.cat(edges) if edges else _long([], 4),
+        _long(binding_targets), _long(binding_sources), _long(binding_roles),
+        torch.as_tensor(slots, dtype=torch.long), _long(nodes),
+        route_program_rows(slots, wanted_routes) if wanted_routes else (),
+    )
+
+
+def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=False, keep_rule_items=False):
+    """The batch of `observations`. Without `tensors`, token rows and program buckets await
+    the send-side cache lookup. Only new table entries need tensors.
 
     With `distinct`, `tokens` holds each distinct field row once, by content
     (`row_digest`), and `token_index` the row of every token: the entities of a
@@ -196,12 +243,25 @@ def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=Fal
     for index, (obs, offset) in enumerate(zip(observations, offsets)):
         for query, key, role in obs.edges:
             relations.append((index, query, key, relation(role)))
-            if role in REFERENCE_ROLES:
+            if role in REFERENCE_ROLES or (vocabulary.single_stack and role == "route_summary"):
                 targets.append(offset + query)
                 sources.append(offset + key)
                 roles.append(field("reference." + role))
 
+    # The v7 encoder sums each owner's references in this stable order. The
+    # wire concatenates whole observations and preserves the target ordering.
+    if vocabulary.single_stack and targets:
+        references = sorted(zip(targets, sources, roles), key=lambda entry: entry[0])
+        targets, sources, roles = zip(*references)
+
     items, token_programs = program_items(observations)
+    host_rules, wanted_routes = None, set()
+    if vocabulary.single_stack:
+        route_slots = np.fromiter((next((int(f.number[0]) for f in row if f.name == "route_slot"), 0)
+                                   for row in token_rows), dtype=np.int64)
+        programs = np.asarray(token_programs, dtype=np.int64)
+        host_rules = route_slots, programs
+        wanted_routes = set(programs[route_slots != 0])
 
     # Programs of similar size share a group, so a long map program does not
     # pad every single-node program to its length.
@@ -210,33 +270,10 @@ def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=Fal
         by_length.setdefault(1 << (len(effect.nodes) - 1).bit_length(), []).append(slot)
     groups = []
     for length, slots in sorted(by_length.items()):
-        rows, lengths, edges, nodes = [], [], [], []
-        binding_targets, binding_sources, binding_roles = [], [], []
-        for row, slot in enumerate(slots):
-            effect, bindings = items[slot]
-            rows.extend(effect.nodes)
-            nodes.extend(row * length + node for node in range(len(effect.nodes)))
-            lengths.append(len(effect.nodes))
-            table = effect.edge_table(vocabulary)
-            if len(table):
-                edges.append(F.pad(table, (1, 0), value=row))
-            for node, source, role in bindings:
-                binding_targets.append(row * length + node)
-                binding_sources.append(source)
-                binding_roles.append(field("binding." + role))
-        groups.append(
-            ProgramGroup(
-                tabled(rows),
-                length,
-                _long(lengths),
-                torch.cat(edges) if edges else _long([], 4),
-                _long(binding_targets),
-                _long(binding_sources),
-                _long(binding_roles),
-                _long(slots),
-                _long(nodes),
-            )
-        )
+        if tensors:
+            groups.append(program_group(length, slots, items, vocabulary, wanted_routes=wanted_routes))
+        else:
+            groups.append(ProgramBucket(length, np.asarray(slots, dtype=np.int64)))
 
     width = max(len(obs.action_indices) for obs in observations)
     actions = [
@@ -266,6 +303,8 @@ def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=Fal
         _long(relations, 4),
         _long(actions, width),
         sorted(set(vocabulary.unregistered()) - before),
+        rule_items=items if keep_rule_items or not tensors else None,
         token_index=token_index,
         host_lengths=np.array([len(obs.tokens) for obs in observations], dtype=np.int64),
+        host_rules=host_rules,
     )

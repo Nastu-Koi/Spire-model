@@ -1,9 +1,11 @@
 """Actor distributions and teacher labels remain independent across encodings."""
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
+import pytest
 import torch
-from main.learn.distillation import LabeledPolicy
-from main.network.policy import prepare_replay
+from main.learn.distillation import LabeledPolicy, StudentBatches
+from main.network.policy import Choice, SessionPolicy, prepare_replay
 from main.distill import terms, sample_round
 from main.tests.journeys import Journey, learner
 from main.data.shards import RunShards
@@ -22,6 +24,112 @@ class Teachers:
         return {
             candidate["candidate_ref"]: float(logs[i]) for i, candidate in enumerate(c)
         }
+
+
+@pytest.mark.parametrize("cleaned_frames", [False, True])
+def test_student_batch_preserves_each_request_temperature_and_candidate_order(cleaned_frames):
+    from main.encoding.frames import clean_frame
+
+    student = learner()
+    student.model.eval()
+    frame = Journey().reset("Defect", "batch", 9)
+    if cleaned_frames:
+        frame = clean_frame(frame)
+    reversed_frame = copy.deepcopy(frame)
+    reversed_frame["legal"]["candidates"].reverse()
+    jobs = [(frame, 0.3), (reversed_frame, 0.7)]
+    with torch.inference_mode():
+        expected = [
+            SessionPolicy(student.model, student.vocabulary)
+            .choose(f, sample=True, temperature=t)
+            .log_probs
+            for f, t in jobs
+        ]
+    with (
+        StudentBatches(student.model, student.vocabulary, cleaned_frames=cleaned_frames) as broker,
+        ThreadPoolExecutor(2) as pool,
+    ):
+        pending = [
+            pool.submit(broker.choose, f, sample=True, temperature=t) for f, t in jobs
+        ]
+        for (frame, _), future, logs in zip(jobs, pending, expected, strict=True):
+            result = future.result()
+            refs = [
+                candidate["candidate_ref"] for candidate in frame["legal"]["candidates"]
+            ]
+            torch.testing.assert_close(
+                torch.tensor(result.log_probs), torch.tensor(logs)
+            )
+            assert result.log_prob == result.log_probs[refs.index(result.candidate_ref)]
+
+
+def test_student_rebuilds_partial_tables_after_failed_unpack(monkeypatch):
+    from main.play import wire
+
+    student = learner()
+    student.model.eval()
+    frame = Journey().reset("Defect", "recover-student", 9)
+    choose = dict(sample=True, temperature=1.0)
+    with torch.inference_mode():
+        expected = SessionPolicy(student.model, student.vocabulary).choose(frame, **choose)
+    with StudentBatches(student.model, student.vocabulary) as broker:
+        def fail_unpack(*args):
+            raise ValueError("incomplete input")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(wire, "unpack", fail_unpack)
+            with pytest.raises(ValueError, match="incomplete input"):
+                broker.choose(frame, **choose)
+        assert broker.sent is broker.tables is None
+        for _ in range(2):
+            result = broker.choose(frame, **choose)
+            torch.testing.assert_close(torch.tensor(result.log_probs), torch.tensor(expected.log_probs))
+        assert broker.tables is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(wire, "PROGRAM_ROWS", 0)
+            result = broker.choose(frame, **choose)
+            torch.testing.assert_close(torch.tensor(result.log_probs), torch.tensor(expected.log_probs))
+    assert broker.sent is broker.tables is None
+
+
+def test_overlap_submits_teacher_before_student_but_waits_for_labels():
+    student = learner()
+    frame = Journey().reset("Defect", "overlap", 9)
+    refs = [candidate["candidate_ref"] for candidate in frame["legal"]["candidates"]]
+    events = []
+
+    class Teacher:
+        def defer(self, character, received, *, fight):
+            assert (character, fight, received) == ("Defect", True, frame)
+            events.append("submit")
+
+            def wait():
+                events.append("wait")
+                return dict(zip(reversed(refs), reversed(range(len(refs)))))
+
+            return wait
+
+    class Student:
+        def choose(self, received, *, sample, temperature):
+            assert received is frame and sample and temperature == 0.7
+            events.append("choose")
+            return Choice(refs[-1], log_probs=[-2.0] * len(refs))
+
+    policy = LabeledPolicy(
+        student.model,
+        student.vocabulary,
+        Teacher(),
+        "Defect",
+        student=True,
+        student_batches=Student(),
+        overlap_teacher=True,
+    )
+    policy.set_fight(True)
+    result = policy.choose(frame, sample=True, temperature=0.7)
+    assert events == ["submit", "choose", "wait"]
+    assert result.candidate_ref == refs[-1]
+    assert result.log_probs == [-2.0] * len(refs)
+    assert result.teacher_log_probs == list(range(len(refs)))
 
 
 def test_student_actions_and_labels_are_independent(tmp_path):
@@ -75,6 +183,75 @@ def test_value_held_skips_teacher_labels(tmp_path):
             assert step.get("teacher_log_probs") is None
 
 
+def test_teacher_only_wave_executes_even_and_odd_seeds_with_teacher(tmp_path):
+    model = learner()
+    teachers = Teachers()
+    seeds = {"Defect": ["teacher-a", "teacher-b"]}
+    arguments = dict(engine_factory=Journey, workers=1)
+    summary = sample_round(model, teachers, seeds, tmp_path, 2, source_only=True, **arguments)
+    assert summary["identity"]["source_only"] is True
+    assert summary["run"]["written"] == 2
+    assert summary["student_value"]["written"] == 0
+    shards = RunShards(tmp_path / "run")
+    runs = list(shards.runs([n for window in shards.window_names() for n in window]))
+    assert {run["behavior"] for run in runs} == {"source"}
+    assert {run["seed"] for run in runs} == set(seeds["Defect"])
+    assert sample_round(model, teachers, seeds, tmp_path, 2, source_only=True, **arguments) == summary
+    with pytest.raises(ValueError, match="Cached distillation data"):
+        sample_round(model, teachers, seeds, tmp_path, 2, **arguments)
+
+
+def test_source_wave_resume_samples_only_missing_games(tmp_path):
+    student = learner()
+    teachers = Teachers()
+    seeds = {"Defect": ["finished", "pending"]}
+    started = 0
+
+    def interrupt():
+        nonlocal started
+        started += 1
+        if started == 2:
+            raise RuntimeError("interrupted second game")
+        return Journey()
+
+    with pytest.raises(RuntimeError, match="interrupted second game"):
+        sample_round(student, teachers, seeds, tmp_path, 1, engine_factory=interrupt)
+    started = 0
+    summary = sample_round(
+        student, teachers, seeds, tmp_path, 1, engine_factory=interrupt
+    )
+    assert started == 1
+    assert summary["run"]["written"] == 2 and summary["run"]["resumed"] == 1
+
+
+def test_failed_game_is_skipped_and_mixed_wave_recovers(tmp_path):
+    student = learner()
+    teachers = Teachers()
+    seeds = {"Defect": ["broken", "student", "source"]}
+    launched = 0
+
+    def engine():
+        nonlocal launched
+        launched += 1
+        if launched == 1:
+            raise OSError("engine exited")
+        return Journey()
+
+    summary = sample_round(student, teachers, seeds, tmp_path, 2, engine_factory=engine)
+    assert launched == 3
+    assert summary["run"]["failed"] == {"engine_start: engine exited": 1}
+    assert summary["run"]["written"] == 2
+    assert summary["student_value"]["written"] == 1
+
+    (tmp_path / "summary.json").unlink()
+    (tmp_path / "student-value").rename(tmp_path / "old-student-value")
+    resumed = sample_round(student, teachers, seeds, tmp_path, 2, engine_factory=engine)
+    assert launched == 3
+    assert resumed["run"]["resumed"] == 2
+    assert resumed["student_value"]["written"] == 1
+    assert resumed["run"]["failed"] == summary["run"]["failed"]
+
+
 def test_kd_uses_teacher_target_not_behavior_temperature():
     student = learner()
     engine = Journey()
@@ -89,9 +266,11 @@ def test_kd_uses_teacher_target_not_behavior_temperature():
         teacher_log_probs=target.tolist(),
     )
     prepared = prepare_replay(student.vocabulary, [[step]])
+    step["log_probs"] = [-70.0] * n
+    alternative = prepare_replay(student.vocabulary, [[step]])
     logits = torch.zeros_like(prepared.reference)
-    a = terms(logits, prepared, torch.tensor([0.3]))[0]
-    b = terms(logits, prepared, torch.tensor([0.7]))[0]
+    a = terms(logits, prepared)[0]
+    b = terms(logits, alternative)[0]
     torch.testing.assert_close(a, b)
     assert a.item() > 0
 
@@ -198,6 +377,8 @@ def test_teacher_microbatcher_preserves_request_candidate_order():
 
     source = FrozenTeacher.__new__(FrozenTeacher)
     source.timeout = 2
+    source._profile = [0, 0, 0.0, 0.0, 0.0]
+    source.batch_wait = 0.002
     source.requests = queue.Queue()
     calls = []
 
@@ -215,3 +396,5 @@ def test_teacher_microbatcher_preserves_request_candidate_order():
     thread.join(3)
     assert results == [[{"frame": i}] for i in range(8)]
     assert sum(calls) == 8 and max(calls) > 1
+    assert source.profile()[:2] == (len(calls), 8)
+    assert all(duration >= 0 for duration in source.profile()[2:])

@@ -45,7 +45,26 @@ public partial class RunSimulator
             {
                 if (!card.CanPlayTargeting(target)) continue;
                 string? targetRef = target == null ? null : snapshot.Creatures[target];
-                bindings.Add(new(Candidate("PLAY_CARD", $"play:{source}:{targetRef ?? "none"}", source, targetRef),
+                var candidate = Candidate("PLAY_CARD", $"play:{source}:{targetRef ?? "none"}", source, targetRef);
+                if (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack)
+                {
+                    var previews = new List<Dictionary<string, object?>>();
+                    foreach (var (enemy, enemyRef) in snapshot.Creatures)
+                    {
+                        if (enemy.Side == player.Creature.Side || (target != null && target != enemy)) continue;
+                        if (target == null && card.TargetType is not (MegaCrit.Sts2.Core.Entities.Cards.TargetType.AllEnemies
+                                or MegaCrit.Sts2.Core.Entities.Cards.TargetType.RandomEnemy)) continue;
+                        if (Spire.PublicHistory.NativeHistory.AttackPreview(card, enemy) is not { } preview) continue;
+                        // Random attacks roll this many hits across all eligible enemies.
+                        if (card.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.RandomEnemy &&
+                            preview.Remove("hits", out var randomHits) && randomHits != null)
+                            candidate["hits"] = randomHits;
+                        preview["target_refs"] = new[] { enemyRef };
+                        previews.Add(preview);
+                    }
+                    candidate["public_previews"] = previews;
+                }
+                bindings.Add(new(candidate,
                     () => CanActInCombat() && player.PlayerCombatState.Hand.Cards.Contains(card)
                         && card.CanPlayTargeting(target),
                     () => RunManager.Instance.ActionQueueSet.EnqueueWithoutSynchronizing(new PlayCardAction(card, target))));
@@ -135,7 +154,10 @@ public partial class RunSimulator
         foreach (var point in ProtocolTravelablePoints())
         {
             var reference = snapshot.Map[point.coord];
-            bindings.Add(new(Candidate("MOVE_TO_NODE", "move:" + reference, reference),
+            var movement = Candidate("MOVE_TO_NODE", "move:" + reference, reference);
+            if (_runState!.Players[0].Relics.Any(r => r is MegaCrit.Sts2.Core.Models.Relics.WingedBoots { IsUsedUp: false }))
+                movement["travel_cost"] = _runState.CurrentMapPoint is { } origin && !origin.Children.Contains(point) ? 1 : 0;
+            bindings.Add(new(movement,
                 () => ProtocolTravelablePoints().Any(p => p.coord == point.coord), () =>
                 {
                     _protocolMapVisible = false;
@@ -153,7 +175,9 @@ public partial class RunSimulator
         if (localEvent is FakeMerchant fake) return PublishMerchantBoundary(_runState!.CurrentRoom!, fake.Inventory);
         if (localEvent.IsFinished) return OpenProtocolMap();
         var snapshot = BuildPublicSnapshot();
-        snapshot.Entities.Add(new() { ["entity_type"] = "event", ["content_id"] = localEvent.Id.ToString() });
+        snapshot.Entities.Add(new() { ["entity_type"] = "event", ["ref"] = "current_event",
+            ["content_id"] = localEvent.Id.ToString(), ["page_key"] = localEvent.Description?.LocEntryKey?.Replace(".description", "") });
+        if (localEvent.Description is { } page) AddDisplayedVariables(snapshot, "current_event", page);
         var bindings = new List<CandidateBinding>();
         foreach (var (option, index) in localEvent.CurrentOptions.Select((o, i) => (o, i)))
         {
@@ -161,6 +185,10 @@ public partial class RunSimulator
             snapshot.Entities.Add(new() { ["entity_type"] = "event_option", ["ref"] = reference,
                 ["content_id"] = option.TextKey, ["enabled"] = !option.IsLocked,
                 ["effect_coverage"] = "opaque", ["semantic_program"] = OpaqueProgram(option.TextKey) });
+            if (option.Relic is { } shown)
+                snapshot.Entities.Add(new() { ["entity_type"] = "relic", ["owner_ref"] = reference,
+                    ["zone"] = "reward", ["content_id"] = shown.Id.ToString(),
+                    ["stats"] = shown.DynamicVars.Values.ToDictionary(v => v.Name, v => (object?)v.BaseValue) });
             // The game's option button adds the event's variables to the texts it shows
             // (NEventOptionButton._Ready). No button is shown here, so do what it does:
             // the costs, amounts and names of an option are what the player reads on it.
@@ -188,12 +216,22 @@ public partial class RunSimulator
         if (room.Options.Count == 0) return OpenProtocolMap();
         var snapshot = BuildPublicSnapshot();
         var bindings = new List<CandidateBinding>();
+        if (room.Options.Any(o => o is MegaCrit.Sts2.Core.Entities.RestSite.SmithRestSiteOption && o.IsEnabled))
+            foreach (var (card, cardRef) in snapshot.Cards)
+                if (Spire.PublicHistory.NativeHistory.UpgradePreview(card) is { } preview)
+                    snapshot.Entities.First(e => Equals(e.GetValueOrDefault("ref"), cardRef))["after_upgrade"] = preview;
         foreach (var (option, index) in room.Options.Select((o, i) => (o, i)))
         {
             var reference = $"rest:{index}";
             snapshot.Entities.Add(new() { ["entity_type"] = "rest_option", ["ref"] = reference,
                 ["content_id"] = option.OptionId, ["enabled"] = option.IsEnabled,
                 ["effect_coverage"] = "opaque", ["semantic_program"] = OpaqueProgram(option.OptionId) });
+            if (option is MegaCrit.Sts2.Core.Entities.RestSite.HealRestSiteOption)
+            {
+                var player = _runState!.Players[0];
+                snapshot.Entities[^1]["heal"] = Math.Min(player.Creature.MaxHp - player.Creature.CurrentHp,
+                    (int)MegaCrit.Sts2.Core.Entities.RestSite.HealRestSiteOption.GetHealAmount(player));
+            }
             AddDisplayedVariables(snapshot, reference, option.Title, option.Description);
             if (!option.IsEnabled) continue;
             bindings.Add(new(Candidate("CHOOSE_REST_OPTION", reference, reference),

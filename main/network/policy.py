@@ -6,6 +6,7 @@ encoding of an unchanged frame and enforce fresh state versions.
 """
 
 import math
+import numpy as np
 from dataclasses import dataclass
 from functools import partial
 
@@ -28,6 +29,7 @@ class Choice:
     # frame's order: the distribution it was drawn from.
     log_probs: list[float] | None = None
     teacher_log_probs: list[float] | None = None
+    sampled_value: float | None = None
 
 
 class SessionPolicy:
@@ -60,9 +62,10 @@ class SessionPolicy:
         return frame["legal"]["candidates"]
 
     def choose(
-        self, frame, *, teacher=None, sample=True, top_k=0, pad_to=None, temperature=1.0
+        self, frame, *, teacher=None, sample=True, top_k=0, pad_to=None, temperature=1.0,
+        with_value=False,
     ):
-        return choose_batch(
+        choice = choose_batch(
             [self],
             [frame],
             teachers=[teacher],
@@ -71,6 +74,10 @@ class SessionPolicy:
             pad_to=pad_to,
             temperature=temperature,
         )[0]
+        if with_value and choice.log_prob is not None:
+            with torch.no_grad():
+                choice.sampled_value = self.model.value_head(self.encoded.hidden[:1]).item()
+        return choice
 
 
 def _precision(model):
@@ -83,14 +90,23 @@ def _precision(model):
     )
 
 
-def _mask(model, obs, candidates):
-    slots = obs.slot_refs
-    legal = {candidate["decoder_slot_ref"]: candidate for candidate in candidates}
-    if not set(legal) <= set(slots):
-        raise ProtocolError("Unrepresented legal candidate")
-    return legal, torch.tensor(
-        [slot in legal for slot in slots], dtype=torch.bool, device=model.device
-    )
+def native_choice(members, sample):
+    """The native copy executed for a group; stochastic draws are uniform within it."""
+    i = int(torch.randint(len(members), ()).item()) if sample and len(members) > 1 else 0
+    return members[i]["candidate_ref"]
+
+
+def native_logs(logs, indices, members):
+    if all(len(members[i]) == 1 for i in indices):
+        return [float(logs[i]) for i in indices]
+    return [float(logs[i]) - math.log(len(members[i])) for i in indices]
+
+
+def group_logs(indices, values, width):
+    row = [-math.inf] * width
+    for i, value in zip(indices, values, strict=True):
+        row[i] = value if row[i] == -math.inf else float(np.logaddexp(row[i], value))
+    return row
 
 
 def choose_batch(
@@ -161,33 +177,30 @@ def choose_batch(
         return results
     legal_sets, masks = [], []
     for batch_index in active:
-        legal, mask = _mask(
-            model, policies[batch_index].encoded.observation, metadata[batch_index][0]
-        )
-        legal_sets.append(legal)
-        masks.append(mask)
+        layout = policies[batch_index].encoded.observation.candidate_layout(metadata[batch_index][0])
+        legal_sets.append(layout)
+        masks.append(torch.tensor([bool(group) for group in layout[1]], device=model.device))
     outputs = model.decode_batch([policies[i].encoded for i in active], masks)
-    for batch_index, legal, output in zip(active, legal_sets, outputs):
+    for batch_index, (indices, members), output in zip(active, legal_sets, outputs):
         policy = policies[batch_index]
         candidates, teacher = metadata[batch_index]
-        slots = policy.encoded.observation.slot_refs
-        refs = {candidate["candidate_ref"]: candidate for candidate in candidates}
+        refs = {c["candidate_ref"]: i for c, i in zip(candidates, indices)}
         distribution = output.distribution(temperature)
         if teacher is not None:
-            index = slots.index(refs[teacher]["decoder_slot_ref"])
+            index = refs[teacher]
         elif not sample:
             index = int(output.logits.argmax())
         else:
             index = int(distribution.sample())
         ranking = None
         if top_k:
-            indices, _ = output.topk(top_k)
+            ranked, _ = output.topk(top_k)
             ranking = [
                 {
-                    "candidate_ref": legal[slots[i]]["candidate_ref"],
+                    "candidate_ref": members[i][0]["candidate_ref"],
                     "probability": float(distribution.probs[i].detach()),
                 }
-                for i in indices.tolist()
+                for i in ranked.tolist()
             ]
         index_tensor = torch.tensor(index, device=model.device)
         drawn = None
@@ -195,12 +208,9 @@ def choose_batch(
             # Each candidate's log-probability at the temperature, in the frame's order,
             # as a sampling process's choice carries it (`main/play/sampling.py`).
             logs = distribution.logits.detach().log_softmax(-1)
-            drawn = [
-                float(logs[slots.index(candidate["decoder_slot_ref"])])
-                for candidate in candidates
-            ]
+            drawn = native_logs(logs.tolist(), indices, members)
         results[batch_index] = Choice(
-            legal[slots[index]]["candidate_ref"],
+            teacher if teacher is not None else native_choice(members[index], sample),
             distribution.log_prob(index_tensor),
             distribution.entropy(),
             ranking,
@@ -232,16 +242,12 @@ def prepare_decisions(vocabulary, frames, *, observe=None, tensors=True):
     observations, masks = [], []
     for frame in frames:
         obs = observe(frame)
-        legal = {
-            candidate["decoder_slot_ref"] for candidate in frame["legal"]["candidates"]
-        }
-        if not legal <= set(obs.slot_refs):
-            raise ProtocolError("Unrepresented legal candidate")
+        _, members = obs.candidate_layout(frame["legal"]["candidates"])
         observations.append(obs)
-        masks.append([slot in legal for slot in obs.slot_refs])
+        masks.append([bool(group) for group in members])
     width = max(map(len, masks))
     return observations, Decisions(
-        collate(observations, vocabulary, tensors=tensors),
+        collate(observations, vocabulary, tensors=tensors, keep_rule_items=True),
         torch.tensor([mask + [False] * (width - len(mask)) for mask in masks]),
     )
 
@@ -286,35 +292,20 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
             if not is_policy_frame(frame):
                 continue
             obs = observe(frame)
-            legal = {candidate["decoder_slot_ref"] for candidate in candidates}
-            if not legal <= set(obs.slot_refs):
-                raise ProtocolError("Unrepresented legal candidate")
+            indices, members = obs.candidate_layout(candidates)
             if len(first) == macro:
                 first.append(len(observations))
             owners.append(macro)
             observations.append(obs)
-            masks.append([slot in legal for slot in obs.slot_refs])
-            labels.append(
-                obs.slot_refs.index(refs[step["candidate_ref"]]["decoder_slot_ref"])
-            )
+            masks.append([bool(group) for group in members])
+            label = next(i for c, i in zip(candidates, indices) if c["candidate_ref"] == step["candidate_ref"])
+            labels.append(label)
             if teacher_rows is not None and "teacher_log_probs" in step:
-                teacher_row = [-math.inf] * len(obs.slot_refs)
-                for candidate, value in zip(
-                    candidates, step["teacher_log_probs"], strict=True
-                ):
-                    teacher_row[obs.slot_refs.index(candidate["decoder_slot_ref"])] = (
-                        value
-                    )
-                teacher_rows.append(teacher_row)
+                teacher_rows.append(group_logs(indices, step["teacher_log_probs"], len(members)))
             else:
                 teacher_rows = None
             if drawn is not None and "log_probs" in step:
-                row = [-math.inf] * len(obs.slot_refs)
-                for candidate, log_prob in zip(
-                    candidates, step["log_probs"], strict=True
-                ):
-                    row[obs.slot_refs.index(candidate["decoder_slot_ref"])] = log_prob
-                drawn.append(row)
+                drawn.append(group_logs(indices, step["log_probs"], len(members)))
             else:
                 drawn = None
         if len(first) == macro:

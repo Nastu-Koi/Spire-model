@@ -4,9 +4,10 @@ cached by content."""
 
 import json
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
-from main.encoding.fields import Field, content_digest, fields_of
+from main.encoding import operations
+from main.encoding.fields import ContentKey, Field, content_digest, fields_of
 
 
 @dataclass
@@ -17,16 +18,20 @@ class Effect:
     edges: list[tuple[int, int, str]] = field(default_factory=list)
     bindings: list[tuple[int, str, str]] = field(default_factory=list)
     _tables: dict = field(default_factory=dict, repr=False, compare=False)
-    _digest: int | None = field(default=None, repr=False, compare=False)
+    _digest: ContentKey | None = field(default=None, repr=False, compare=False)
 
     @property
     def digest(self):
-        """A 64-bit digest of the program's content, its nodes' fields and its edges,
+        """A cache key for the program's content, its nodes' fields and its edges,
         taken once (`content_digest`). Bindings name entities of a frame rather than
         content: a bound program is told apart by what it binds (`main.play.wire`)."""
         if self._digest is None:
-            self._digest = hash((content_digest(self.nodes), tuple(self.edges)))
+            self._digest = ContentKey((content_digest(self.nodes), tuple(self.edges)))
         return self._digest
+
+    @cached_property
+    def field_width(self):
+        return max(map(len, self.nodes), default=1)
 
     def edge_table(self, vocabulary):
         """Rows of (source, target, relation index), built once per vocabulary."""
@@ -115,16 +120,45 @@ def _effect_tree_cached(encoded):
     return effect
 
 
-def entity_program(entity):
+def entity_program(entity, *, shared_effects=operations.VERSION, compact=False):
     """The engine's program, or the public rule text where the engine has none."""
     from main.encoding import rules
 
     program = entity.get("semantic_program") or entity.get("program")
     if not program or program.get("op") == "OPAQUE_RULE":
-        text = rules.program(entity)
+        text = rules.program(entity, shared_effects=shared_effects, compact=compact)
         if text is not None:
             return text
     return effect_tree(program)
+
+
+@lru_cache(maxsize=1024)
+def shared_power_rule(content):
+    """A version-checked power's public formula, independent of holder and stacks."""
+    from main.encoding import rules
+
+    effect = rules.program({"entity_type": "power_rule", "content_id": content},
+                           shared_effects=operations.VERSION)
+    if effect is None:
+        return effect_tree(None)
+    nodes = [list(row) for row in effect.nodes]
+    edges = list(effect.edges)
+    for i, row in enumerate(nodes):
+        if any(f.symbol.lower() == "variable=amount" for f in row):
+            row.extend(fields_of({"amount_source": "stacks"}))
+            if i and any(f.name == "amount" for f in nodes[i - 1]):
+                edges.append((i - 1, i, "binds_variable"))
+    return Effect(nodes, edges, list(effect.bindings))
+
+
+def referenced_entities(entity, effect):
+    """Public entities named by this row's typed references or local program."""
+    for role in ("source", "target", "option", "owner"):
+        yield from entity.get(role + "_refs", ())
+        if ref := entity.get(role + "_ref"):
+            yield ref
+    for _, ref, _ in effect.bindings:
+        yield ref
 
 
 def forget():
