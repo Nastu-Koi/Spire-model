@@ -191,13 +191,14 @@ class Clipped:
         return found
 
 
-def with_advantages(table, source, scale):
+def with_advantages(table, source, scale, *, advantage_scale=1.0):
     """A stream's batches with every sample's advantage, reported as `source`, weights
-    times `scale`."""
+    times `scale`, and policy-gradient advantages scaled by `advantage_scale` (leaving
+    the KL anchor weight at `scale`)."""
     def weigh(batch):
         try:
             priced = [([replace(item, source=source, weight=item.weight * scale,
-                                advantage=table[item.run_id, item.index]) for item in micro], prepared)
+                                advantage=table[item.run_id, item.index] * advantage_scale) for item in micro], prepared)
                       for micro, prepared in batch]
         except KeyError as missing:
             raise ProtocolError(f"Sampled decision {missing.args[0]} has no advantage; compute the "

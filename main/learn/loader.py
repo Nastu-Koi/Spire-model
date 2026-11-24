@@ -307,13 +307,16 @@ def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, see
         random.seed(seed)
         carry = []
         for names in windows:
-            items = carry + samples(shards.read(names), weights=weights, validated=True)
+            loaded = samples(shards.read(names), weights=weights, validated=True)
+            if first_only and skip:
+                loaded = [item for item in loaded if (item.run_id, item.index) not in skip]
+            items = carry + loaded
             if shuffle:
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
             carry, items = items[boundary:], items[:boundary]
-            for parts in _stream(_Logicals(items, vocabulary, config, skip, first_only=first_only), config.loader_workers,
-                                 report=lambda pids: connection.send(("packers", pids))):
+            for parts in _stream(_Logicals(items, vocabulary, config, None if first_only else skip, first_only=first_only),
+                                 config.loader_workers, report=lambda pids: connection.send(("packers", pids))):
                 # What the trainer reads of a sample fits in a few fields; its frames stay here.
                 connection.send(("batch", [
                     ([replace(items[index], macro=None, _lengths=None) for index in positions], prepared)
@@ -395,24 +398,31 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
             randomizer = random.Random(random.getrandbits(64))
             carry = []
             for names in windows[index::count]:
-                carry += samples(shards.read(names), weights=weights, validated=True)
+                loaded = samples(shards.read(names), weights=weights, validated=True)
+                if first_only and skip:
+                    loaded = [item for item in loaded if (item.run_id, item.index) not in skip]
+                carry += loaded
                 if shuffle:
                     randomizer.shuffle(carry)
             items += carry
-        for logical in batches(items, vocabulary, replace(config, loader_workers=0), skip, first_only=first_only):
+        for logical in batches(items, vocabulary, replace(config, loader_workers=0), None if first_only else skip,
+                               first_only=first_only):
             yield [([replace(item, macro=None, _lengths=None) for item in part], prepared)
                    for part, prepared in logical]
         return
     if not config.loader_workers:
         carry = []
         for names in shards.window_names(window_shards, shuffle):
-            items = carry + samples(shards.read(names), weights=weights, validated=True)
+            loaded = samples(shards.read(names), weights=weights, validated=True)
+            if first_only and skip:
+                loaded = [item for item in loaded if (item.run_id, item.index) not in skip]
+            items = carry + loaded
             if shuffle:
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
             carry, items = items[boundary:], items[:boundary]
-            yield from batches(items, vocabulary, config, skip, first_only=first_only)
-        yield from batches(carry, vocabulary, config, skip, first_only=first_only)
+            yield from batches(items, vocabulary, config, None if first_only else skip, first_only=first_only)
+        yield from batches(carry, vocabulary, config, None if first_only else skip, first_only=first_only)
         return
     _share_by_name()
     _release_shared()
@@ -469,7 +479,8 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
         remainder = [item for index in sorted(tails) for item in tails[index]]
         # Pack this bounded remainder locally, then keep the same sample-summary
         # contract as complete batches from the feeders.
-        for logical in batches(remainder, vocabulary, replace(config, loader_workers=0), skip, first_only=first_only):
+        for logical in batches(remainder, vocabulary, replace(config, loader_workers=0), None if first_only else skip,
+                               first_only=first_only):
             yield [([replace(item, macro=None, _lengths=None) for item in items], prepared)
                    for items, prepared in logical]
     finally:

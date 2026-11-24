@@ -72,24 +72,23 @@ class StudentBatches:
     def _choose(self, group, sample):
         frames, _, temperatures, _ = zip(*group)
         observations, decisions = prepare_decisions(
-            self.vocabulary, frames, observe=self.observe, tensors=not sample
+            self.vocabulary, frames, observe=self.observe, tensors=False
         )
-        if sample:
-            partitions = 8
-            batch = decisions.batch
-            fits = (
-                len(batch.tokens.rows) <= partitions * wire.TOKEN_ROWS // 2
-                and sum(len(g.slots) for g in batch.programs) <= partitions * wire.PROGRAM_ROWS // 2
-                and all(g.length < (1 << wire.BUCKETS) for g in batch.programs)
-            )
-            if fits:
-                if self.tables is None:
-                    self.tables = wire.tables(self.model, partitions)
-                    self.sent = wire.Sent(0, partitions=partitions)
-                message = wire.pack(decisions, observations, self.sent)
-                decisions, _ = wire.unpack([message], self.tables)
-            else:
-                decisions.batch = collate(observations, self.vocabulary)
+        partitions = 8
+        batch = decisions.batch
+        fits = (
+            len(batch.tokens.rows) <= partitions * wire.TOKEN_ROWS // 2
+            and sum(len(g.slots) for g in batch.programs) <= partitions * wire.PROGRAM_ROWS // 2
+            and all(g.length < (1 << wire.BUCKETS) for g in batch.programs)
+        )
+        if fits:
+            if self.tables is None:
+                self.tables = wire.tables(self.model, partitions)
+                self.sent = wire.Sent(0, partitions=partitions)
+            message = wire.pack(decisions, observations, self.sent)
+            decisions, _ = wire.unpack([message], self.tables)
+        else:
+            decisions.batch = collate(observations, self.vocabulary)
         if not isinstance(decisions.batch, TableBatch):
             batch = decisions.batch
             batch.host_rules = (
@@ -194,10 +193,14 @@ class LabeledPolicy:
             else:
                 self.policy.advance(frame)
                 base = torch.tensor(labels, dtype=torch.float32)
+                if not sample:
+                    index = int(base.argmax())
+                    return Choice(candidates[index]["candidate_ref"], log_prob=base.new_zeros(()),
+                                  base_log_prob=base[index], teacher_log_probs=labels)
                 distribution = torch.distributions.Categorical(
                     logits=base / temperature
                 )
-                index = int(distribution.sample()) if sample else int(base.argmax())
+                index = int(distribution.sample())
                 result = Choice(
                     candidates[index]["candidate_ref"],
                     log_prob=distribution.log_prob(torch.tensor(index)),

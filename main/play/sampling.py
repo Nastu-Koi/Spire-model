@@ -71,9 +71,10 @@ POLICY = "policy"
 class _Waiting:
     """The decisions the engines of one sampling process wait for."""
 
-    def __init__(self, connection, send, vocabulary, runner, sent):
+    def __init__(self, connection, send, vocabulary, runner, sent, *, combat_frames=True):
         self.connection, self.send = connection, send
         self.vocabulary, self.runner = vocabulary, runner
+        self.combat_frames = combat_frames
         self._observe = partial(_observe, **vocabulary.reading)
         # What this process has sent the collecting process's encoder tables this round.
         self.sent = sent
@@ -139,7 +140,7 @@ class _Waiting:
                 slot = int(row.argmax())
                 log_prob = base = float(row[slot])
             indices, members = obs.candidate_layout(frame["legal"]["candidates"])
-            distribution = None if row is None else [
+            distribution = None if (row is None or (greedy and not self.combat_frames)) else [
                 round(v, 6) for v in native_logs(row, indices, members)]
             result.set_result(Choice(
                 native_choice(members[int(slot)], row is not None and not greedy),
@@ -199,17 +200,25 @@ def _shard_line(run):
     """A run, its frames still packed, as the line it makes in a shard, with what its
     index row counts and its line of the wave's digest (`digests`), taken from the
     frames the shard line builds anyway."""
-    decisions, unreadable = [], []
+    decisions, steps, unreadable = [], [], []
+    current_round = None
 
     def digest(index, macro, frame):
+        nonlocal current_round
         try:
             decisions.append(digests.decision(index, macro, frame))
+            shown, drunk = digests.step_info(macro, frame)
+            if shown is not None:
+                current_round = shown
+            steps.append([index, current_round, drunk])
         except ValueError as error:
             # A frame the advantages cannot read: they read the wave's shards and say so there.
             unreadable.append(error)
 
     line, phases = packed_line(run, digest)
-    return dict(member=line, phases=phases, digest=None if unreadable else digests.line(run, decisions),
+    with_steps = steps if len(steps) == sum(bool(m.get("steps")) for m in run["macros"]) else None
+    return dict(member=line, phases=phases,
+                digest=None if unreadable else digests.line(run, decisions, steps=with_steps),
                 stored_steps=sum(len(macro["steps"]) for macro in run["macros"] if "steps" in macro))
 
 
@@ -258,7 +267,8 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
             # not this process's to read.
             runner._digest = digest
             # A round's encoder tables are new: nothing of them has been sent.
-            waiting = _Waiting(connection, send, vocabulary, runner, Sent(process))
+            waiting = _Waiting(connection, send, vocabulary, runner, Sent(process),
+                               combat_frames=layout.get("combat_frames", True))
             finished = []
 
             def work(slot):
@@ -280,6 +290,9 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
 
             # No `with`: after a failure the engine threads wait for choices that will
             # not come, and the process must leave without them.
+            short_segments = bool(jobs and isinstance(jobs[0][1], dict) and jobs[0][1].get("until_fight_end"))
+            release_every = 8 if short_segments else 1
+            since_release = 0
             pool = ThreadPoolExecutor(max_workers=count, thread_name_prefix="engine")
             working = [pool.submit(work, slot) for slot in range(count)]
             while working:
@@ -288,10 +301,13 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
                     # A run leaves its frames and what parsing cached of it: tens of
                     # megabytes that this process would otherwise keep, like every
                     # other sampling process, for as long as it lives.
+                    since_release += len(finished)
                     finished.clear()
-                    with clock.timed("releasing"):
-                        forget()
-                        release_memory()
+                    if since_release >= release_every:
+                        since_release = 0
+                        with clock.timed("releasing"):
+                            forget()
+                            release_memory()
                 for future in [future for future in working if future.done()]:
                     future.result()
                     working.remove(future)

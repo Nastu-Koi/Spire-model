@@ -4,20 +4,28 @@ import json
 import time
 from pathlib import Path
 from collections import Counter
-from main.play.potion_points import PointEngine, read_point, branch_saves
+from main.play.potion_points import LAYOUT, PointEngine, read_point, branch_saves
 from main.play.groups import read_save
 from main.play.rollout import RolloutRunner, policy_digest
 from main.learn import costs
 from main.learn.potion_prices import features
+from main.env.protocol import CHARACTERS
 from main.env.seeds import canonical
 
 
-def continuation_cost(run, previous):
+def _fight_continuation_cost(row, no_potion_fee, *, actual_hp=False):
+    if not row["died"] and costs.relief(row) == costs.RUN_ENDING:
+        return 0.0
+    return costs.cost(row, no_potion_fee, actual_hp=actual_hp).total
+
+
+def continuation_cost(run, previous, *, actual_hp=False):
     if run.get("status") != "complete":
         raise ValueError("Unfinished potion continuation")
     no_potion_fee = costs.Prices(tiers=(0.0, 0.0, 0.0), final=(0.0, 0.0, 0.0))
     total = sum(
-        costs.cost(row, no_potion_fee).total for row in run.get("fight_records", [])
+        _fight_continuation_cost(row, no_potion_fee, actual_hp=actual_hp)
+        for row in run.get("fight_records", [])
     )
     if run.get("outcome") == "reached":
         state = run.get("cut_state")
@@ -36,18 +44,27 @@ def continuation_cost(run, previous):
 
 
 def collect(
-    learner, points, directory, previous, engine_factory, *, pairs=256, excluded=()
+    learner, points, directory, previous, engine_factory, *, pairs=256, excluded=(),
+    included=None, actual_hp=False, samplers=None,
 ):
     """A single potion per seed; replay prefix verification precedes both interventions."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     digest = policy_digest(learner.model)
     excluded = {canonical(s) for s in excluded}
+    included = None if included is None else {canonical(s) for s in included}
     candidates = []
     frequency = Counter()
     for path in sorted(Path(points).glob("*.json.gz")):
+        stem = path.name[:-8] if path.name.endswith(".json.gz") else ""
+        parts = stem.split("-")
+        if len(parts) >= 3 and parts[0] in CHARACTERS and parts[-1].isdigit():
+            quick_seed = canonical("-".join(parts[1:-1]))
+            if quick_seed in excluded or (included is not None and quick_seed not in included):
+                continue
         point = read_point(path)
-        if canonical(point["seed"]) in excluded or not point.get("entry_state"):
+        seed = canonical(point["seed"])
+        if seed in excluded or (included is not None and seed not in included) or not point.get("entry_state"):
             continue
         held = point["state"].get("potions", [])
         entry = point["entry_state"].get("potions", [])
@@ -65,7 +82,8 @@ def collect(
             seen.add(key)
         if len(chosen) >= pairs:
             break
-    results = []
+    by_id = {}
+    pending = []
     began = time.monotonic()
     for point, slot, potion in chosen:
         label_path = directory / (point["id"] + ".json")
@@ -73,33 +91,12 @@ def collect(
             label = json.loads(label_path.read_text())
             if label["policy_digest"] != digest:
                 raise ValueError("Cached potion pair belongs to another policy")
-            results.append(label)
-            continue
-        branches = branch_saves([point], directory / "branches")
-        outputs = {}
-        for variant in ["keep", f"drop{slot}"]:
-            branch = next(b for b in branches if b["branch"] == variant)
-            with PointEngine(engine_factory(), points, ()) as engine:
-                runner = RolloutRunner(
-                    learner.model,
-                    learner.vocabulary,
-                    precision="fp32",
-                    ascension=point["ascension"],
-                )
-                run = runner.run(
-                    engine,
-                    point["character"],
-                    point["seed"],
-                    sample=False,
-                    resume=read_save(branch["path"]),
-                    until_act=(
-                        point["state"]["act"] + 1 if point["state"]["act"] < 3 else None
-                    ),
-                    combat_frames=False,
-                    fight_entries=True,
-                    entry_saves=False,
-                )
-            outputs[variant] = continuation_cost(run, previous)
+            by_id[point["id"]] = label
+        else:
+            pending.append((point, slot, potion))
+
+    def write_label(point, slot, potion, outputs):
+        label_path = directory / (point["id"] + ".json")
         label = dict(
             seed=point["seed"],
             potion=potion,
@@ -114,7 +111,75 @@ def collect(
         temp = label_path.with_suffix(".tmp")
         temp.write_text(json.dumps(label, allow_nan=False))
         temp.replace(label_path)
-        results.append(label)
+        by_id[point["id"]] = label
+
+    if pending and samplers is not None:
+        jobs = []
+        job_meta = []
+        outputs_by_point = {point["id"]: {} for point, _, _ in pending}
+        for point, slot, potion in pending:
+            branches = branch_saves([point], directory / "branches")
+            until_act = point["state"]["act"] + 1 if point["state"]["act"] < 3 else None
+            for variant in ("keep", f"drop{slot}"):
+                branch = next(b for b in branches if b["branch"] == variant)
+                jobs.append((
+                    point["character"],
+                    dict(
+                        seed=point["seed"],
+                        run_id=f"{point['id']}:{variant}",
+                        group=point["id"],
+                        resume=branch["path"],
+                        until_act=until_act,
+                        ascension=point["ascension"],
+                    ),
+                    None,
+                ))
+                job_meta.append((point, slot, potion, variant))
+        runner = RolloutRunner(
+            learner.model,
+            learner.vocabulary,
+            precision="fp32",
+            version=learner.policy_version,
+            ascension=learner.config.ascension,
+        )
+
+        def arrived(index, run):
+            point, slot, potion, variant = job_meta[index]
+            outputs = outputs_by_point[point["id"]]
+            outputs[variant] = continuation_cost(run, previous, actual_hp=actual_hp)
+            if len(outputs) == 2:
+                write_label(point, slot, potion, outputs)
+
+        samplers.collect(runner, jobs, sample=False, on_run=arrived, layout=LAYOUT)
+    else:
+        for point, slot, potion in pending:
+            branches = branch_saves([point], directory / "branches")
+            outputs = {}
+            for variant in ["keep", f"drop{slot}"]:
+                branch = next(b for b in branches if b["branch"] == variant)
+                with PointEngine(engine_factory(), points, ()) as engine:
+                    runner = RolloutRunner(
+                        learner.model,
+                        learner.vocabulary,
+                        precision="fp32",
+                        ascension=point["ascension"],
+                    )
+                    run = runner.run(
+                        engine,
+                        point["character"],
+                        point["seed"],
+                        sample=False,
+                        resume=read_save(branch["path"]),
+                        until_act=(
+                            point["state"]["act"] + 1 if point["state"]["act"] < 3 else None
+                        ),
+                        combat_frames=False,
+                        fight_entries=True,
+                        entry_saves=False,
+                    )
+                outputs[variant] = continuation_cost(run, previous, actual_hp=actual_hp)
+            write_label(point, slot, potion, outputs)
+    results = [by_id[point["id"]] for point, _, _ in chosen]
     (directory / "collection.json").write_text(
         json.dumps(
             dict(

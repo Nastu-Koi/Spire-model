@@ -22,7 +22,7 @@ import torch
 
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS, ProtocolError
-from main.env.seeds import excluded_seeds, round_ascensions, round_seeds
+from main.env.seeds import excluded_seeds, round_ascensions, round_seeds, seeds_of
 from main.learn import advantage, batches, clipped, costs, grpo, potion_prices, streams
 from main.learn.fight_groups import (
     advantages as fight_advantages,
@@ -31,7 +31,7 @@ from main.learn.fight_groups import (
 from main.learn.history import TrainingHistory
 from main.learn.segments import RETURNS, read_waves
 from main.learn.trainer import Learner
-from main.learn.value import Values, explained, gae
+from main.learn.value import Values, check as check_values, decisions as value_decisions, explained, gae
 from main.network.checkpoint import archive_checkpoint
 from main.network.config import LearningRates, TrainConfig
 from main.play import digests, fight_groups as fight_waves, fights as fight_files
@@ -64,6 +64,10 @@ ARCHIVE_EVERY = 20
 # The fight groups: how many of each kind are picked, and the size of a boss's group.
 FIGHT_SHARES = {"normal": 2, "elite": 4, "boss": 5}
 FIGHT_KIND_SIZE = {"boss": 16}
+FIGHT_PRIORITY = 0.65
+FIGHT_MACRO_RATIO = 0.5
+OUTSIDE_PG_SCALE = 2.0
+GAE_SHRINK = 64.0
 FIGHT_TOKEN_BUDGET = 122880  # the fight update's packing, never above the profile's own
 # A pass's relation biases are every global layer's [rows, heads, width, width] at once: about
 # 176 bytes × rows × width² for the 20M model, past the card's memory once one state of ~600 tokens
@@ -105,9 +109,11 @@ class Settings:
     lam: float = 1.0  # GAE's λ
     fight_groups: int = 32  # fights a fight round plays again
     fight_group_size: int = fight_waves.SIZE
-    fight_group_priority: float = fight_waves.PRIORITY
+    fight_group_priority: float = FIGHT_PRIORITY
     fight_group_kind_size: dict = field(default_factory=lambda: dict(FIGHT_KIND_SIZE))
     fight_group_shares: dict = field(default_factory=lambda: dict(FIGHT_SHARES))
+    fight_macro_ratio: float = FIGHT_MACRO_RATIO
+    outside_pg_scale: float = OUTSIDE_PG_SCALE
     fight_reward_to_go: bool = True
     joint: bool = (
         True  # every round after the pretraining a joint round, not outside and fight rounds by turns
@@ -126,9 +132,12 @@ class Settings:
     )
 
     price_every: int = 20
-    price_pairs: int = 256
+    price_pairs: int = 1024
     eval_every: int = 20
     dev_seeds: str | None = None
+    ranked_combat: bool = False  # old serialized runs used HP-valued returns
+    distill_run: str | None = None
+    split_phase_heads: bool | None = None
 
     def __post_init__(self):
         if min(self.price_every, self.price_pairs, self.eval_every) < 1:
@@ -181,6 +190,12 @@ class Settings:
             raise ValueError("A fight group has at least two segments")
         if not 0 <= self.fight_group_priority <= 1:
             raise ValueError("The share of the fights picked by priority is in [0, 1]")
+        if not 0 < self.fight_macro_ratio <= 2.0:
+            raise ValueError("fight_macro_ratio must be in (0, 2]")
+        if self.outside_pg_scale <= 0:
+            raise ValueError("outside_pg_scale must be positive")
+        if self.split_phase_heads is None:
+            self.split_phase_heads = bool(self.ranked_combat)
         if self.learning_rates is not None:
             LearningRates.load(self.learning_rates)
         if not 0 < self.clip < 1 or self.kl < 0:
@@ -309,10 +324,49 @@ def fight_cost(fight, prices=PRICES):
     return costs.cost(fight, prices).total
 
 
+def ranked_fight_cost(fight, prices):
+    """Fight priority cost under ranked RL: Act 1/2 boss heal relief applies; a won final boss costs 0."""
+    if not fight["died"] and costs.relief(fight) == costs.RUN_ENDING:
+        return 0.0
+    return costs.cost(fight, prices, actual_hp=False).total
+
+
 def prices_digest(prices=PRICES):
     return hashlib.sha256(
         json.dumps(describe_prices(prices), sort_keys=True).encode()
     ).hexdigest()
+
+
+def distill_start(directory, characters, ascension):
+    """Choose the best admitted student, then a student eligible for head calibration."""
+    from main.network.checkpoint import checkpoints_for
+
+    directory = Path(directory)
+    models = checkpoints_for(directory)
+    admitted, calibrate = [], []
+    for line in (directory / "rounds.jsonl").read_text().splitlines(keepends=True):
+        if not line.endswith("\n"):
+            continue
+        row = json.loads(line)
+        gate = row["value_gate"]
+        if not gate or gate["ascension"] != ascension or set(gate["seeds"]) != set(characters):
+            continue
+        number = row["round"]
+        path = models / f"round-{number:04d}"
+        if not (path / "manifest.json").is_file():
+            continue
+        option = (row["kd"]["kl"], number, path)
+        if gate["passed"] and gate["student"] and gate["explained"] >= 0.1:
+            admitted.append(option)
+        elif (directory / f"value-held-{number:04d}" / "summary.json").is_file():
+            outcomes = json.loads(
+                (directory / f"value-held-{number:04d}" / "summary.json").read_text()
+            )["run"]["outcomes"]
+            if outcomes.get("win") and outcomes.get("loss"):
+                calibrate.append(option)
+    if not admitted and not calibrate:
+        raise ValueError("No matching student checkpoint has a passed value gate or both wins and losses")
+    return min(admitted or calibrate)[2]
 
 
 def sample_runs(samplers, runner, seeds, directory, ascensions, fight_entries=False):
@@ -399,6 +453,8 @@ def fight_groups_result(wave, directory, settings):
         fights=wave["fights"],
         seconds=wave["seconds"],
         collector=wave["collector"],
+        **{key: wave[key] for key in ("unique_entries", "unique_entries_by_character", "entry_groups")
+           if key in wave},
     )
 
 
@@ -425,6 +481,8 @@ def fight_groups_advantages(head):
         tree_share=stats["tree"]["share"],
         branching_share=stats["tree"]["branching_share"],
         kinds=stats["kinds"],
+        **({"objective": head["objective"], "nonzero_advantages": stats["nonzero_advantages"]}
+           if "objective" in head else {}),
         **({"reward_to_go": stats["reward_to_go"]} if "reward_to_go" in stats else {}),
         **({"held": True} if head.get("held") else {}),
     )
@@ -472,14 +530,18 @@ class Driver:
 
             engine = lambda: CliEngine(root=settings.engine_root)  # noqa: E731
         self.base_engine = engine
-        from main.play.potion_points import PointEngine
+        from main.play.potion_points import DISABLED, PointEngine
 
-        self.engine = lambda: PointEngine(engine(), self.output / "price-points", None)
+        self.price_points = self.output / "price-points"
+        if settings.ranked_combat:
+            self.price_points.mkdir(parents=True, exist_ok=True)
+            (self.price_points / DISABLED).write_text("")
+        self.engine = lambda: PointEngine(engine(), self.price_points, None)
         # The fights' cost, read before any round so that a table that does not load stops the run at once.
         from main.learn.potion_model import PriceVersions
 
-        self.price_versions = PriceVersions(self.output / "prices")
-        self.prices = costs.ByEnemies(self.price_versions.accepted)
+        self.price_versions = PriceVersions(self.output / "prices", opportunity=settings.ranked_combat)
+        self.prices = self.prices_for(self.price_versions.version)
         self.policy, self.groups = Path(checkpoints), self.output / "groups"
         self.fight_policy = self.policy / "fights"
         self.learner = self.history = self.values = self.value_vocabulary = None
@@ -497,6 +559,7 @@ class Driver:
                 k: v
                 for k, v in asdict(settings).items()
                 if k not in {"workers", "processes", "window_shards"}
+                and (k not in {"ranked_combat", "distill_run"} or v)
             },
         )
         path = self.output / "iterate.json"
@@ -592,16 +655,19 @@ class Driver:
                 f"{self.output} has updated its policy, but {current} is missing"
             )
         rates = self.settings.learning_rates
+        initial = self.policy / "initial"
+        prepared = self.settings.ranked_combat and initial.is_dir()
         learner, manifest = Learner.load(
-            current if self.resumed else self.settings.checkpoint,
+            current if self.resumed else initial if prepared else self.settings.checkpoint,
             self.device,
-            weights_only=not self.resumed,
+            weights_only=not (self.resumed or prepared),
             training=(
                 TrainConfig.from_profile(self.settings.config)
                 if self.settings.config
                 else None
             ),
             rates=LearningRates.load(rates) if rates else None,
+            split_phase_heads=bool(self.settings.split_phase_heads) and not (self.resumed or prepared),
         )
         if self.settings.ascensions:
             learner.config = replace(
@@ -610,19 +676,26 @@ class Driver:
         accumulation(self.settings, learner.config)
         return learner
 
-    def open_values(self):
-        if self.values is not None:
-            return
+    def value_gate_valid(self):
         gate = self.learner.checkpoint_metadata.get("value_gate")
         valid = gate and gate.get("passed") and gate.get("student")
         if valid:
             ev = gate.get("explained")
             valid = isinstance(ev, (int, float)) and np.isfinite(ev) and ev >= 0.1
-            valid = valid and gate.get("policy_digest") == policy_digest(
-                self.learner.model
-            )
+            expected_digests = {policy_digest(self.learner.model)}
+            source_digest = self.learner.checkpoint_metadata.get("source_policy_digest")
+            if source_digest:
+                expected_digests.add(source_digest)
+            valid = valid and gate.get("policy_digest") in expected_digests
             valid = valid and gate.get("ascension") == self.learner.config.ascension
-        if not self.resumed and not valid:
+            if self.settings.ranked_combat:
+                valid = valid and set(gate.get("seeds", {})) == set(self.settings.characters)
+        return bool(valid)
+
+    def open_values(self):
+        if self.values is not None:
+            return
+        if not self.resumed and not self.settings.ranked_combat and not self.value_gate_valid():
             raise ProtocolError(
                 "RL requires student held-out value EV >= 0.1 for this policy and ascension"
             )
@@ -642,13 +715,16 @@ class Driver:
 
     def excluded(self):
         """Seeds no round may be played on: the listed files', and what the policy was trained on."""
-        return excluded_seeds(
-            self.settings.exclude_seeds,
+        excluded = excluded_seeds(
+            [*self.settings.exclude_seeds, *([self.settings.dev_seeds] if self.settings.dev_seeds else [])],
             getattr(self.learner, "checkpoint_metadata", {}).get("training_seeds", [])
             + getattr(self.learner, "checkpoint_metadata", {}).get(
                 "validation_seeds", []
             ),
         )
+        for path in (self.output / "prep").glob("*/metadata/seeds.json"):
+            excluded.update(seeds_of(path))
+        return excluded
 
     def runner(self, iteration, *, greedy_fights):
         """The runner of a round: the outside's, its fights by argmax, or the fight groups', drawn."""
@@ -660,11 +736,102 @@ class Driver:
             version=learner.policy_version,
             max_steps=settings.max_steps,
             ascension=learner.config.ascension,
-            temperatures=learner.config.temperatures,
+            temperatures=(
+                {
+                    "combat": 0.35,
+                    "combat_normal": 0.45,
+                    "combat_elite": 0.35,
+                    "combat_boss": 0.30,
+                    "other": 0.7,
+                }
+                if settings.ranked_combat
+                else learner.config.temperatures
+            ),
             greedy_fights=greedy_fights,
             record_outside_values=greedy_fights,
             iteration=iteration,
         )
+
+    def prices_for(self, version):
+        prices = self.price_versions.snapshot(version)
+        return prices if self.settings.ranked_combat else costs.ByEnemies(prices)
+
+    def preparation_wave(self, name, count):
+        directory = self.output / "prep" / name
+        if groups_summary(directory) is None:
+            seed_path = directory / "metadata" / "seeds.json"
+            seeds = (json.loads(seed_path.read_text()) if seed_path.is_file()
+                     else round_seeds(f"{self.settings.seed_root}:{name}", 0, count,
+                                      self.excluded(), characters=self.settings.characters))
+            self.set_aside(directory)
+            with self.samplers() as pool:
+                sample_runs(pool, self.runner(None, greedy_fights=True), seeds, directory, None)
+        return directory
+
+    def value_report(self, directory, wave):
+        shards = RunShards(directory / wave)
+        counts = defaultdict(lambda: dict(wins=0, runs=0))
+        for row in shards.rows:
+            count = counts[row["character"]]
+            count["wins"] += int(row["outcome"] == "win")
+            count["runs"] += 1
+        reading = check_values(self.values, value_decisions([directory], wave), self.learner.vocabulary)
+        for character, count in counts.items():
+            ev = reading["by_character"].get(character, float("nan"))
+            count["explained"] = ev if np.isfinite(ev) else None
+        ev = reading["explained"]
+        return dict(explained=ev if np.isfinite(ev) else None, by_character=dict(counts))
+
+    def prepare_value(self):
+        if self.value_gate_valid():
+            gate = dict(self.learner.checkpoint_metadata["value_gate"])
+            if (self.policy / "initial").is_dir():
+                return gate
+            if self.settings.distill_run:
+                number = Path(self.settings.checkpoint).name
+                held = Path(self.settings.distill_run) / number.replace("round-", "value-held-", 1)
+                if (held / "student-value").is_dir():
+                    gate = dict(gate, **self.value_report(held, "student-value"))
+            gate["policy_digest"] = policy_digest(self.learner.model)
+            self.learner.checkpoint_metadata["value_gate"] = gate
+            self.learner.save(self.policy / "initial")
+            return gate
+        taught = self.preparation_wave("value-train", self.settings.runs_per_character)
+        shards = RunShards(taught / WAVE)
+        returns = {row["run_id"]: RETURNS[row["outcome"]] for row in shards.rows}
+        if len(set(returns.values())) < 2:
+            raise ProtocolError("Student value calibration needs both wins and losses")
+        fitted = self.values.fit(shards, self.learner.vocabulary, returns)
+        held = self.preparation_wave("value-held", 48)
+        result = self.value_report(held, WAVE)
+        ev = result["explained"]
+        held_seeds = json.loads((held / "metadata" / "seeds.json").read_text())
+        gate = dict(result, fitted=fitted, passed=ev is not None and ev >= 0.1,
+                    policy_digest=policy_digest(self.learner.model), student=True,
+                    ascension=self.learner.config.ascension, seeds=held_seeds)
+        write_json(self.output / "prep" / "value-report.json", gate)
+        if not gate["passed"]:
+            raise ProtocolError("Student held-out value EV must reach 0.1 after calibration")
+        self.learner.checkpoint_metadata.update(
+            value_gate=gate,
+            training_seeds=sorted(set(self.learner.checkpoint_metadata["training_seeds"]) | shards.seeds),
+            validation_seeds=sorted(set(self.learner.checkpoint_metadata["validation_seeds"])
+                                    | {seed for listed in held_seeds.values() for seed in listed}),
+        )
+        self.learner.save(self.policy / "initial")
+        return gate
+
+    def prepare(self):
+        preflight = self.state.setdefault("preflight", {})
+        for name, action in (
+            ("value", self.prepare_value),
+            ("baseline", lambda: self.evaluate(None)),
+            ("prices", lambda: self.refresh_prices(None)),
+        ):
+            if name not in preflight:
+                self.history.status("running", step=f"prepare_{name}")
+                preflight[name] = action()
+                write_json(self.output / "state.json", self.state)
 
     def samplers(self):
         """The run's sampling processes for one round."""
@@ -769,15 +936,22 @@ class Driver:
                     self.runner(iteration, greedy_fights=False),
                     directory,
                     max(settings.fight_groups, 6),
-                    cost=partial(fight_cost, prices=self.prices),
+                    cost=partial(ranked_fight_cost if settings.ranked_combat else fight_cost, prices=self.prices),
                     key=f"{settings.seed_root}:{iteration}",
                     size=settings.fight_group_sizes(),
                     priority=settings.fight_group_priority,
                     shares=settings.fight_group_shares,
+                    characters=settings.characters if settings.ranked_combat else None,
                     target_macros=(
-                        __import__("main.learn.coverage", fromlist=["counts"]).counts(
-                            self.segments(iteration)
-                        )["fights"]
+                        max(
+                            1,
+                            int(
+                                __import__("main.learn.coverage", fromlist=["counts"]).counts(
+                                    self.segments(iteration)
+                                )["fights"]
+                                * (settings.fight_macro_ratio if settings.ranked_combat else 1.0)
+                            ),
+                        )
                         if settings.joint
                         else None
                     ),
@@ -814,8 +988,9 @@ class Driver:
                 RunShards(self.wave(iteration)), self.value_vocabulary, skip=recorded
             )
         read = time.monotonic() - began
-        runs, returns, values, gaes = {}, [], [], []
+        raw_runs, returns, values = {}, [], []
         by_act = defaultdict(lambda: ([], []))
+        buckets = defaultdict(list)
         for segment in segments:
             if not segment.decisions:
                 continue
@@ -823,16 +998,30 @@ class Driver:
             seen = [d.sampled_value if d.sampled_value is not None else fallback[segment.run_id, d.index]
                     for d in segment.decisions]
             found = gae(seen, outcome, self.settings.lam)
-            runs[segment.run_id] = [
-                (d.index, v, a)
-                for d, v, a in zip(segment.decisions, seen, found, strict=True)
-            ]
+            raw_runs[segment.run_id] = (segment.character, list(zip(segment.decisions, seen, found, strict=True)))
             returns += [outcome] * len(seen)
             values += seen
-            gaes += found
-            for d, v in zip(segment.decisions, seen, strict=True):
-                by_act[d.state[0]][0].append(outcome)
-                by_act[d.state[0]][1].append(v)
+            for d, v, a in zip(segment.decisions, seen, found, strict=True):
+                act = d.state[0] if d.state else None
+                by_act[act][0].append(outcome)
+                by_act[act][1].append(v)
+                buckets[segment.character, act].append(a)
+        offsets = (
+            {bucket: sum(vals) / (len(vals) + GAE_SHRINK) for bucket, vals in buckets.items()}
+            if self.settings.ranked_combat
+            else {}
+        )
+        runs, gaes = {}, []
+        by_character_gae = defaultdict(list)
+        for run_id, (character, items) in raw_runs.items():
+            adjusted = []
+            for d, v, a in items:
+                act = d.state[0] if d.state else None
+                debiased = a - offsets.get((character, act), 0.0)
+                adjusted.append((d.index, v, debiased))
+                gaes.append(debiased)
+                by_character_gae[character].append(debiased)
+            runs[run_id] = adjusted
         head = advantage.write(
             self.wave(iteration),
             dict(kind=KIND, lam=self.settings.lam, wave=WAVE, stats={}),
@@ -853,6 +1042,9 @@ class Driver:
             value_std=round(float(np.std(values)), 4),
             return_mean=round(float(np.mean(returns)), 4),
             gae_std=round(float(np.std(gaes)), 4),
+            gae_mean_by_character={
+                c: round(float(np.mean(vals)), 4) for c, vals in sorted(by_character_gae.items())
+            },
             monte_carlo_std=round(float(monte_carlo.std()), 4),
             steps_per_run=round(head["decisions"] / max(head["runs"], 1), 1),
         )
@@ -931,7 +1123,7 @@ class Driver:
             else batches.wave_shares(macros)
         )
         # At the decisions' shares a pass of ⌈ΣN / B⌉ logical batches sees every wave about once.
-        updates = batches.pass_updates(macros, learner.config.logical_batch_size)
+        updates = None if settings.ranked_combat else batches.pass_updates(macros, learner.config.logical_batch_size)
         started = time.monotonic()
         told = lambda update: self.history.append_update(  # noqa: E731
             update,
@@ -945,17 +1137,16 @@ class Driver:
             and policy_digest(learner.model) == summary["policy_digest"]
             and (not joint or bool(summary["fight_groups"].get("distributions")))
         )
-        anchored = (
-            self.policy / "current"
-            if (self.policy / "current").exists()
-            else Path(settings.checkpoint)
+        anchored = next(
+            (path for path in (self.policy / "current", self.policy / "initial") if path.exists()),
+            Path(settings.checkpoint),
         )
         reference = (
             clipped.Reference.recorded()
             if recorded
             else clipped.Reference.load(anchored, self.device)
         )
-        kl, budgets = settings.kl, None
+        kl, budgets, advantage_scales = settings.kl, None, None
         if joint:
             kl = {
                 WAVE: settings.kl,
@@ -964,6 +1155,11 @@ class Driver:
             budgets = {
                 fight_waves.WAVE: min(FIGHT_TOKEN_BUDGET, learner.config.token_budget)
             }
+            if settings.ranked_combat and settings.outside_pg_scale != 1.0:
+                advantage_scales = {
+                    WAVE: settings.outside_pg_scale,
+                    fight_waves.WAVE: 1.0,
+                }
         cleared = self._fresh_momentum(iteration)
         metrics = grpo.group_update(
             learner,
@@ -975,9 +1171,11 @@ class Driver:
             window_shards=settings.window_shards,
             shares=shares,
             on_update=told,
+            once=settings.ranked_combat,
             accumulate=accumulate,
             budgets=budgets,
             phase_weights=settings.phase_weights,
+            advantage_scales=advantage_scales,
         )
         del reference
         self.release()
@@ -1071,11 +1269,12 @@ class Driver:
         seeds = json.loads(Path(self.settings.dev_seeds).read_text())
         seeds = {c: seeds[c] for c in self.settings.characters}
         validate_evaluation_seeds(seeds, self.learner.checkpoint_metadata)
-        directory = self.output / "eval" / f"round-{iteration:04d}"
+        directory = self.output / "eval" / ("initial" if iteration is None else f"round-{iteration:04d}")
         runner = RolloutRunner(
             self.learner.model,
             self.learner.vocabulary,
             precision="fp32",
+            version=self.learner.policy_version,
             ascension=self.learner.config.ascension,
         )
         with self.samplers() as pool:
@@ -1086,24 +1285,48 @@ class Driver:
             )
         result = evaluate_runs(json.loads(Path(path).read_text()) for path in paths)
         write_json(directory / "report.json", result)
+        if iteration is not None and self.settings.ranked_combat:
+            from main.play.evaluation import compare_evaluations
+
+            paired = compare_evaluations([self.output / "eval" / "initial", directory])
+            write_json(directory / "paired.json", paired)
         return result
 
     def refresh_prices(self, iteration):
         from main.learn.potion_collect import collect
+        from main.play.potion_points import DISABLED
         from main.play.rollout import policy_digest
 
-        labels = collect(
-            self.learner,
-            self.output / "price-points",
-            self.output / "prices" / f"labels-{iteration:04d}",
-            self.price_versions.accepted,
-            self.base_engine,
-            pairs=self.settings.price_pairs,
-            excluded=excluded_seeds(self.settings.exclude_seeds),
-        )
+        ranked = self.settings.ranked_combat
+        included = None
+        number = iteration
+        if ranked:
+            number = 0 if iteration is None else iteration + 1
+            count = (2 * self.settings.price_pairs + len(self.settings.characters) - 1) // len(self.settings.characters)
+            disabled = self.price_points / DISABLED
+            disabled.unlink(missing_ok=True)
+            try:
+                directory = self.preparation_wave(f"price-{number:04d}", count)
+            finally:
+                self.price_points.mkdir(parents=True, exist_ok=True)
+                disabled.write_text("")
+            included = seeds_of(directory / "metadata" / "seeds.json")
+        with self.samplers() as pool:
+            labels = collect(
+                self.learner,
+                self.price_points,
+                self.output / "prices" / f"labels-{number:04d}",
+                self.price_versions.accepted,
+                self.base_engine,
+                pairs=self.settings.price_pairs,
+                excluded=excluded_seeds(self.settings.exclude_seeds),
+                included=included,
+                actual_hp=False,
+                samplers=pool,
+            )
         return self.price_versions.refresh(
             labels,
-            round_number=iteration,
+            round_number=number,
             policy_digest=policy_digest(self.learner.model),
         )
 
@@ -1118,6 +1341,7 @@ class Driver:
                 drop_uniform=DROP_UNIFORM and pushed,
                 reward_to_go=self.settings.fight_reward_to_go and pushed,
                 held=not pushed,
+                ranked=self.settings.ranked_combat,
             )
         )
 
@@ -1185,7 +1409,7 @@ class Driver:
             version = self.record(
                 iteration, "price_version", self.price_versions.version
             )
-        self.prices = costs.ByEnemies(self.price_versions.snapshot(version))
+        self.prices = self.prices_for(version)
         self.record(iteration, "settings", dict(asdict(settings), turn=JOINT))
         sampled = self.step(iteration, "sample", self.sample)
         fought = self.step(iteration, "fight_sample", self.sample_joint_fights)
@@ -1243,6 +1467,8 @@ class Driver:
                 processes=self.settings.processes,
                 bias_budget=bias_budget(self.learner.model.config),
             )
+            if self.settings.ranked_combat and not self.resumed:
+                self.prepare()
             self.history.status("running", updates=self.learner.updates)
             for iteration in range(iterations):
                 if not self.entry(iteration).get("complete"):

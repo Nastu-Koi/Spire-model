@@ -306,7 +306,7 @@ def _muon_parameter_ids(model):
 def _adamw_groups(named_parameters, config):
     grouped = defaultdict(list)
     for name, parameter in named_parameters:
-        head = name.startswith(("query", "key"))
+        head = name.startswith(("query", "key", "outside_query", "outside_key"))
         family = "embedding" if is_table(name) else "head" if head else "backbone"
         decay = parameter.ndim >= 2 and not any(
             label in name for label in ("norm", "symbol", "field", "relation", "floor")

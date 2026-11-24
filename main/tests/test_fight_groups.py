@@ -10,7 +10,7 @@ from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS
 from main.iterate import WAVE as RUNS, fight_cost, sample_runs
 from main.play import digests
-from main.play.fight_groups import (THIN, WAVE, candidates, group_name, jobs, pick, quotas, read_picks,
+from main.play.fight_groups import (THIN, WAVE, candidates, group_name, jobs, pick, pick_by_character, quotas, read_picks,
                                     sample_fight_groups)
 from main.play.fights import ROW, SAVES, fight_rows
 from main.play.groups import groups_summary
@@ -27,6 +27,17 @@ def test_the_kinds_share_the_fights_three_four_four():
     assert quotas(0) == dict(normal=0, elite=0, boss=0)
     assert quotas(1) == dict(normal=0, elite=1, boss=0)
     assert all(sum(quotas(count).values()) == count for count in range(100))
+
+
+def test_ranked_plan_picks_sixty_four_distinct_entries_with_role_coverage():
+    shares = dict(normal=2, elite=4, boss=5)
+    rows = [dict(fight(i, kind, 30, run=f"{character}-{kind}-{i}"), character=character)
+            for kind in shares for character in CHARACTERS for i in range(12)]
+    picked, account = pick_by_character(rows, 64, flat, "fixed", 0.5, shares, CHARACTERS)
+    assert len({group_name(row) for row in picked}) == 64
+    assert account["by_kind"] == dict(normal=12, elite=23, boss=29)
+    assert set(account["by_character"]) == set(CHARACTERS)
+    assert len(jobs(picked, dict(boss=16))) == 744
 
 
 def fight(number, kind, cost, died=False, event=False, run=None):
@@ -358,3 +369,21 @@ def test_a_cut_off_wave_of_fight_groups_goes_on_with_its_pick(tmp_path):
         sample_fight_groups(Idle(), greedy, directory, 4, cost=fight_cost, key="k")
     with pytest.raises(ValueError, match="two segments"):
         sample_fight_groups(Idle(), fights, directory, 4, cost=fight_cost, key="k", size=1)
+
+
+def test_ranked_refill_uses_new_entries_and_reloads_the_same_plan(tmp_path):
+    policy = learner()
+    seeds = {character: [f"{character}-seed"] for character in CHARACTERS}
+    options = dict(cost=fight_cost, key="test:ranked", size=2, target_macros=30,
+                   characters=CHARACTERS)
+    with Samplers(chain, policy.model, policy.vocabulary, engines=2) as pool:
+        sample_runs(pool, runner(policy, greedy_fights=True), seeds, tmp_path, None, fight_entries=True)
+        first = sample_fight_groups(pool, runner(policy), tmp_path, 1, **options)["fight_groups"]
+        saved = read_picks(tmp_path / WAVE)
+        assert saved["batches"][0][0]["path"] != saved["batches"][1][0]["path"]
+        assert first["unique_entries"] > first["picks"]["picked"]
+        (tmp_path / WAVE / "summary.json").unlink()
+        again = sample_fight_groups(Idle(), runner(policy), tmp_path, 1, **options)["fight_groups"]
+    assert again["resumed"] == first["written"]
+    assert again["entry_groups"] == first["entry_groups"]
+    assert read_picks(tmp_path / WAVE) == saved

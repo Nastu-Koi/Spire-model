@@ -253,6 +253,13 @@ def compare_evaluations(directories, head=60):
     if len(directories) == 2:
         first, second = outcomes
         report["paired"] = paired_comparison(first, second)
+        report["paired"]["by_character"] = {
+            character: paired_comparison(
+                {key: row for key, row in first.items() if key[0] == character},
+                {key: row for key, row in second.items() if key[0] == character},
+            )
+            for character in CHARACTERS if any(key[0] == character for key in first.keys() | second.keys())
+        }
         report["paired"]["head"] = dict(
             seeds_per_character=head,
             **paired_comparison({key: value for key, value in first.items() if value["index"] < head},

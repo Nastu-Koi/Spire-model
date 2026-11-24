@@ -1,8 +1,8 @@
-"""Version 6: typed entities, contextual rule reads and a detached value head."""
+"""Version 7 (and legacy v6): single-stack attention, detached value head, and optional phase-split action heads."""
 
 import math
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import numpy as np
 import torch
 from torch import nn
@@ -513,10 +513,39 @@ class PolicyNetwork(nn.Module):
         self.key = nn.Linear(d, d, bias=False)
         self.query_norm = nn.RMSNorm(d)
         self.key_norm = nn.RMSNorm(d)
+        if config.split_phase_heads:
+            self.outside_query = nn.Linear(d, d, bias=False)
+            self.outside_key = nn.Linear(d, d, bias=False)
+            self.outside_query_norm = nn.RMSNorm(d)
+            self.outside_key_norm = nn.RMSNorm(d)
+        else:
+            self.outside_query = None
+            self.outside_key = None
+            self.outside_query_norm = None
+            self.outside_key_norm = None
         self.value_head = ValueHead(d)
         self.encoder_calls = 0
         self.decoder_calls = 0
         self._graphs = None
+
+    def enable_phase_heads(self):
+        """Hot-clone separate outside query/key heads from the shared action head with 0 drift."""
+        if self.config.split_phase_heads:
+            return self
+        d = self.config.hidden_size
+        device, dtype = self.query.weight.device, self.query.weight.dtype
+        self.config = replace(self.config, split_phase_heads=True)
+        self.outside_query = nn.Linear(d, d, bias=False, device=device, dtype=dtype)
+        self.outside_key = nn.Linear(d, d, bias=False, device=device, dtype=dtype)
+        self.outside_query_norm = nn.RMSNorm(d, device=device, dtype=self.query_norm.weight.dtype)
+        self.outside_key_norm = nn.RMSNorm(d, device=device, dtype=self.key_norm.weight.dtype)
+        with torch.no_grad():
+            self.outside_query.weight.copy_(self.query.weight)
+            self.outside_key.weight.copy_(self.key.weight)
+            self.outside_query_norm.weight.copy_(self.query_norm.weight)
+            self.outside_key_norm.weight.copy_(self.key_norm.weight)
+        self._graphs = None
+        return self
 
     @property
     def device(self):
@@ -706,7 +735,7 @@ class PolicyNetwork(nn.Module):
         batch = collate(observations, vocabulary, pad_to).to(self.device)
         hidden = self.hidden(batch)
         actions = self._actions(hidden, batch)
-        keys = self._keys(actions)
+        keys = self._keys(actions, getattr(batch, "in_combat", None), getattr(batch, "phase_mode", None))
         result = []
         for b, obs in enumerate(observations):
             count = len(obs.action_indices)
@@ -732,11 +761,27 @@ class PolicyNetwork(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             return head(x.float())
 
-    def _query(self, state):
-        return self.query_norm(self._heads(self.query, state))
+    def _query(self, state, in_combat=None, phase_mode=None):
+        if not self.config.split_phase_heads or (in_combat is None and phase_mode is None) or phase_mode == "combat":
+            return self.query_norm(self._heads(self.query, state))
+        if phase_mode == "outside":
+            return self.outside_query_norm(self._heads(self.outside_query, state))
+        combat_q = self.query_norm(self._heads(self.query, state))
+        outside_q = self.outside_query_norm(self._heads(self.outside_query, state))
+        return torch.where(in_combat.to(device=state.device, dtype=torch.bool).unsqueeze(-1), combat_q, outside_q)
 
-    def _keys(self, actions):
-        return self.key_norm(self._heads(self.key, actions))
+    def _keys(self, actions, in_combat=None, phase_mode=None):
+        if not self.config.split_phase_heads or (in_combat is None and phase_mode is None) or phase_mode == "combat":
+            return self.key_norm(self._heads(self.key, actions))
+        if phase_mode == "outside":
+            return self.outside_key_norm(self._heads(self.outside_key, actions))
+        combat_k = self.key_norm(self._heads(self.key, actions))
+        outside_k = self.outside_key_norm(self._heads(self.outside_key, actions))
+        return torch.where(
+            in_combat.to(device=actions.device, dtype=torch.bool).view(-1, 1, 1),
+            combat_k,
+            outside_k,
+        )
 
     def _score(self, queries, keys, masks):
         with torch.autocast(device_type=queries.device.type, enabled=False):
@@ -771,7 +816,14 @@ class PolicyNetwork(nn.Module):
                 for mask in legal_masks
             ]
         )
-        logits = self._score(self._query(state), keys, masks)
+        flags = [bool(encoded.observation.in_combat) for encoded in encoded_list]
+        phase_mode = "combat" if all(flags) else "outside" if not any(flags) else "mixed"
+        in_combat = (
+            torch.tensor(flags, dtype=torch.bool, device=state.device)
+            if self.config.split_phase_heads and phase_mode == "mixed"
+            else None
+        )
+        logits = self._score(self._query(state, in_combat, phase_mode), keys, masks)
         return [
             DecisionOutput(logits[index, : encoded.actions.shape[0]])
             for index, encoded in enumerate(encoded_list)
@@ -782,8 +834,10 @@ class PolicyNetwork(nn.Module):
         hidden = self.hidden(batch)
         self.decoder_calls += len(batch.lengths)
         state = hidden[:, 0]
-        keys = self._keys(self._actions(hidden, batch))
-        return self._score(self._query(state), keys, prepared.masks)
+        in_combat = getattr(batch, "in_combat", None)
+        phase_mode = getattr(batch, "phase_mode", None)
+        keys = self._keys(self._actions(hidden, batch), in_combat, phase_mode)
+        return self._score(self._query(state, in_combat, phase_mode), keys, prepared.masks)
 
     @staticmethod
     def _tempered(logits, prepared, temperatures):
@@ -862,8 +916,10 @@ class PolicyNetwork(nn.Module):
         laps = Laps()
         self.decoder_calls += len(batch.lengths)
         state = hidden[:, 0]
-        keys = self._keys(self._actions(hidden, batch))
-        scores = self._score(self._query(state), keys, decisions.masks)
+        in_combat = getattr(batch, "in_combat", None)
+        phase_mode = getattr(batch, "phase_mode", None)
+        keys = self._keys(self._actions(hidden, batch), in_combat, phase_mode)
+        scores = self._score(self._query(state, in_combat, phase_mode), keys, decisions.masks)
         temperature = torch.as_tensor(
             temperature, dtype=scores.dtype, device=scores.device
         )

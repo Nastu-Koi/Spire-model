@@ -11,7 +11,16 @@ from main.data.shards import samples
 from main.env.protocol import CHARACTERS
 from main.learn import advantage, batches, costs, streams
 from main.learn.clipped import with_advantages
-from main.learn.fight_groups import KIND, advantages, describe, wave_advantages, wave_steps
+from main.learn.fight_groups import (
+    ALIVE_BAND,
+    NON_LETHAL_SCALE,
+    KIND,
+    advantages,
+    describe,
+    rank_labels,
+    wave_advantages,
+    wave_steps,
+)
 from main.learn.segments import Decision, Segment
 from main.play.fight_groups import WAVE, sample_fight_groups
 from main.play.fights import FILE, fight_rows
@@ -63,6 +72,75 @@ def uniform_group(name="n", kind="normal"):
 
 def by_decision(runs):
     return {(run, index): (value, adv) for run, entries in runs.items() for index, value, adv in entries}
+
+
+def test_ranked_midrank_zero_centers_and_penalizes_majority_death_branches():
+    # Mixed alive/dead: c(-2) and b(-3) tie within ALIVE_BAND=2.0 above a(-30) above loss(died).
+    results = dict(loss=(False, 0.0, None), a=(True, 30.0, None), b=(True, 3.0, None), c=(True, 2.0, None))
+    labels = rank_labels(results, results)
+    assert sum(labels.values()) == pytest.approx(0.0)
+    assert labels["loss"] == pytest.approx(-1.0)
+    assert labels["a"] == pytest.approx(-1.0 / 3.0)
+    assert labels["b"] == labels["c"] == pytest.approx(2.0 / 3.0)
+
+    # Majority death (5 dead, 3 alive): sum is strictly 0 and fatal tree branch gets negative advantage.
+    members = [
+        *[segment(f"m-{k}", "m", "loss", [("root", "fatal"), (f"d-{k}", "x")]) for k in range(4)],
+        segment("m-4", "m", "loss", [("root", "risky"), ("r-0", "x")]),
+        *[segment(f"m-{k}", "m", "reached", [("root", "risky"), (f"r-{k}", "x")]) for k in range(5, 8)],
+    ]
+    rows = [
+        *[record(f"m-{k}", "m", died=True) for k in range(5)],
+        *[record(f"m-{k}", "m", exit=40) for k in range(5, 8)],
+    ]
+    runs, _ = wave_advantages(members, rows, costs.FIXED, ranked=True)
+    found = by_decision(runs)
+    assert found["m-0", 0][1] < 0.0  # 100% fatal action is strictly penalized
+    assert found["m-5", 0][1] > 0.0
+    assert sum(found[f"m-{k}", 0][1] for k in range(8)) == pytest.approx(0.0)
+
+    # Outlier invariance and mixed-group death tie preservation:
+    members, rows = elite_group()
+    before, _ = wave_advantages(members, rows, costs.FIXED, ranked=True)
+    rows[3].update(enemy_hp=99, enemy_peak=100)
+    rows[1]["exit_hp"] = 4
+    after, _ = wave_advantages(members, rows, costs.FIXED, ranked=True)
+    assert before == after
+    assert by_decision(before)["e-0", 1][1] == 0.0
+
+
+def test_ranked_boss_hp_relief_deadband_and_all_died_progress():
+    # Final boss (RUN_ENDING): all surviving segments tie at 0 advantage regardless of exit/last HP.
+    final_members = [segment(f"f-{k}", "f", "win", [("f0", "ab"[k])]) for k in range(2)]
+    final_rows = [
+        record("f-0", "f", kind="boss", act=3, entry=70, exit=None, last=68),
+        record("f-1", "f", kind="boss", act=3, entry=70, exit=None, last=5),
+    ]
+    runs, stats = wave_advantages(final_members, final_rows, costs.OPPORTUNITY_FIXED, ranked=True)
+    assert stats["uniform_groups"] == 1
+    assert all(adv == 0.0 for entries in runs.values() for _, _, adv in entries)
+
+    # All-alive within ALIVE_BAND=2.0 -> 0 advantage; beyond ALIVE_BAND -> scaled by NON_LETHAL_SCALE.
+    close_members = [segment(f"n-{k}", "n", "reached", [("n0", "ab"[k])]) for k in range(2)]
+    close_rows = [record("n-0", "n", kind="normal", exit=45), record("n-1", "n", kind="normal", exit=44)]
+    close_runs, close_stats = wave_advantages(close_members, close_rows, costs.FIXED, ranked=True)
+    assert close_stats["uniform_groups"] == 1
+    assert by_decision(close_runs)["n-0", 0][1] == 0.0
+
+    wide_rows = [record("n-0", "n", kind="normal", exit=48), record("n-1", "n", kind="normal", exit=30)]
+    wide_runs, _ = wave_advantages(close_members, wide_rows, costs.FIXED, ranked=True)
+    assert by_decision(wide_runs)["n-0", 0][1] == pytest.approx(NON_LETHAL_SCALE)
+    assert by_decision(wide_runs)["n-1", 0][1] == pytest.approx(-NON_LETHAL_SCALE)
+
+    # All-died with enemy_peak recorded: nearly killing the boss beats dying early.
+    dead_members = [segment(f"d-{k}", "d", "loss", [("d0", "ab"[k])]) for k in range(2)]
+    dead_rows = [
+        dict(record("d-0", "d", kind="boss", act=2, died=True), enemy_hp=4, enemy_peak=100),
+        dict(record("d-1", "d", kind="boss", act=2, died=True), enemy_hp=85, enemy_peak=100),
+    ]
+    dead_runs, _ = wave_advantages(dead_members, dead_rows, costs.FIXED, ranked=True)
+    assert by_decision(dead_runs)["d-0", 0][1] == pytest.approx(NON_LETHAL_SCALE)
+    assert by_decision(dead_runs)["d-1", 0][1] == pytest.approx(-NON_LETHAL_SCALE)
 
 
 def test_a_groups_mean_is_the_baseline_and_its_shared_prefix_gives_each_action_its_own():
@@ -344,6 +422,16 @@ def test_with_rewards_to_go_the_shared_prefix_keeps_its_tree():
     # Up to where they part the segments' costs are the same: the node compares the costs after it.
     assert all(found[run, 0] == tree_only[run, 0] for run in "abc")
     assert found["a", 3] == pytest.approx((-1.1, 1.05))
+
+
+def test_ranked_reward_to_go_scores_from_the_round_start():
+    members, rows, steps = to_go_group()
+    found = by_decision(wave_advantages(members, rows, costs.FIXED, to_go=steps, ranked=True)[0])
+    assert found["a", 0] == found["a", 1]
+    assert found["c", 3] == (0, 0)
+    assert all(-1.0 <= a <= 1.0 for _, a in found.values())
+    assert found["a", 3] == (0, 1.0)
+    assert found["c", 2] == (0, -1.0)
 
 
 def test_rewards_to_go_need_the_potions_the_record_says_were_drunk():

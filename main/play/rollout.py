@@ -218,11 +218,20 @@ class RolloutRunner:
             if temperatures is None
             else dict(temperatures)
         )
-        if set(temperatures) != {"combat", "other"} or not all(
-            t > 0 for t in temperatures.values()
+        allowed_temperatures = {
+            "combat",
+            "other",
+            "combat_normal",
+            "combat_elite",
+            "combat_boss",
+        }
+        if (
+            not {"combat", "other"} <= set(temperatures)
+            or not set(temperatures) <= allowed_temperatures
+            or not all(t > 0 for t in temperatures.values())
         ):
             raise ValueError(
-                "The sampling temperatures must be positive, one for fights and one for the rest"
+                "The sampling temperatures must be positive, with combat, other, and optional combat_<kind>"
             )
         if type(greedy_fights) is not bool:
             raise ValueError("Greedy fights are on or off")
@@ -260,7 +269,7 @@ class RolloutRunner:
             self._digest = policy_digest(self.model)
         return self._digest
 
-    def temperature_for(self, frame, sample=True, fight=None):
+    def temperature_for(self, frame, sample=True, fight=None, fight_kind=None):
         """The temperature a decision of `frame` is drawn at: a fight's or the rest's.
         `fight` is the fight the decision belongs to (`saves.FightTracker`): a fight is
         what the engine's encounter events bound, so a selection made inside one (a
@@ -274,7 +283,11 @@ class RolloutRunner:
         if self.greedy_fights and fight is not None:
             return None
         inside = fight is not None or frame["public"]["phase"] == "combat"
-        return self.temperatures["combat" if inside else "other"]
+        if inside:
+            if fight_kind and f"combat_{fight_kind}" in self.temperatures:
+                return self.temperatures[f"combat_{fight_kind}"]
+            return self.temperatures["combat"]
+        return self.temperatures["other"]
 
     def run(
         self,
@@ -383,7 +396,7 @@ class RolloutRunner:
         def choose(frame, fight, *, sample, with_value):
             if hasattr(policy, "set_fight"):
                 policy.set_fight(fight is not None)
-            temperature = self.temperature_for(frame, sample, fight)
+            temperature = self.temperature_for(frame, sample, fight, fights.kind)
             if temperature is None:
                 # A fight's decision with greedy fights: the most likely action, as a
                 # greedy run takes it, scored at 1.
@@ -504,12 +517,12 @@ class RolloutRunner:
                     with timed("cleaning"):
                         frame = clean_frame(frame)
                     act, floor, length = stand(frame)
-                    from main.play.fights import state as public_inventory
-
-                    trace["cut_state"] = public_inventory(frame)
                     if until_act is not None and act is not None and act >= until_act:
+                        from main.play.fights import state as public_inventory
+
                         # The first decision of the act the segment stops at belongs to
                         # the next segment; the save there is where it goes on from.
+                        trace["cut_state"] = public_inventory(frame)
                         trace["save"] = dict(at="act", save=continue_save(engine))
                         if log is not None:
                             log.passed(frame, None)

@@ -1,4 +1,4 @@
-"""Batched FP32 scoring of already-cleaned rollout frames with frozen source."""
+"""Batched FP32 scoring of public rollout frames with frozen source."""
 
 import argparse
 from functools import partial
@@ -21,7 +21,7 @@ def main():
     sys.path.insert(0, str(root))
     import torch
     import main as package
-    from main.encoding.representation import observation
+    from frozen_teacher_view import observation
     from main.network.checkpoint import load_model
     from main.network.policy import prepare_decisions
 
@@ -30,7 +30,7 @@ def main():
     torch.set_num_threads(4)
     model, vocabulary, manifest = load_model(checkpoint, args.device)
     model.eval()
-    observe = partial(observation, cleaned=True, **vocabulary.reading)
+    observe = partial(observation, **vocabulary.reading)
     if args.cache_tables:
         from frozen_table_keys import install
         from main.encoding.fields import FieldRow

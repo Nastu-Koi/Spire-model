@@ -12,6 +12,7 @@ from main.play.digests import frame_key
 from main.play.fights import state as fight_state
 
 POINTS, BRANCHES, RESULTS = "points", "branches", "branches.jsonl.gz"
+DISABLED = "disabled"
 # The acts' anchors, under the points; in a branch's save, how to come to its point again.
 ANCHORS, REPLAY = "anchors", "potion_point_replay"
 # How long a replay waits on the engine's waiting frames, as the runner does.
@@ -81,9 +82,10 @@ class PointEngine:
 
     def reset(self, character, seed, ascension):
         frame = self.inner.reset(character, seed, ascension)
+        enabled = self.seeds is not None or not (self.directory / DISABLED).exists()
         self.active = (
             (character, str(seed), ascension)
-            if self.seeds is None or (character, str(seed)) in self.seeds
+            if enabled and (self.seeds is None or (character, str(seed)) in self.seeds)
             else None
         )
         self.tracker, self.after_fight, self.count = FightTracker(), False, 0

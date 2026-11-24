@@ -67,14 +67,41 @@ def frameless(run):
     return sum("steps" not in macro for macro in run["macros"])
 
 
-def line(run, decisions):
+def step_info(macro, first_frame):
+    """(player_round, potions_drunk) of a macro-action whose first step's unpacked frame is `first_frame`."""
+    from main.play.fights import potion_of
+    from main.play.rollout import _unpack
+
+    shown = None
+    for entity in first_frame["public"]["entities"]:
+        if entity.get("entity_type") == "player":
+            found = entity.get("round")
+            shown = found if type(found) is int else None
+            break
+    drunk = []
+    for index, step in enumerate(macro["steps"]):
+        if index == 0:
+            frame = first_frame
+        elif isinstance(step["frame"], (bytes, bytearray)):
+            frame = _unpack(step["frame"])
+        else:
+            frame = step["frame"]
+        chosen = next((c for c in frame["legal"]["candidates"] if c["candidate_ref"] == step["candidate_ref"]), None)
+        if chosen is not None and chosen.get("verb") == "USE_POTION":
+            drunk.append(potion_of(frame, chosen))
+    return shown, drunk
+
+
+def line(run, decisions, *, steps=None):
     """A segment's line of its wave's digest, as a gzip member: the members of a wave's
     segments, written one after another, read back as one gzip file. `frameless` counts
     the macro-actions it has no line for (`frameless`)."""
-    text = json.dumps(dict(run_id=run["run_id"], group=run["group"], character=run["character"],
-                           outcome=run["outcome"], ascension=run.get("ascension"), decisions=decisions,
-                           frameless=frameless(run)),
-                      ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    payload = dict(run_id=run["run_id"], group=run["group"], character=run["character"],
+                   outcome=run["outcome"], ascension=run.get("ascension"), decisions=decisions,
+                   frameless=frameless(run))
+    if steps is not None:
+        payload["steps"] = steps
+    text = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     return gzip.compress((text + "\n").encode("utf-8"), compresslevel=6, mtime=0)
 
 

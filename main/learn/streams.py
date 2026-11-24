@@ -115,10 +115,11 @@ class Joint:
     begin anew when they end. `seen` keeps what weighing reported of every batch, by
     stream, and `last` the latest."""
 
-    def __init__(self, streams, primary, updates=None):
+    def __init__(self, streams, primary, updates=None, *, once=False):
         if updates is not None and updates < 1:
             raise ValueError("A pass makes at least one update")
         self.streams, self.primary, self.updates = streams, primary, updates
+        self.once = once
         self.seen = {name: [] for name in streams}
         self.last = {}
         self.batches = self._batches()
@@ -130,21 +131,28 @@ class Joint:
         self.batches.close()
 
     def _batches(self):
-        sources = {name: (_again(factory) if name != self.primary or self.updates is not None else iter(factory()))
+        sources = {name: (_again(factory) if not self.once and (name != self.primary or self.updates is not None)
+                          else iter(factory()))
                    for name, (factory, _) in self.streams.items()}
         try:
             count = 0
             while self.updates is None or count < self.updates:
                 parts = []
+                if self.once:
+                    self.last.clear()
                 for name, (_, weigh) in self.streams.items():
                     batch = next(sources[name], None)
                     if batch is None:
+                        if self.once:
+                            continue
                         return
                     weighted, done = weigh(batch)
                     if done is not None:
                         self.seen[name].append(done)
                         self.last[name] = done
                     parts += weighted
+                if self.once and not parts:
+                    return
                 count += 1
                 yield parts
         finally:

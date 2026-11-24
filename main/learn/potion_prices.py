@@ -265,7 +265,7 @@ def to_json(prices):
 
 def from_json(data):
     kind = data.get("kind")
-    if kind == "potion-mlp-v1":
+    if kind in ("potion-mlp-v1", "potion-mlp-v2"):
         from main.learn.potion_model import MLPPrices
 
         return MLPPrices.from_json(data)

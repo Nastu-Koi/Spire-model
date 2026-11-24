@@ -62,7 +62,9 @@ def test_rl_gate_is_checked_before_any_engine_is_created(tmp_path):
     assert not calls
 
 
-def test_joint_round_and_restart_publish_value_state_once(tmp_path):
+@pytest.mark.parametrize("ranked", [False, True])
+def test_joint_round_and_restart_publish_value_state_once(tmp_path, ranked):
+    import json
     from main.tests.journeys import learner, Journey
     from main.play.rollout import policy_digest
     from main.learn.trainer import Learner
@@ -74,9 +76,12 @@ def test_joint_round_and_restart_publish_value_state_once(tmp_path):
         explained=0.2,
         ascension=9,
         policy_digest=policy_digest(source.model),
+        seeds={"Defect": ["held"]},
     )
     checkpoint = tmp_path / "source"
     source.save(checkpoint)
+    dev = tmp_path / "dev.json"
+    dev.write_text(json.dumps({"Defect": ["dev-1", "dev-2"]}))
     settings = Settings(
         checkpoint=str(checkpoint),
         runs_per_character=2,
@@ -86,6 +91,10 @@ def test_joint_round_and_restart_publish_value_state_once(tmp_path):
         fight_groups=1,
         ascensions=[9, 9],
         archive_every=1,
+        ranked_combat=ranked,
+        dev_seeds=str(dev) if ranked else None,
+        price_pairs=4,
+        eval_every=1 if ranked else 20,
     )
 
     def build():
@@ -100,7 +109,18 @@ def test_joint_round_and_restart_publish_value_state_once(tmp_path):
 
     state = build().run(1)
     assert state["iterations"]["0"]["complete"]
+    if ranked:
+        assert set(state["preflight"]) == {"value", "baseline", "prices"}
+        row = state["iterations"]["0"]
+        assert row["fight_advantages"]["objective"] == "rank-midrank-v2"
+        assert "gae_mean_by_character" in row["advantages"]
+        for wave, count in row["update"]["collected_macros"].items():
+            assert row["update"]["waves"][wave]["samples"] == count
+        paired = json.loads((tmp_path / "run/eval/round-0000/paired.json").read_text())
+        assert paired["paired"]["by_character"]["Defect"]["win"]["pairs"] == 2
     current, manifest = Learner.load(tmp_path / "policies/current", "cpu")
+    if ranked:
+        assert current.model.config.split_phase_heads is True
     assert (
         manifest["progress"]["completed_value_iteration"] == 0
         and current.model.value_steps > 0
@@ -110,3 +130,64 @@ def test_joint_round_and_restart_publish_value_state_once(tmp_path):
     assert build().run(1)["iterations"]["0"]["complete"]
     after, _ = Learner.load(tmp_path / "policies/current", "cpu")
     assert policy_digest(after.model) == before and after.model.value_steps == steps
+
+
+def test_split_phase_heads_clones_with_zero_drift_and_routes_gradients():
+    import copy
+    import torch
+    from main.tests.journeys import Journey, learner
+    from main.play.rollout import RolloutRunner
+    from main.network.policy import prepare_replay
+    from main.data.shards import samples
+
+    source = learner()
+    runner = RolloutRunner(source.model, source.vocabulary, ascension=source.config.ascension)
+    run = runner.run(Journey(), "Defect", "phase-split", sample=False)
+    items = samples([run])
+    assert any(item.fight for item in items) and any(not item.fight for item in items)
+
+    base = source.model.eval()
+    cloned = copy.deepcopy(base).enable_phase_heads().eval()
+
+    prepared = prepare_replay(source.vocabulary, [item.macro["steps"] for item in items])
+    with torch.no_grad():
+        lp_base, ent_base = base.replay(prepared)
+        lp_cloned, ent_cloned = cloned.replay(prepared)
+    torch.testing.assert_close(lp_cloned, lp_base, rtol=0, atol=0)
+    torch.testing.assert_close(ent_cloned, ent_base, rtol=0, atol=0)
+
+    # Outside-only batch runs only outside_query/outside_key (combat head untouched, grad is None).
+    outside_steps = [item.macro["steps"] for item in items if not item.fight]
+    outside_prep = prepare_replay(source.vocabulary, outside_steps)
+    assert outside_prep.batch.phase_mode == "outside"
+    cloned.zero_grad(set_to_none=True)
+    cloned.replay(outside_prep)[0].sum().backward()
+    assert cloned.outside_query.weight.grad is not None and cloned.outside_query.weight.grad.abs().max() > 0
+    assert cloned.query.weight.grad is None
+
+    # Combat-only batch runs only combat query/key (outside head untouched, grad is None).
+    combat_steps = [item.macro["steps"] for item in items if item.fight]
+    combat_prep = prepare_replay(source.vocabulary, combat_steps)
+    assert combat_prep.batch.phase_mode == "combat"
+    cloned.zero_grad(set_to_none=True)
+    cloned.replay(combat_prep)[0].sum().backward()
+    assert cloned.query.weight.grad is not None and cloned.query.weight.grad.abs().max() > 0
+    assert cloned.outside_query.weight.grad is None
+
+    # Wire pack/unpack preserves mixed in_combat routing identically to eager choose.
+    from main.network.policy import prepare_decisions
+    from main.play import wire
+
+    frames = [outside_steps[0][0]["frame"], combat_steps[0][0]["frame"]]
+    obs_eager, dec_eager = prepare_decisions(source.vocabulary, frames, tensors=True)
+    obs_wire, dec_wire = prepare_decisions(source.vocabulary, frames, tensors=False)
+    sent = wire.Sent(0)
+    tables = wire.tables(cloned, 1)
+    unpacked, _ = wire.unpack([wire.pack(dec_wire, obs_wire, sent)], tables)
+    assert unpacked.batch.phase_mode == "mixed"
+    # Mutate outside head so combat vs outside divergence is tested end-to-end across wire.
+    with torch.no_grad():
+        cloned.outside_query.weight.mul_(-1.0)
+        eager_out = cloned.choose(dec_eager, sample=False, distributions=True)
+        wire_out = cloned.choose(unpacked, sample=False, distributions=True)
+    torch.testing.assert_close(wire_out[3], eager_out[3], rtol=1e-5, atol=1e-5)

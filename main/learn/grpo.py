@@ -16,7 +16,8 @@ from main.learn.clipped import CLIP, KL, Clipped, with_advantages
 
 
 def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, window_shards=8, on_update=None,
-                 weight_cap=streams.WEIGHT_CAP, shares=None, accumulate=1, budgets=None, phase_weights="even"):
+                 weight_cap=streams.WEIGHT_CAP, shares=None, accumulate=1, budgets=None, phase_weights="even",
+                 once=False, advantage_scales=None):
     """One pass over a round's waves with the clipped objective (`Clipped`): every logical
     batch draws from each wave's decisions in proportion to `shares` (each wave's share of
     the round's decisions by default, `batches.wave_shares`) at the wave's capped share
@@ -28,7 +29,10 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
     token budget of its own, the profile's for the others. `updates` sets the pass in
     logical batches (`batches.pass_updates` sees every wave about once at the default
     shares); without it the largest wave does. Every `accumulate` logical batches make one
-    optimizer step (`trainer.Learner.fit`). Returns the pass's metrics, with `groups`: what
+    optimizer step (`trainer.Learner.fit`). With `once=True`, every wave is drained in a
+    single pass at its collected macro proportions while `shares` sets each wave's loss
+    weight and `advantage_scales` ({wave: scale}) scales policy-gradient advantages
+    independently of the KL anchor. Returns the pass's metrics, with `groups`: what
     each wave drew from and what the objective saw."""
     if not waves:
         raise ValueError("An update needs at least one wave")
@@ -38,6 +42,11 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
         raise ValueError("Token budgets are of the update's waves")
     coefficients = dict(kl) if isinstance(kl, dict) else dict.fromkeys(waves, kl)
     budgets = budgets or {}
+    adv_scales = dict.fromkeys(waves, 1.0)
+    if advantage_scales is not None:
+        if set(advantage_scales) != set(waves) or any(v <= 0 for v in advantage_scales.values()):
+            raise ValueError("Advantage scales must give a positive scale for every wave")
+        adv_scales = dict(advantage_scales)
     if reference.vocabulary_digest is not None and reference.vocabulary_digest != learner.vocabulary.digest:
         raise ProtocolError("The reference policy has another vocabulary than the policy it anchors")
     config = learner.config
@@ -46,7 +55,10 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
     shares = dict(batches.wave_shares(macros) if shares is None else shares)
     if set(shares) != set(macros):
         raise ValueError("The shares name every wave, nothing else")
-    counts = streams.sizes(config.logical_batch_size, shares)
+    if once and updates is not None:
+        raise ValueError("A single pass drains both waves without an update limit")
+    batch_shares = batches.wave_shares(macros) if once else shares
+    counts = streams.sizes(config.logical_batch_size, batch_shares)
     total = sum(macros.values())
     primary = max(waves, key=lambda name: macros[name])
     window = max(1, window_shards // len(macros))
@@ -58,16 +70,18 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
     parts = {name: (streams.batches(learner, shards,
                                     streams.buffer_weights(shards.source_counts, weight_cap, phase_weights),
                                     counts[name], window, feeders[name], skips[name], budgets.get(name)),
-                    with_advantages(table, name, shards.macros / total))
+                    with_advantages(table, name, shares[name] if once else shards.macros / total,
+                                    advantage_scale=adv_scales[name]))
              for name, (shards, table) in data.items()}
-    joint = streams.Joint(parts, primary, updates)
+    joint = streams.Joint(parts, primary, updates, once=once)
     objective = Clipped(reference.model, clip=clip, kl=kl)
 
     def told(metrics):
         done = joint.last
         on_update(dict(
             metrics, **{f"{name}_loss": metrics["sources"].get(name, {}).get("loss") for name in waves},
-            **{f"{name}_zero_share": done[name]["zero"] / max(done[name]["samples"], 1) for name in waves}))
+            **{f"{name}_zero_share": done[name]["zero"] / max(done[name]["samples"], 1) if name in done else None
+               for name in waves}))
 
     metrics = learner.fit(joint, total=total, on_update=told if on_update else None, objective=objective,
                           accumulate=accumulate)
@@ -88,5 +102,6 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
         waves={name: wave(name, shards) for name, (shards, _) in data.items()},
         losses={name: metrics["sources"].get(name, {}).get("loss") for name in waves},
         weight_cap=weight_cap or None, phase_weights=phase_weights, seen=objective.summary(),
+        **({"advantage_scales": adv_scales} if advantage_scales is not None else {}),
         **({"budgets": dict(budgets)} if budgets else {}))
     return metrics

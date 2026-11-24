@@ -23,11 +23,11 @@ import time
 import orjson
 
 def packer(connection, vocabulary, index):
-    from main.encoding.representation import observation
+    from frozen_teacher_view import observation
     from main.network.policy import prepare_decisions
     from main.play import wire
 
-    observe = partial(observation, cleaned=True, **vocabulary.reading)
+    observe = partial(observation, **vocabulary.reading)
     sent = wire.Sent(index)
     with connection:
         while (command := connection.recv()) is not None:

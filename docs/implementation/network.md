@@ -10,7 +10,7 @@
 
 移动节点有四个可学习查询，结合节点和玩家信息分别读取路线，移动动作显式接收四个结果。全局状态、实体、这些摘要及动作均在第一层前就位。连续 16 层共用同一序列布局。结构 6 的加载路径保留两段主干和上下文规则读取器。
 
-`ValueHead`为两个LayerNorm/Linear/GELU/Linear残差块，加LayerNorm/Linear/tanh。入口detach，`PolicyNetwork.values`在no_grad下取当前主干特征。策略优化器排除所有value_head参数，价值头使用独立AdamW。
+`ValueHead`为两个LayerNorm/Linear/GELU/Linear残差块，加LayerNorm/Linear/tanh。入口detach，`PolicyNetwork.values`在no_grad下取当前主干特征。策略优化器排除所有value_head参数，价值头使用独立AdamW。开启`split_phase_heads`时，网络维护独立的战斗（`query`/`key`）与局外（`outside_query`/`outside_key`）FP32动作打分头，按观察的`in_combat`标记路由；从单头蒸馏检查点启动RL时由`enable_phase_heads()`热克隆权重，保证初始输出分布零漂移。
 
 ## 缓存
 

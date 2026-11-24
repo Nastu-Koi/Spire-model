@@ -1,5 +1,7 @@
 """Detached value-head fitting and student held-out diagnostics."""
 
+import copy
+import hashlib
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -10,11 +12,13 @@ from main.data.shards import RunShards
 from main.learn.loader import stream
 from main.learn.segments import RETURNS, read_waves
 from main.network.model import PolicyNetwork
+from main.play.rollout import precision_context
 
 RATE = 2e-4
 READ_BATCH = 512
 FIT_BATCH = 512
 FIT_WINDOW = 8
+FIT_MAX_EPOCHS = 6
 GAIN = 0.005
 
 
@@ -98,12 +102,13 @@ class Values:
                 for micro, prepared in logical:
                     if prepared is None:
                         continue
-                    values = (
-                        self.model.values(prepared.to(self.device))
-                        .float()
-                        .cpu()
-                        .tolist()
-                    )
+                    with precision_context(self.model, self.config.precision):
+                        values = (
+                            self.model.values(prepared.to(self.device))
+                            .float()
+                            .cpu()
+                            .tolist()
+                        )
                     for item, value in zip(micro, values, strict=True):
                         if not item.fight:
                             table[item.run_id, item.index] = value
@@ -111,60 +116,143 @@ class Values:
             self.model.train(training)
         return table
 
-    def fit(self, shards, vocabulary, returns):
+    def fit(self, shards, vocabulary, returns, *, max_epochs=FIT_MAX_EPOCHS):
         part = replace(self.config, logical_batch_size=FIT_BATCH)
-        total = torch.zeros((), dtype=torch.float64, device=self.device)
-        count = steps = 0
         training = self.model.training
         self.model.eval()
-        # No cross-update feature cache: hidden() reads the present policy weights.
+        state_chunks, target_list, run_ids = [], [], []
+        # Extract present-policy hidden states once; never cached across policy updates.
         try:
-            for logical in stream(
-                shards,
-                vocabulary,
-                part,
-                window_shards=FIT_WINDOW,
-                shuffle=True,
-                skip=fight_keys(shards),
-                first_only=True,
-            ):
-                macros = sum(
-                    sum(not item.fight for item in micro) for micro, _ in logical
-                )
-                if not macros:
-                    continue
-                self.head.zero_grad(set_to_none=True)
-                for micro, prepared in logical:
-                    if prepared is None:
-                        continue
-                    target = torch.tensor(
-                        [returns[item.run_id] for item in micro],
-                        dtype=torch.float32,
-                        device=self.device,
-                    )
-                    mask = torch.tensor(
-                        [not item.fight for item in micro], device=self.device
-                    )
-                    loss = (
-                        (self.model.values(prepared.to(self.device)) - target)
-                        .square()
-                        .masked_fill(~mask, 0)
-                        .sum()
-                    )
-                    (loss / macros).backward()
-                    total += loss.detach()
-                torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
-                self.head.step()
-                count += macros
-                steps += 1
+            with torch.no_grad():
+                for logical in stream(
+                    shards,
+                    vocabulary,
+                    part,
+                    window_shards=FIT_WINDOW,
+                    shuffle=False,
+                    skip=fight_keys(shards),
+                    first_only=True,
+                ):
+                    for micro, prepared in logical:
+                        if prepared is None:
+                            continue
+                        keep = [i for i, item in enumerate(micro) if not item.fight]
+                        if not keep:
+                            continue
+                        with precision_context(self.model, self.config.precision):
+                            hidden = self.model.hidden(prepared.to(self.device).batch)
+                            states = hidden[prepared.first, 0].detach().float()
+                        if len(keep) != len(micro):
+                            idx = torch.tensor(keep, dtype=torch.long, device=self.device)
+                            states = states.index_select(0, idx)
+                        state_chunks.append(states)
+                        for i in keep:
+                            item = micro[i]
+                            target_list.append(returns[item.run_id])
+                            run_ids.append(item.run_id)
         finally:
             self.model.train(training)
+
+        count = len(target_list)
+        if not count:
+            return dict(mse=0.0, steps=0, decisions=0, epochs=0)
+
+        all_states = torch.cat(state_chunks, dim=0)
+        all_targets = torch.tensor(target_list, dtype=torch.float32, device=self.device)
+        del state_chunks
+
+        distinct_runs = sorted(
+            set(run_ids),
+            key=lambda r: hashlib.sha256(f"value-fit-val:{r}".encode()).hexdigest(),
+        )
+        use_holdout = max_epochs > 1 and len(distinct_runs) >= 10
+        if use_holdout:
+            val_runs = set(distinct_runs[: max(1, len(distinct_runs) // 10)])
+            train_idx = torch.tensor(
+                [i for i, r in enumerate(run_ids) if r not in val_runs],
+                dtype=torch.long,
+                device=self.device,
+            )
+            val_idx = torch.tensor(
+                [i for i, r in enumerate(run_ids) if r in val_runs],
+                dtype=torch.long,
+                device=self.device,
+            )
+            epochs = max_epochs
+        else:
+            train_idx = torch.arange(count, dtype=torch.long, device=self.device)
+            val_idx = None
+            epochs = 1
+
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed((self.steps * 1315423911 + count) & 0x7FFFFFFF)
+        best_val = float("inf")
+        best_snapshot = None
+        steps = 0
+        last_train_mse = 0.0
+        epochs_run = 0
+
+        self.net.train()
+        try:
+            for epoch in range(epochs):
+                perm = torch.randperm(len(train_idx), generator=generator).to(self.device)
+                order = train_idx.index_select(0, perm)
+                epoch_loss = torch.zeros((), dtype=torch.float64, device=self.device)
+                for start in range(0, len(order), FIT_BATCH):
+                    batch_idx = order[start : start + FIT_BATCH]
+                    self.head.zero_grad(set_to_none=True)
+                    predicted = self.net(all_states.index_select(0, batch_idx))
+                    target = all_targets.index_select(0, batch_idx)
+                    loss = (predicted - target).square().mean()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+                    self.head.step()
+                    epoch_loss += loss.detach() * len(batch_idx)
+                    steps += 1
+                epochs_run = epoch + 1
+                last_train_mse = float(epoch_loss.item() / max(len(order), 1))
+                if val_idx is not None:
+                    self.net.eval()
+                    with torch.no_grad():
+                        val_pred = self.net(all_states.index_select(0, val_idx))
+                        val_mse = float(
+                            (val_pred - all_targets.index_select(0, val_idx))
+                            .square()
+                            .mean()
+                            .item()
+                        )
+                    self.net.train()
+                    if val_mse + 1e-6 < best_val:
+                        best_val = val_mse
+                        best_snapshot = (
+                            copy.deepcopy(self.net.state_dict()),
+                            copy.deepcopy(self.head.state_dict()),
+                            steps,
+                            last_train_mse,
+                            epochs_run,
+                        )
+                    else:
+                        break
+        finally:
+            self.net.train(training)
+
+        if best_snapshot is not None:
+            head_state, opt_state, steps, last_train_mse, epochs_run = best_snapshot
+            self.net.load_state_dict(head_state)
+            self.head.load_state_dict(opt_state)
+
         self.head.zero_grad(set_to_none=True)
         self.steps += steps
         self.model.value_steps = self.steps
-        return dict(
-            mse=round(total.item() / max(count, 1), 5), steps=steps, decisions=count
+        report = dict(
+            mse=round(last_train_mse, 5),
+            steps=steps,
+            decisions=count,
+            epochs=epochs_run,
         )
+        if best_snapshot is not None:
+            report["val_mse"] = round(best_val, 5)
+        return report
 
 
 def value_reader(checkpoint, model, vocabulary):

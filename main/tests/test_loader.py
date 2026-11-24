@@ -89,3 +89,41 @@ def test_value_pack_only_uses_first_policy_frame(monkeypatch):
     ]
     assert item.macro["steps"] == steps
     assert item._lengths is None
+
+
+def test_first_only_stream_filters_skipped_items_before_batching(monkeypatch):
+    @dataclass
+    class Item:
+        run_id: str
+        index: int
+        macro: dict = None
+        _lengths: object = None
+
+    items = [Item("r", i, {"steps": [{"frame": "first"}]}) for i in range(6)]
+    monkeypatch.setattr(loader, "samples", lambda runs, **kwargs: list(items))
+    monkeypatch.setattr(loader, "batches", lambda kept, *args, **kwargs: [([(kept, "packed")])] if kept else [])
+
+    class SingleWindowShards:
+        weights = None
+        macros = 6
+
+        def window_names(self, shards, shuffle):
+            return [["a"]]
+
+        def read(self, names):
+            return ["run"]
+
+    skip = {("r", 0), ("r", 1), ("r", 2), ("r", 3)}
+    batches = list(
+        loader.stream(
+            SingleWindowShards(),
+            Vocabulary(),
+            Config(loader_workers=0, loader_feeders=1, logical_batch_size=2),
+            window_shards=1,
+            shuffle=False,
+            skip=skip,
+            first_only=True,
+        )
+    )
+    assert len(batches) == 1
+    assert [(item.run_id, item.index) for item in batches[0][0][0]] == [("r", 4), ("r", 5)]

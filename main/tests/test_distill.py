@@ -201,7 +201,8 @@ def test_teacher_only_wave_executes_even_and_odd_seeds_with_teacher(tmp_path):
         sample_round(model, teachers, seeds, tmp_path, 2, **arguments)
 
 
-def test_source_wave_resume_samples_only_missing_games(tmp_path):
+@pytest.mark.parametrize("greedy_teacher", [False, True])
+def test_source_wave_resume_samples_only_missing_games(tmp_path, greedy_teacher):
     student = learner()
     teachers = Teachers()
     seeds = {"Defect": ["finished", "pending"]}
@@ -215,10 +216,13 @@ def test_source_wave_resume_samples_only_missing_games(tmp_path):
         return Journey()
 
     with pytest.raises(RuntimeError, match="interrupted second game"):
-        sample_round(student, teachers, seeds, tmp_path, 1, engine_factory=interrupt)
+        sample_round(student, teachers, seeds, tmp_path, 1, engine_factory=interrupt, greedy_teacher=greedy_teacher)
     started = 0
+    with pytest.raises(ValueError, match="different policy/source/seed identity"):
+        sample_round(student, teachers, seeds, tmp_path, 1, engine_factory=interrupt, greedy_teacher=not greedy_teacher)
+    (tmp_path / "student-value" / "index.jsonl.gz").write_bytes(b"")
     summary = sample_round(
-        student, teachers, seeds, tmp_path, 1, engine_factory=interrupt
+        student, teachers, seeds, tmp_path, 1, engine_factory=interrupt, greedy_teacher=greedy_teacher
     )
     assert started == 1
     assert summary["run"]["written"] == 2 and summary["run"]["resumed"] == 1
@@ -349,11 +353,48 @@ def test_two_round_distillation_saves_value_and_resumes_without_new_games(
         device="cpu",
         seed=0,
         exclude_seeds=[],
-        rounds=2,
+        rounds=1,
     )
+    module.run(args)
+    held_path = tmp_path / "output/held-kd/summary.json"
+    held_before = held_path.read_bytes()
+    args.rounds = 2
+    args.greedy_teacher_from_round = 2
+    rates = tmp_path / "rates.json"
+    rates.write_text(json.dumps(dict(muon=0.001, backbone=1e-5, embedding=0.001, head=3e-5)))
+    args.learning_rates = str(rates)
     result = module.run(args)
     assert result["automatic_rl"] is False
+    assert held_before == held_path.read_bytes()
+    second = tmp_path / "output/round-0002"
+    assert json.loads((second / "summary.json").read_text())["identity"]["greedy_teacher"]
+    shards = RunShards(second / "run")
+    runs = list(shards.runs([name for window in shards.window_names() for name in window]))
+    assert {run["behavior"] for run in runs} == {"source", "student"}
+    for run in runs:
+        greedy = run["behavior"] == "source"
+        assert (run["sampling"] == "argmax") == greedy
+        for macro in run["macros"]:
+            if greedy:
+                assert macro["old_log_prob"] == 0
+            for step in macro["steps"]:
+                if step["forced"]:
+                    continue
+                labels = step["teacher_log_probs"]
+                assert ("log_probs" not in step) == greedy
+                if greedy:
+                    candidates = step["frame"]["legal"]["candidates"]
+                    assert candidates[labels.index(max(labels))]["candidate_ref"] == step["candidate_ref"]
+    args.greedy_teacher_from_round = None
     restored, manifest = Learner.load(tmp_path / "policies/round-0002", "cpu")
+    assert restored.updates > json.loads(
+        (tmp_path / "policies/round-0001/manifest.json").read_bytes()
+    )["progress"]["updates"]
+    assert restored.config.head_lr == 3e-5
+    assert restored.config.embedding_lr == 0.001
+    latest = json.loads((tmp_path / "output/rounds.jsonl").read_text().splitlines()[-1])
+    assert latest["learning_rates"]["head_decay"] == 3e-5
+    args.learning_rates = None
     assert restored.model.value_steps > 0
     assert manifest["progress"]["value_gate"]["student"] is True
     assert manifest["progress"]["value_gate"]["policy_digest"] == policy_digest(
@@ -368,6 +409,26 @@ def test_two_round_distillation_saves_value_and_resumes_without_new_games(
     module.run(args)
     again, _ = Learner.load(tmp_path / "policies/round-0002", "cpu")
     assert policy_digest(again.model) == before
+
+    monkeypatch.setattr(module, "CliEngine", Journey)
+    evaluated = []
+
+    def student_at_milestone(learner, values, teachers, output, number, seeds, workers):
+        evaluated.append(number)
+        rate = 0.25 if number == 14 else 0.125
+        return {"passed": False}, dict(wins=int(rate * 8), attempted=8, completed=8,
+                                       win_rate=rate), {}
+
+    monkeypatch.setattr(module, "evaluate_student", student_at_milestone)
+    args.rounds = 4
+    args.target_win_rate = 0.25
+    milestone = module.run(args)
+    assert evaluated == [4, 14]
+    assert milestone["rounds"] == 14 and milestone["state"]["student_win_gate"]["passed"]
+    skipped = tmp_path / "policies/round-0013/manifest.json"
+    assert json.loads(skipped.read_bytes())["progress"]["value_gate"] is None
+    assert module.run(args) == milestone
+    assert evaluated == [4, 14]
 
 
 def test_teacher_microbatcher_preserves_request_candidate_order():

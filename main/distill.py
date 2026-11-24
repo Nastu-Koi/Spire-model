@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from dataclasses import replace
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from itertools import islice
+from itertools import count, islice
 from contextlib import ExitStack
 import threading
 import time
@@ -16,7 +16,7 @@ from main.data.index import INDEX, read_index
 from main.env.protocol import CHARACTERS, ProtocolError
 from main.env.seeds import round_seeds, excluded_seeds, split_group
 from main.encoding.vocabulary import Vocabulary
-from main.network.config import ModelConfig, TrainConfig
+from main.network.config import LearningRates, ModelConfig, TrainConfig
 from main.network.model import PolicyNetwork
 from main.network.checkpoint import archive_checkpoint
 from main.learn.trainer import Learner
@@ -114,6 +114,7 @@ def sample_round(
     *,
     workers=1,
     source_only=False,
+    greedy_teacher=False,
     student_only=False,
     greedy_fights=False,
     engine_factory=None,
@@ -139,6 +140,8 @@ def sample_round(
     )
     if source_only:
         identity["source_only"] = True
+    if greedy_teacher:
+        identity["greedy_teacher"] = True
     saved = directory / "summary.json"
     if saved.is_file():
         found = json.loads(saved.read_text())
@@ -160,6 +163,8 @@ def sample_round(
     if not marker.exists() and legacy.is_file():
         marker = legacy
     resume = marker.is_file() and (wave / INDEX).is_file()
+    student_index = student_wave / INDEX
+    resume_student = resume and student_index.is_file() and student_index.stat().st_size > 0
     accepted = skipped = set()
     missing_student = []
     prior_failures = []
@@ -184,15 +189,14 @@ def sample_round(
             or row["policy_digest"] != identity["student_digest"]
             or row["iteration"] != number
             or row["ascension"] != learner.config.ascension
-            or (not value_only and not row["distributions"])
+            or (row.get("sampling") == "argmax") != (greedy_teacher and not expected[row["run_id"]][2])
+            or (not value_only and row.get("sampling") != "argmax" and not row["distributions"])
             for row in rows
         ):
             raise ValueError("Interrupted distillation wave has unexpected run records")
         students = [row for row in rows if expected[row["run_id"]][2]]
         by_id = {row["run_id"]: row for row in students}
-        student_rows = (
-            read_index(student_wave) if (student_wave / INDEX).is_file() else []
-        )
+        student_rows = read_index(student_wave) if resume_student else []
         student_ids = {row["run_id"] for row in student_rows}
         if len(student_ids) != len(student_rows) or any(
             row["run_id"] not in by_id
@@ -245,10 +249,10 @@ def sample_round(
         temporary = marker.with_suffix(".tmp")
         temporary.write_text(json.dumps(identity, indent=2))
         temporary.replace(marker)
+    if not resume_student and student_wave.exists():
+        student_wave.rename(directory / f"interrupted-{time.time_ns()}-student-value")
     writer = WaveWriter(wave, resume=resume)
-    student_writer = WaveWriter(
-        student_wave, resume=resume and (student_wave / INDEX).is_file()
-    )
+    student_writer = WaveWriter(student_wave, resume=resume_student)
     if resume:
         print(
             json.dumps(
@@ -325,6 +329,7 @@ def sample_round(
                 seed,
                 run_id=run_id,
                 group=f"{character}:{seed}",
+                sample=student or not greedy_teacher,
                 packed=True,
                 combat_frames=not value_only,
                 until_act=4,
@@ -376,7 +381,8 @@ def sample_round(
             if source_only:
                 # The process runner assigns odd slots to the student.
                 jobs = [(character, seed, index * 2) for character, seed, index in jobs]
-            collect(learner, teachers, jobs, number, identity["student_digest"], workers, write_run)
+            collect(learner, teachers, jobs, number, identity["student_digest"], workers, write_run,
+                    greedy_teacher=greedy_teacher)
         elif jobs:
             with (
                 StudentBatches(
@@ -452,10 +458,70 @@ def score(model, vocabulary, shards, config):
     )
 
 
+def _start_round(output, mode, flag, requested, done):
+    path = output / f"{mode}-from-round.json"
+    if path.is_file():
+        recorded = json.loads(path.read_text())["round"]
+        if requested is not None and recorded != requested:
+            raise ValueError(f"{mode} start round changed")
+        return recorded
+    if requested is not None:
+        if requested <= done:
+            raise ValueError(f"{mode} must start after the last saved round")
+        wave = output / f"round-{requested:04d}"
+        for name in ("sampling-identity.json", "source-wave.json"):
+            marker = wave / name
+            if marker.is_file() and not json.loads(marker.read_bytes()).get(flag):
+                raise ValueError(f"{mode} cannot change a wave that has already started")
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"round": requested}) + "\n")
+        temporary.replace(path)
+    return requested
+
+
+def win_target(output, first_round, target):
+    """Persist the milestone schedule across restarts."""
+    path = output / "student-win-target.json"
+    if target is None and not path.exists():
+        return None
+    if target is None or not 0 < target <= 1 or first_round < 1:
+        raise ValueError("Student win target requires --target-win-rate in (0, 1] and a positive --rounds")
+    schedule = dict(first_round=first_round, interval=10, target=target)
+    if path.exists():
+        if json.loads(path.read_bytes()) != schedule:
+            raise ValueError("Student win target schedule changed")
+    else:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(schedule, indent=1) + "\n")
+        temporary.replace(path)
+    return schedule
+
+
+def evaluate_student(learner, values, teachers, output, number, seeds, workers):
+    held = output / f"value-held-{number:04d}"
+    began = time.monotonic()
+    summary = sample_round(learner, teachers, seeds, held, number, workers=workers,
+                           student_only=True, greedy_fights=True)
+    rollout_seconds = time.monotonic() - began
+    began = time.monotonic()
+    reading = check(values, decisions([held], "student-value"), learner.vocabulary)
+    ev = reading["explained"]
+    gate = dict(explained=ev if math.isfinite(ev) else None,
+                passed=math.isfinite(ev) and ev >= 0.1,
+                policy_digest=policy_digest(learner.model), student=True,
+                ascension=learner.config.ascension, seeds=seeds)
+    completed = summary["student_value"]
+    wins = completed["outcomes"].get("win", 0)
+    attempted = sum(map(len, seeds.values()))
+    result = dict(wins=wins, attempted=attempted, completed=completed["written"], win_rate=wins / attempted)
+    return gate, result, dict(student_rollout=rollout_seconds, student_value_read=time.monotonic() - began)
+
+
 def run(args):
     teacher_only_from = getattr(args, "teacher_only_from_round", None)
-    if teacher_only_from is not None and teacher_only_from < 1:
-        raise ValueError("Teacher-only start round must be positive")
+    greedy_from = getattr(args, "greedy_teacher_from_round", None)
+    if any(value is not None and value < 1 for value in (teacher_only_from, greedy_from)):
+        raise ValueError("Teacher mode start round must be positive")
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     checkpoints = Path(args.checkpoints)
@@ -463,6 +529,8 @@ def run(args):
     profile = json.loads(Path(args.profile).read_text())
     config = ModelConfig(**profile["model"])
     training = replace(TrainConfig(**profile["training"]), ascension=args.ascension)
+    rate_path = getattr(args, "learning_rates", None)
+    rates = LearningRates.load(rate_path) if rate_path else None
     backup = Path(args.teachers).resolve()
     metadata = json.loads((backup / "backup.json").read_text())
     transport = getattr(args, "teacher_transport", "legacy")
@@ -483,10 +551,9 @@ def run(args):
     identity_path = output / "distill.json"
     if identity_path.is_file():
         existing = json.loads(identity_path.read_text())
-        allowed = (
-            transport == "parallel"
-            and existing == dict(identity, adapter=adapter_hash("legacy"))
-        )
+        prior_adapter = existing.get("adapter")
+        allowed = (transport == "parallel" and prior_adapter == adapter_hash("legacy")
+                   and existing == dict(identity, adapter=prior_adapter))
         if existing != identity and not allowed:
             raise ValueError("Distillation configuration changed")
         if allowed:
@@ -496,25 +563,23 @@ def run(args):
     write_summary(output, identity)
     saved = sorted(checkpoints.glob("round-*"))
     if saved:
-        learner, _ = Learner.load(saved[-1], args.device)
+        learner, _ = Learner.load(saved[-1], args.device, rates=rates)
         done = int(saved[-1].name.split("-")[-1])
     else:
         torch.manual_seed(args.seed)
         vocabulary = Vocabulary.from_frames([], config)
-        learner = Learner(PolicyNetwork(config).to(args.device), vocabulary, training)
+        learner = Learner(PolicyNetwork(config).to(args.device), vocabulary,
+                          training.with_rates(rates) if rates else training)
         done = 0
-    mode_path = output / "teacher-only-from-round.json"
-    if mode_path.exists():
-        recorded_mode = json.loads(mode_path.read_text())["round"]
-        if teacher_only_from is not None and teacher_only_from != recorded_mode:
-            raise ValueError("Teacher-only start round changed")
-        teacher_only_from = recorded_mode
-    elif teacher_only_from is not None:
-        if teacher_only_from <= done:
-            raise ValueError("Teacher-only mode must start after the last saved round")
-        temporary = mode_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"round": teacher_only_from}) + "\n")
-        temporary.replace(mode_path)
+    if rates is not None:
+        learner.scheduler.prepare()
+        print(json.dumps(dict(
+            distill_start_round=done + 1,
+            updates=learner.updates,
+            learning_rates={g["name"]: g["lr"] for g in learner.optimizer.param_groups},
+        )), flush=True)
+    teacher_only_from = _start_round(output, "teacher-only", "source_only", teacher_only_from, done)
+    greedy_from = _start_round(output, "greedy-teacher", "greedy_teacher", greedy_from, done)
     inherited = set(learner.checkpoint_metadata.get("training_seeds", []))
     for name in ("defect-best", "all-outside", "all-fight"):
         manifest_path = backup / "models" / name / "manifest.json"
@@ -533,6 +598,9 @@ def run(args):
     )
     if saved and learner.checkpoint_metadata.get("distill_state") is not None:
         state = learner.checkpoint_metadata["distill_state"]
+    schedule = win_target(output, args.rounds, getattr(args, "target_win_rate", None))
+    if schedule and state.get("student_win_gate", {}).get("passed"):
+        return dict(rounds=done, state=state, automatic_rl=False)
     values = Values(
         checkpoints / "value/current.pt",
         learner.model,
@@ -599,7 +667,7 @@ def run(args):
             learner, teachers, held_seeds, held_dir, 1, workers=args.workers,
             parallel_rollouts=transport == "parallel",
         )
-    for number in range(done + 1, args.rounds + 1):
+    for number in count(done + 1) if schedule else range(done + 1, args.rounds + 1):
         source_only = teacher_only_from is not None and number >= teacher_only_from
         seeds = round_seeds(
             args.seed_root, number, args.runs, excluded, characters=args.characters
@@ -614,6 +682,7 @@ def run(args):
             number,
             workers=args.workers,
             source_only=source_only,
+            greedy_teacher=greedy_from is not None and number >= greedy_from,
             overlap_teacher=transport in ("wire", "parallel"),
             parallel_rollouts=transport == "parallel",
         )
@@ -648,40 +717,23 @@ def run(args):
             learner.config,
         )
         seconds["teacher_held"] = time.monotonic() - stage_started
-        held_value_seeds = round_seeds(
-            args.seed_root + ":held-value",
-            number,
-            args.held_runs,
-            excluded | {s for rows in seeds.values() for s in rows},
-            characters=args.characters,
-        )
-        held_value = output / f"value-held-{number:04d}"
-        stage_started = time.monotonic()
-        sample_round(
-            learner,
-            teachers,
-            held_value_seeds,
-            held_value,
-            number,
-            workers=args.workers,
-            student_only=True,
-            greedy_fights=True,
-        )
-        seconds["student_rollout"] = time.monotonic() - stage_started
-        stage_started = time.monotonic()
-        reading = check(
-            values, decisions([held_value], "student-value"), learner.vocabulary
-        )
-        seconds["student_value_read"] = time.monotonic() - stage_started
-        ev = reading["explained"]
-        gate = dict(
-            explained=ev if math.isfinite(ev) else None,
-            passed=math.isfinite(ev) and ev >= 0.1,
-            policy_digest=policy_digest(learner.model),
-            student=True,
-            ascension=learner.config.ascension,
-            seeds=held_value_seeds,
-        )
+        held_value_seeds = {}
+        gate = student_evaluation = None
+        if schedule is None or (number >= schedule["first_round"]
+                                and (number - schedule["first_round"]) % schedule["interval"] == 0):
+            held_value_seeds = round_seeds(
+                args.seed_root + ":held-value", number, args.held_runs,
+                excluded | {s for rows in seeds.values() for s in rows}, characters=args.characters,
+            )
+            gate, student_evaluation, elapsed = evaluate_student(
+                learner, values, teachers, output, number, held_value_seeds, args.workers
+            )
+            seconds.update(elapsed)
+            if schedule:
+                state["student_win_gate"] = dict(
+                    student_evaluation, round=number, target=schedule["target"],
+                    passed=student_evaluation["win_rate"] >= schedule["target"],
+                )
         if state["best"] is None or kd["kl"] < state["best"]:
             state.update(best=kd["kl"], best_round=number)
         all_seeds = sorted(train.seeds)
@@ -695,6 +747,7 @@ def run(args):
                 ),
                 distill_round=number,
                 value_gate=gate,
+                student_evaluation=student_evaluation,
                 distill_state=state,
             ),
         )
@@ -712,7 +765,10 @@ def run(args):
             kd=kd,
             value_fit=fitted,
             value_gate=gate,
+            student_evaluation=student_evaluation,
             updates=learner.updates,
+            learning_rates=metrics["learning_rates"],
+            gradient_clip_fraction=metrics["gradient_clip_fraction"],
             trajectory=summary["identity"],
             seconds=seconds,
         )
@@ -722,4 +778,7 @@ def run(args):
         excluded |= set(train.seeds) | {
             s for rows in held_value_seeds.values() for s in rows
         }
-    return dict(rounds=args.rounds, state=state, automatic_rl=False)
+        done = number
+        if schedule and state.get("student_win_gate", {}).get("passed"):
+            break
+    return dict(rounds=done, state=state, automatic_rl=False)

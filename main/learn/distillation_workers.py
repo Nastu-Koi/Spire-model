@@ -59,7 +59,7 @@ def rollout_lane(pipe, settings, digest, vocabulary_hash, backend):
     engine = None
     try:
         while (job := receive(pipe)) is not None:
-            character, seed, student = job
+            character, seed, student, sample = job
             group = f"{character}:{seed}"
             run_id = f"{group}:run"
             if engine is None:
@@ -71,7 +71,7 @@ def rollout_lane(pipe, settings, digest, vocabulary_hash, backend):
                                policy_digest=digest, status="error", error=f"engine_start: {exc}", macros=[])
             if engine is not None:
                 run = runner.run(engine, character, seed, run_id=run_id, group=group,
-                                 packed=True, until_act=4,
+                                 sample=sample, packed=True, until_act=4,
                                  _policy=RemotePolicy(pipe, character, student))
                 if run["status"] != "complete":
                     run["engine_stderr"] = engine.stderr_tail()
@@ -109,7 +109,7 @@ def launch_lanes(pipes, settings, digest, vocabulary_hash, backend):
 def serve_lane(pipe, next_job, teachers, student_batches, write_run):
     try:
         while (job := next_job()) is not None:
-            character, _, _ = job
+            character = job[0]
             pipe.send(job)
             while True:
                 kind, data = receive(pipe)
@@ -155,15 +155,19 @@ def stop_process(process):
         process.join()
 
 
-def collect(learner, teachers, jobs, number, digest, workers, on_run):
+def collect(learner, teachers, jobs, number, digest, workers, on_run, *, greedy_teacher=False):
     """Collect the unsampled jobs while the parent owns the durable shard writers."""
-    jobs = iter((character, seed, number > 1 and index % 2 == 1)
-                for character, seed, index in jobs)
+    jobs = iter(jobs)
     job_lock, write_lock = threading.Lock(), threading.Lock()
 
     def next_job():
         with job_lock:
-            return next(jobs, None)
+            job = next(jobs, None)
+            if job is None:
+                return None
+            character, seed, index = job
+            student = number > 1 and index % 2 == 1
+            return character, seed, student, student or not greedy_teacher
 
     def write_run(run):
         with write_lock:

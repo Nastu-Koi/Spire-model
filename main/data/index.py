@@ -65,8 +65,11 @@ def index_row(run, shard=None, line=None, phases=None):
     row = dict(run_id=run["run_id"], seed=run["seed"], character=run["character"],
                ascension=run.get("ascension"), phases=dict(phases),
                contract=fingerprint(run["contract"]), source=source, split_group=seed_group(run))
-    if run.get("source") == "rollout":
+    greedy_teacher = run.get("behavior") == "source" and run.get("sampling") == "argmax"
+    if run.get("source") == "rollout" or greedy_teacher:
         row.update({name: run.get(name) for name in ROLLOUT_FIELDS})
+    if greedy_teacher:
+        row["sampling"] = "argmax"
     if shard is not None:
         row.update(shard=shard, line=line)
     return row

@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from main.env.engine import CliEngine
+from main.env.protocol import CHARACTERS
 from main.env.seeds import validate_evaluation_seeds
 from main.learn.trainer import Learner
 from main.network.checkpoint import checkpoints_for
@@ -21,13 +22,26 @@ def emit(value):
 
 def run_iterate(args, runtime):
     """The rounds of the training (`main/iterate.py`)."""
-    from main.iterate import Driver, Settings
+    from main.iterate import Driver, Settings, distill_start
+
+    identity = Path(args.output) / "iterate.json"
+    saved = json.loads(identity.read_text())["settings"] if identity.is_file() else {}
+    ranked = saved.get("ranked_combat", not identity.is_file())
+    characters = args.characters or saved.get("characters", list(CHARACTERS))
+    distill = str(Path(args.distill_run).resolve()) if args.distill_run else None
+    checkpoint = args.checkpoint
+    if distill:
+        checkpoint = (saved["checkpoint"] if saved.get("distill_run") == distill
+                      else str(distill_start(distill, characters, args.ascension)))
 
     settings = Settings(
-        checkpoint=args.checkpoint,
+        checkpoint=checkpoint,
+        distill_run=distill,
+        ranked_combat=ranked,
         config=args.config,
-        runs_per_character=args.runs_per_character,
-        characters=args.characters,
+        runs_per_character=(args.runs_per_character if args.runs_per_character is not None
+                            else saved.get("runs_per_character", 320)),
+        characters=characters,
         seed_root=args.seed_root,
         exclude_seeds=args.exclude_seeds,
         workers=args.workers,
@@ -40,14 +54,21 @@ def run_iterate(args, runtime):
         learning_rates=args.learning_rates,
         clip=args.clip,
         kl=args.kl,
-        fight_groups=args.fight_groups,
+        fight_groups=args.fight_groups if args.fight_groups is not None else saved.get("fight_groups", 64),
+        fight_macro_ratio=(args.fight_macro_ratio if args.fight_macro_ratio is not None
+                           else saved.get("fight_macro_ratio", 0.5)),
+        outside_pg_scale=(args.outside_pg_scale if args.outside_pg_scale is not None
+                          else saved.get("outside_pg_scale", 2.0)),
         archive_every=args.archive_every,
         price_every=args.price_every,
-        price_pairs=args.price_pairs,
+        price_pairs=(args.price_pairs if args.price_pairs is not None
+                     else saved.get("price_pairs", 1024)),
+        split_phase_heads=(False if args.no_split_phase_heads
+                           else saved.get("split_phase_heads", ranked)),
         dev_seeds=args.dev_seeds
         or (
             "runs/bootstrap-20261008/eval-a0/seeds-dev-defect-500.json"
-            if args.characters == ["Defect"]
+            if characters == ["Defect"]
             else "runs/bootstrap-20261008/eval-a0/seeds-dev.json"
         ),
         eval_every=args.eval_every,

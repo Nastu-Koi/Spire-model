@@ -166,6 +166,7 @@ class Learner:
         decay_updates=0,
         inference=False,
         rates=None,
+        split_phase_heads=False,
     ):
         """A checkpoint's policy with its training state, as (learner, manifest).
         `inference` loads it to play only: nothing is resumed, so a checkpoint whose
@@ -173,9 +174,17 @@ class Learner:
         starts a new run from its weights. `rates` (`LearningRates`) are the rates the
         run trains at instead of the checkpoint's; the optimizer's state and the
         schedule's progress go on."""
+        if split_phase_heads and not weights_only:
+            raise ValueError("split_phase_heads migration requires weights_only=True")
         model, vocab, manifest = load_model(
             checkpoint, device, allow_legacy_encoding=weights_only
         )
+        source_policy_digest = None
+        if split_phase_heads and not model.config.split_phase_heads:
+            from main.play.rollout import policy_digest
+
+            source_policy_digest = policy_digest(model)
+            model.enable_phase_heads()
         progress = manifest.get("progress", {})
         saved_training = TrainConfig(**manifest["training"])
         if not weights_only and training is not None:
@@ -199,6 +208,7 @@ class Learner:
                 "source_checkpoint": str(Path(checkpoint).resolve()),
                 "source_updates": progress.get("updates", 0),
                 "value_gate": progress.get("value_gate"),
+                **({"source_policy_digest": source_policy_digest} if source_policy_digest else {}),
             }
             return learner, manifest
         if inference:

@@ -124,7 +124,7 @@ def read_waves(directory, waves, processes=None):
     return found
 
 
-def tree(members, table):
+def tree(members, table, *, score=None):
     """The advantages on the shared prefix of one group: {(segment id, macro index):
     (node value, advantage)} and the counts of the tree's nodes. A node's value is the
     mean return of the segments that reached it; a decision's advantage there is the
@@ -141,7 +141,8 @@ def tree(members, table):
         for same in by_frame.values():
             if len(same) < 2:
                 continue
-            value = sum(table[s.run_id] for s in same) / len(same)
+            scores = score([s.run_id for s in same], table) if score else table
+            value = sum(scores[s.run_id] for s in same) / len(same)
             by_action = defaultdict(list)
             for segment in same:
                 by_action[segment.decisions[depth].action].append(segment)
@@ -151,9 +152,10 @@ def tree(members, table):
                 counts["branching_nodes"] += 1
                 counts["branching_decisions"] += len(same)
             for chosen in by_action.values():
-                quality = sum(table[s.run_id] for s in chosen) / len(chosen)
+                quality = sum(scores[s.run_id] for s in chosen) / len(chosen)
                 for segment in chosen:
-                    found[segment.run_id, segment.decisions[depth].index] = (value, quality - value)
+                    advantage = quality - value if len(by_action) > 1 else 0.0
+                    found[segment.run_id, segment.decisions[depth].index] = (value, advantage)
                 visit(chosen, depth + 1)
 
     visit(members, 0)

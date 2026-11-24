@@ -149,6 +149,9 @@ class Batch(Packed):
     host_lengths: object = dataclass_field(default=None, kw_only=True)
     # Host (summary counts, program rows), in the order of the original tokens.
     host_rules: tuple | None = dataclass_field(default=None, kw_only=True)
+    # [observations] boolean flag routing combat vs outside decision heads, plus host summary ("combat", "outside", "mixed").
+    in_combat: torch.Tensor | None = dataclass_field(default=None, kw_only=True)
+    phase_mode: str | None = dataclass_field(default=None, kw_only=True)
 
 
 @dataclass
@@ -307,4 +310,12 @@ def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=Fal
         token_index=token_index,
         host_lengths=np.array([len(obs.tokens) for obs in observations], dtype=np.int64),
         host_rules=host_rules,
+        in_combat=torch.tensor([bool(obs.in_combat) for obs in observations], dtype=torch.bool),
+        phase_mode=(
+            "combat"
+            if observations and all(obs.in_combat for obs in observations)
+            else "outside"
+            if observations and not any(obs.in_combat for obs in observations)
+            else "mixed"
+        ),
     )

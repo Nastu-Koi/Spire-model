@@ -1,6 +1,7 @@
 """Standalone JSON-lines adapter; deliberately imports only the selected frozen source."""
 
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ def main():
     sys.path.insert(0, str(root))
     import torch
     import main as package
+    from frozen_teacher_view import observation
     from main.network.checkpoint import load_model
     from main.network.policy import prepare_decisions
 
@@ -27,6 +29,7 @@ def main():
     torch.set_num_threads(4)
     model, vocabulary, manifest = load_model(checkpoint, args.device)
     model.eval()
+    observe = partial(observation, **vocabulary.reading)
     print(
         json.dumps(
             {
@@ -47,7 +50,7 @@ def main():
             ]
             if active:
                 observations, prepared = prepare_decisions(
-                    vocabulary, [frames[i] for i in active]
+                    vocabulary, [frames[i] for i in active], observe=observe
                 )
                 with torch.inference_mode():
                     *_, distribution = model.choose(

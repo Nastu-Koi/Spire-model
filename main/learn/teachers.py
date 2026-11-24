@@ -24,6 +24,7 @@ def adapter_hash(transport):
         "parallel": "frozen_teacher_parallel.py",
     }[transport]
     digest = hashlib.sha256(adapter.read_bytes())
+    digest.update((scripts / "frozen_teacher_view.py").read_bytes())
     if transport == "wire":
         digest.update(b"\0wire\0")
         digest.update((scripts / "frozen_table_keys.py").read_bytes())

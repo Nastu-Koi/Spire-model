@@ -133,3 +133,44 @@ def test_incremental_fit_is_seed_split_and_idempotent(tmp_path):
     assert (tmp_path/'version-0001'/'prices.json').exists()
     assert again.refresh([],round_number=60,policy_digest='policy-b')['accepted'] is False
     assert PriceVersions(tmp_path).version==2
+
+
+def test_opportunity_prices_apply_direct_prediction_with_version_fallback():
+    import torch
+    from main.learn.potion_model import FORMAT_V1, MLPPrices, PotionMLP
+
+    potion = "POTION.FIRE_POTION"
+    other = "POTION.SWIFT_POTION"
+    first = PotionMLP([potion, other], signed=True)
+    second = PotionMLP([potion, other], signed=True)
+    with torch.no_grad():
+        for layer in first.layers:
+            if hasattr(layer, "weight"):
+                layer.weight.zero_()
+                layer.bias.zero_()
+        for layer in second.layers:
+            if hasattr(layer, "weight"):
+                layer.weight.zero_()
+                layer.bias.zero_()
+        # Base tier prior is 7.0: residual +2 -> 9.0, residual -9 -> clamped to 0.0.
+        first.layers[-1].bias.fill_(2.0)
+        second.layers[-1].bias.fill_(-9.0)
+    previous = MLPPrices(first, {potion: 4, other: 1}, 1, {})
+    fitted = MLPPrices(second, {potion: 1, other: 1}, 2, {}, previous)
+    restored = from_json(json.loads(json.dumps(fitted.to_json())))
+    # `potion` had >= 4 samples in `previous`, so `fitted` falls back to `previous` (7 + 2 = 9).
+    assert restored.price(potion, fight()) == pytest.approx(9.0)
+    assert restored.price(potion, fight(act=3, kind="boss")) == 0.0
+    # `other` (high tier prior = 11.0) had < 4 samples in both, so v2 uses current shared context curve (11 - 9 = 2).
+    assert restored.price(other, fight()) == pytest.approx(2.0)
+    restored.counts[potion] = 4
+    assert restored.price(potion, fight()) == 0.0
+
+    # Legacy v1 format continues to load and evaluate identically.
+    legacy_model = PotionMLP([potion], signed=True, residual=False)
+    with torch.no_grad():
+        legacy_model.layers[-1].weight.zero_()
+        legacy_model.layers[-1].bias.fill_(3.5)
+    legacy = MLPPrices(legacy_model, {potion: 4}, 1, {})
+    assert legacy.to_json()["kind"] == FORMAT_V1
+    assert from_json(json.loads(json.dumps(legacy.to_json()))).price(potion, fight()) == pytest.approx(3.5)

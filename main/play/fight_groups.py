@@ -29,6 +29,7 @@ import json
 import random
 import time
 from pathlib import Path
+from collections import Counter, defaultdict
 
 from main.data.index import INDEX
 from main.play.fights import fight_rows
@@ -160,6 +161,42 @@ def group_name(row):
     return f"{row['run_id']}:fight{row['fight']}"
 
 
+def pick_by_character(rows, count, cost, key, priority, shares, characters):
+    """Fill the kind quotas and balance available role coverage."""
+    pools = defaultdict(list)
+    for row in rows:
+        if row["path"] is not None and row["character"] in characters and shares.get(row["kind"]):
+            pools[row["kind"], row["character"]].append(row)
+    assigned, totals = Counter(), Counter()
+    order = list(characters)
+    random.Random(f"{key}:characters").shuffle(order)
+    targets = quotas(count, shares)
+
+    def allocate(kind):
+        available = [c for c in order if assigned[kind, c] < len(pools[kind, c])]
+        if not available:
+            return False
+        character = min(available, key=lambda c: (totals[c], assigned[kind, c]))
+        assigned[kind, character] += 1
+        totals[character] += 1
+        return True
+
+    for kind, target in targets.items():
+        for _ in range(target):
+            if not allocate(kind):
+                break
+    for _ in range(min(count, sum(map(len, pools.values()))) - sum(totals.values())):
+        for kind in targets:
+            if allocate(kind):
+                break
+    picked = []
+    for (kind, character), size in assigned.items():
+        draws, _ = pick(pools[kind, character], size, cost, f"{key}:{character}", priority, {kind: 1})
+        picked.extend(draws)
+    return picked, dict(picked=len(picked), by_character=dict(totals),
+                        by_kind=dict(Counter(row["kind"] for row in picked)), quotas=targets)
+
+
 def group_size(size, kind):
     """The segments of a fight group of `kind`: `size`, or its kind's of {kind: segments}
     (the kinds it does not name take `SIZE`)."""
@@ -226,6 +263,7 @@ def sample_fight_groups(
     shard_samples=2000,
     on_run=None,
     target_macros=None,
+    characters=None,
 ):
     """Pick `count` fights of the finished round in `directory` (`pick`, by `cost` and
     seeded by `key`) and play each `size` times from its entry save, to the fight's end,
@@ -263,6 +301,8 @@ def sample_fight_groups(
     if shares != SHARES:
         plan["shares"] = dict(shares)
     plan["natural"] = dict(thin=THIN)
+    if characters:
+        plan["entry_sampling"] = dict(version=1, characters=list(characters))
     wave = directory / WAVE
     finished = wave_summary(wave)
     if finished is not None and finished["plan"] == plan:
@@ -270,32 +310,36 @@ def sample_fight_groups(
         write_summary(directory, summary)
         return summary
     stored = read_picks(wave)
-    partial = stored is not None and stored["plan"] == plan and (wave / INDEX).is_file()
-    if wave.exists() and not partial:
+    same_plan = stored is not None and stored["plan"] == plan
+    partial = same_plan and (wave / INDEX).is_file()
+    if wave.exists() and not same_plan:
         set_aside(wave)
-    if partial:
-        picked, account = stored["picks"], stored["account"]
-    else:
-        picked, account = pick(
-            candidates(directory, summary["waves"]), count, cost, key, priority, shares
-        )
-        wave.mkdir(parents=True)
-        # Before anything is played: a wave cut off goes on with the same fights.
+    pool = candidates(directory, summary["waves"]) if characters or not same_plan else []
+    cost_cache = {}
+
+    def cached_cost(row):
+        row_key = (row.get("run_id"), row.get("fight"))
+        if row_key not in cost_cache:
+            cost_cache[row_key] = float(cost(row))
+        return cost_cache[row_key]
+
+    def save_picks():
         stage = wave / (PICKS + ".tmp")
-        stage.write_text(
-            json.dumps(
-                dict(plan=plan, account=account, picks=picked),
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        stage.write_text(json.dumps(stored, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
         stage.replace(wave / PICKS)
-    played = jobs(picked, size)
+
+    if not same_plan:
+        picked, account = (pick_by_character(pool, count, cached_cost, key, priority, shares, characters)
+                           if characters else pick(pool, count, cached_cost, key, priority, shares))
+        stored = dict(plan=plan, account=account, picks=picked)
+        wave.mkdir(parents=True, exist_ok=True)
+        save_picks()
+    picked, account = stored["picks"], stored["account"]
+    batches = stored.get("batches", [picked])
+    # Persist the start of the current pass through the pool for interrupted waves.
+    cycle_used = {group_name(row) for batch in batches[stored.get("cycle_start", 0):] for row in batch}
     begun = time.monotonic()
     writer = WaveWriter(wave, shard_samples, resume=partial, fight_entries=True)
-    pending = [job for job in played if job[1]["run_id"] not in writer.done]
 
     def arrived(index, run):
         # A fight segment stops with no save: nothing goes on from it.
@@ -304,32 +348,50 @@ def sample_fight_groups(
             on_run(WAVE, index, run)
 
     batch_number = 0
-    scheduled = len(played)
+    scheduled = 0
+    batch_macros = []
+    pending = []
     try:
         while True:
+            before_macros = sum(writer.phases.values())
+            end_batch = len(batches) if characters and batch_number < len(batches) else batch_number + 1
+            pending = []
+            for current in range(batch_number, end_batch):
+                selected = batches[current] if characters else picked
+                played = jobs(selected if not current else [
+                    dict(row, run_id=row["run_id"] + f":fresh-{current}") for row in selected
+                ], size)
+                scheduled += len(played)
+                pending.extend(job for job in played if job[1]["run_id"] not in writer.done)
             if pending:
-                samplers.collect(
-                    runner, pending, sample=True, on_run=arrived, layout=SEGMENTS
-                )
+                samplers.collect(runner, pending, sample=True, on_run=arrived, layout=SEGMENTS)
             collected = sum(writer.phases.values())
+            gained = collected - before_macros
+            if gained > 0:
+                batch_macros.append(gained / max(1, end_batch - batch_number))
+            batch_number = end_batch
             if target_macros is None or collected >= target_macros:
                 break
             if not picked or collected == 0:
-                raise ValueError(
-                    "Fight sampling cannot reach its macro target with no usable decisions"
-                )
-            batch_number += 1
-            fresh = jobs(
-                [
-                    dict(row, run_id=row["run_id"] + f":fresh-{batch_number}")
-                    for row in picked
-                ],
-                size,
-            )
-            scheduled += len(fresh)
-            pending = [job for job in fresh if job[1]["run_id"] not in writer.done]
+                raise ValueError("Fight sampling cannot reach its macro target with no usable decisions")
             if batch_number > 10000:
                 raise ValueError("Fight target made no bounded progress")
+            if characters:
+                peak_batch = max(batch_macros) if batch_macros else collected / max(1, batch_number)
+                needed = max(1, int((target_macros - collected) // (peak_batch * 1.25))) if peak_batch > 0 else 1
+                needed = min(needed, 10000 - batch_number + 1)
+                for offset in range(needed):
+                    remaining = [row for row in pool if group_name(row) not in cycle_used]
+                    batch_key = f"{key}:{batch_number + offset}"
+                    selected, _ = pick_by_character(remaining, count, cached_cost, batch_key, priority, shares, characters)
+                    if not selected:
+                        stored["cycle_start"] = batch_number + offset
+                        cycle_used.clear()
+                        selected, _ = pick_by_character(pool, count, cached_cost, batch_key, priority, shares, characters)
+                    cycle_used.update(map(group_name, selected))
+                    batches.append(selected)
+                stored["batches"] = batches
+                save_picks()
     finally:
         writer.close_files()
     collector = getattr(samplers, "timing", None) if pending else None
@@ -347,6 +409,10 @@ def sample_fight_groups(
         seconds=round(time.monotonic() - begun, 1),
         collector=collector,
     )
+    if characters:
+        unique = {group_name(row): row["character"] for batch in batches for row in batch}
+        finished.update(unique_entries=len(unique), unique_entries_by_character=dict(Counter(unique.values())),
+                        entry_groups=sum(map(len, batches)))
     write_summary(wave, finished)
     summary["fight_groups"] = finished
     write_summary(directory, summary)

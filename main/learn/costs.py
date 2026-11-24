@@ -108,6 +108,7 @@ class Prices:
 
 
 FIXED = Prices()  # the fixed prices, the solver's
+OPPORTUNITY_FIXED = Prices(final=(0.0, 0.0, 0.0))
 
 
 # A death by the share of the enemies' HP left at the fight's last decision (ticket 52 of
@@ -156,7 +157,7 @@ class Cost(NamedTuple):
         return self.hp + self.max_hp + self.potions + self.death
 
 
-def cost(fight, prices):
+def cost(fight, prices, *, actual_hp=False):
     """A fight's cost by item (`Cost`) at `prices` (`Prices`, or anything with its
     `price(potion, fight)`).
 
@@ -183,7 +184,7 @@ def cost(fight, prices):
     max_hp_after = after("exit_max_hp")
     priced = () if died else fight.get("potions_used") or ()
     return Cost(
-        hp=0.0 if hp_after is None else HP_WEIGHTS[stance] * (fight["entry_hp"] - hp_after),
+        hp=0.0 if hp_after is None else (1.0 if actual_hp else HP_WEIGHTS[stance]) * (fight["entry_hp"] - hp_after),
         max_hp=0.0 if max_hp_after is None else float(fight["entry_max_hp"] - max_hp_after),
         potions=sum((prices.price(potion, fight) for potion in priced), 0.0),
         death=(getattr(prices, "death", None) or (lambda _: DEATH))(fight) if died else 0.0)

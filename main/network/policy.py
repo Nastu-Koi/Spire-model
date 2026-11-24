@@ -87,6 +87,7 @@ def _precision(model):
         str(torch.get_autocast_dtype(model.device.type)),
         model.config.backend,
         model.config.encoder_precision,
+        model.config.split_phase_heads,
     )
 
 

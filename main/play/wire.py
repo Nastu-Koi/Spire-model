@@ -59,6 +59,7 @@ GLOBAL = (
     "legal",
     "token_rows",
     "new_token_rows",
+    "in_combat",
 )
 GROUP = (
     "rows",
@@ -221,6 +222,12 @@ def pack(decisions, observations, sent):
         ("reference_roles", batch.reference_roles),
         ("actions", batch.actions),
         ("legal", decisions.masks),
+        (
+            "in_combat",
+            batch.in_combat
+            if batch.in_combat is not None
+            else torch.tensor([bool(obs.in_combat) for obs in observations], dtype=torch.bool),
+        ),
     ):
         integers[GLOBAL.index(name)] = values.numpy().ravel()
     for column, name in enumerate(GLOBAL[8:12]):
@@ -475,6 +482,14 @@ def unpack(messages, tables):
         on_device(np.repeat(headers[:, -2], counts[:, OBSERVATIONS]), device),
         int(widths[-2]),
     )
+    host_in_combat = _host_field(messages, headers, GLOBAL.index("in_combat"))
+    phase_mode = (
+        "combat"
+        if len(host_in_combat) and bool(host_in_combat.all())
+        else "outside"
+        if len(host_in_combat) and not bool(host_in_combat.any())
+        else "mixed"
+    )
     batch = TableBatch(
         Fields(
             _padded(tokens, field(1)),
@@ -498,6 +513,8 @@ def unpack(messages, tables):
         tables,
         host_lengths=_host_field(messages, headers, GLOBAL.index("lengths")),
         host_rules=host_rules,
+        in_combat=field(GLOBAL.index("in_combat")).bool(),
+        phase_mode=phase_mode,
     )
     legal = _padded(slots, field(GLOBAL.index("legal")).bool())
     return Decisions(batch, legal), sorted(

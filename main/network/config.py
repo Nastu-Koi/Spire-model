@@ -27,6 +27,7 @@ class ModelConfig:
     reader_layers: int = 2
     complex_summaries: int = 4
     complex_threshold: int = 32
+    split_phase_heads: bool = False
 
     @property
     def monster_behavior(self):
@@ -62,6 +63,8 @@ class ModelConfig:
             raise ValueError("Attention dimensions must divide evenly")
         if self.backend not in {"reference", "sdpa"}:
             raise ValueError("Unknown attention backend")
+        if type(self.split_phase_heads) is not bool:
+            raise ValueError("split_phase_heads must be a bool")
 
     @classmethod
     def from_dict(cls, values):

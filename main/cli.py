@@ -39,13 +39,15 @@ def parser():
     )
     x.add_argument("--output", required=True)
     x.add_argument("--checkpoints")
-    x.add_argument("--checkpoint", required=True)
+    source = x.add_mutually_exclusive_group(required=True)
+    source.add_argument("--checkpoint")
+    source.add_argument("--distill-run", help="Distillation output with rounds.jsonl and matching checkpoints under checkpoints/")
     x.add_argument("--config")
     x.add_argument("--learning-rates")
     x.add_argument("--iterations", type=int, required=True)
     x.add_argument("--seed-root", required=True)
-    x.add_argument("--characters", nargs="+", choices=CHARACTERS, default=["Defect"])
-    x.add_argument("--runs-per-character", type=int, default=960)
+    x.add_argument("--characters", nargs="+", choices=CHARACTERS, help="Default for a new run: all five")
+    x.add_argument("--runs-per-character", type=int, help="Default for a new run: 320")
     x.add_argument("--ascension", type=int, default=9)
     x.add_argument("--exclude-seeds", nargs="*", default=EXCLUDED_SEEDS)
     x.add_argument("--workers", type=int, default=64)
@@ -59,12 +61,18 @@ def parser():
     x.add_argument(
         "--fight-groups",
         type=int,
-        default=32,
-        help="Initial complete groups; fresh groups fill the natural macro target",
+        help="Initial distinct entries (default 64); fresh groups fill the natural macro target",
     )
     x.add_argument("--archive-every", type=int, default=20)
     x.add_argument("--price-every", type=int, default=20)
-    x.add_argument("--price-pairs", type=int, default=256)
+    x.add_argument("--price-pairs", type=int)
+    x.add_argument("--fight-macro-ratio", type=float)
+    x.add_argument("--outside-pg-scale", type=float)
+    x.add_argument(
+        "--no-split-phase-heads",
+        action="store_true",
+        help="Keep one shared query/key action head instead of cloning combat/outside heads",
+    )
     x.add_argument(
         "--dev-seeds",
         help="Fixed development seeds; Defect500 for Defect alone, otherwise five-role500",
@@ -83,7 +91,12 @@ def parser():
         help="Frozen adapter (parallel uses CPU rollout and encoding workers with GPU scoring)",
     )
     x.add_argument("--profile", default="configs/rtxpro6000.json")
+    x.add_argument("--learning-rates", help="JSON rates for new or resumed distillation")
     x.add_argument("--rounds", type=int, default=20)
+    x.add_argument("--target-win-rate", type=float,
+                   help="Evaluate student at --rounds, then every ten rounds until this A9 win rate is reached")
+    x.add_argument("--greedy-teacher-from-round", type=int,
+                   help="Choose the teacher's top action on teacher-executed training games starting at this round")
     x.add_argument(
         "--teacher-only-from-round", type=int,
         help="Use only teacher-executed policy rollouts from this round onward",

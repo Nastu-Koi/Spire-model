@@ -40,6 +40,7 @@ class Observation:
     _digest: str | None = field(default=None, repr=False, compare=False)
 
     slot_aliases: dict = field(default_factory=dict, repr=False)
+    in_combat: bool = False
 
     def candidate_layout(self, candidates):
         """Map the legal native choices to model slots after equivalent picks merge."""
@@ -505,4 +506,5 @@ def observation(
         context,
         (entities, edges, map_keys, mechanisms.digest() if verified else None),
         slot_aliases=aliases,
+        in_combat=bool(in_combat),
     )
