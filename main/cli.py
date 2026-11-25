@@ -8,7 +8,7 @@ import sys
 
 import torch
 
-from main.env.protocol import CHARACTERS, ProtocolError
+from main.env.protocol import CHARACTERS, FROZEN_CHARACTERS, ProtocolError
 from main.env.runtime import configure_runtime
 from main.commands import COMMANDS
 from main.play.rollout import PRECISIONS
@@ -16,12 +16,13 @@ from main.steam import parse_duration
 
 # The seed files no training round is played on: every evaluation and test set.
 EXCLUDED_SEEDS = [
-    "runs/bootstrap-20261008/eval-a0/seeds-dev-defect-500.json",
-    "runs/bootstrap-20261008/eval-a0/seeds-dev.json",
-    "runs/bootstrap-20261008/eval-a0/seeds-dev-2000.json",
-    "runs/bootstrap-20261008/eval-a0/seeds-final-test.json",
+    "configs/seeds/seeds-dev-defect-500.json",
+    "configs/seeds/seeds-dev.json",
+    "configs/seeds/seeds-dev-2000.json",
+    "configs/seeds/seeds-final-test.json",
     "data/fight-eval-20261022/seeds.json",
     "data/fight-eval-20261023/seeds.json",
+    "configs/dev-a10-six.json",
 ]
 
 
@@ -35,7 +36,7 @@ def parser():
     sub = p.add_subparsers(dest="command", required=True)
 
     x = sub.add_parser(
-        "iterate", help="Joint whole-game and combat PPO, with detached value fitting"
+        "iterate", help="Train whole-game and combat PPO using the checkpoint’s value architecture"
     )
     x.add_argument("--output", required=True)
     x.add_argument("--checkpoints")
@@ -44,11 +45,17 @@ def parser():
     source.add_argument("--distill-run", help="Distillation output with rounds.jsonl and matching checkpoints under checkpoints/")
     x.add_argument("--config")
     x.add_argument("--learning-rates")
+    x.add_argument("--denoise", action="store_true", help="Resume PPO with half the learning rates and double the effective batch")
+    x.add_argument(
+        "--allow-low-value-ev",
+        action="store_true",
+        help="Start with a calibrated value head whose finite held-out EV is below 0.1",
+    )
     x.add_argument("--iterations", type=int, required=True)
     x.add_argument("--seed-root", required=True)
-    x.add_argument("--characters", nargs="+", choices=CHARACTERS, help="Default for a new run: all five")
+    x.add_argument("--characters", nargs="+", choices=CHARACTERS, help="Default for a new run: all six")
     x.add_argument("--runs-per-character", type=int, help="Default for a new run: 320")
-    x.add_argument("--ascension", type=int, default=9)
+    x.add_argument("--ascension", type=int, help="Default 10 for a new run, otherwise resume at the saved ascension")
     x.add_argument("--exclude-seeds", nargs="*", default=EXCLUDED_SEEDS)
     x.add_argument("--workers", type=int, default=64)
     x.add_argument("--processes", type=int)
@@ -64,7 +71,7 @@ def parser():
         help="Initial distinct entries (default 64); fresh groups fill the natural macro target",
     )
     x.add_argument("--archive-every", type=int, default=20)
-    x.add_argument("--price-every", type=int, default=20)
+    x.add_argument("--price-every", type=int)
     x.add_argument("--price-pairs", type=int)
     x.add_argument("--fight-macro-ratio", type=float)
     x.add_argument("--outside-pg-scale", type=float)
@@ -75,17 +82,17 @@ def parser():
     )
     x.add_argument(
         "--dev-seeds",
-        help="Fixed development seeds; Defect500 for Defect alone, otherwise five-role500",
+        help="Fixed development seeds (six characters × 100 for the A10 mainline)",
     )
     x.add_argument("--eval-every", type=int, default=20)
 
     x = sub.add_parser(
         "distill",
-        help="Public-frame frozen-source distillation and concurrent value fitting",
+        help="Distill frozen public policies and warm the student value heads",
     )
     x.add_argument("--output", required=True)
     x.add_argument("--checkpoints", required=True)
-    x.add_argument("--teachers", default="checkpoints/backups/20261118-pre-rebuild")
+    x.add_argument("--teachers", default="../Spire-teacher-frozen")
     x.add_argument(
         "--teacher-transport", choices=("legacy", "clean", "wire", "parallel"), default="legacy",
         help="Frozen adapter (parallel uses CPU rollout and encoding workers with GPU scoring)",
@@ -94,7 +101,7 @@ def parser():
     x.add_argument("--learning-rates", help="JSON rates for new or resumed distillation")
     x.add_argument("--rounds", type=int, default=20)
     x.add_argument("--target-win-rate", type=float,
-                   help="Evaluate student at --rounds, then every ten rounds until this A9 win rate is reached")
+                   help="Evaluate student at --rounds, then every ten rounds until this win rate is reached")
     x.add_argument("--greedy-teacher-from-round", type=int,
                    help="Choose the teacher's top action on teacher-executed training games starting at this round")
     x.add_argument(
@@ -103,9 +110,9 @@ def parser():
     )
     x.add_argument("--runs", type=int, default=192, help="Whole games per character")
     x.add_argument(
-        "--characters", nargs="+", choices=CHARACTERS, default=list(CHARACTERS)
+        "--characters", nargs="+", choices=FROZEN_CHARACTERS, default=list(FROZEN_CHARACTERS)
     )
-    x.add_argument("--ascension", type=int, default=9)
+    x.add_argument("--ascension", type=int, default=10)
     x.add_argument("--workers", type=int, default=64)
     x.add_argument("--seed-root", required=True)
     x.add_argument("--exclude-seeds", nargs="*", default=EXCLUDED_SEEDS)
@@ -119,8 +126,9 @@ def parser():
     x.add_argument(
         "--seeds",
         required=True,
-        help="JSON mapping characters to disjoint seeds: all five, or only the characters to evaluate",
+        help="JSON mapping the characters to evaluate to disjoint seed lists",
     )
+    x.add_argument("--weights", choices=("raw", "ema"), default="raw")
     x.add_argument("--limit", type=int, help="Seeds per character, the leading ones")
     x.add_argument(
         "--ascension",

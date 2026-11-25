@@ -32,7 +32,7 @@ from main.learn.history import TrainingHistory
 from main.learn.segments import RETURNS, read_waves
 from main.learn.trainer import Learner
 from main.learn.value import Values, check as check_values, decisions as value_decisions, explained, gae
-from main.network.checkpoint import archive_checkpoint
+from main.network.checkpoint import archive_checkpoint, distill_start
 from main.network.config import LearningRates, TrainConfig
 from main.play import digests, fight_groups as fight_waves, fights as fight_files
 from main.play.groups import (
@@ -44,7 +44,7 @@ from main.play.groups import (
     write_summary,
 )
 from main.play.rollout import SEGMENTS, RolloutRunner, policy_digest, write_run
-from main.play.sampling import POLICY, Samplers
+from main.play.sampling import POLICY, Samplers, bias_budget
 
 FORMAT = "iterate-v1"
 # The groups whose segments all came to one return are left out of the update: they have no
@@ -73,7 +73,6 @@ FIGHT_TOKEN_BUDGET = 122880  # the fight update's packing, never above the profi
 # 176 bytes × rows × width² for the 20M model, past the card's memory once one state of ~600 tokens
 # widens every row of a pass (ticket 59). The 20M's budget (24 layers × 4 heads), scaled down by
 # a larger network's layers × heads (about 2.2e7 for the 450M).
-BIAS_BUDGET, BIAS_BASE_HEADS = 1.2e8, 24 * 4
 # The fights' cost without `potion_prices`: the fixed potion prices, a death by the enemies' HP left.
 PRICES = costs.ByEnemies(costs.FIXED)
 # How many compiled variants of one function the driver's process may hold.
@@ -131,7 +130,7 @@ class Settings:
         ARCHIVE_EVERY  # a joint round's archive stays every this many rounds
     )
 
-    price_every: int = 20
+    price_every: int = 1
     price_pairs: int = 1024
     eval_every: int = 20
     dev_seeds: str | None = None
@@ -310,15 +309,6 @@ def accumulation(settings, config):
     return settings.batch // config.logical_batch_size
 
 
-def bias_budget(config):
-    """The rows × width² a sampling pass may hold, for a network of `config`'s layers and heads."""
-    return (
-        BIAS_BUDGET
-        * BIAS_BASE_HEADS
-        / max(BIAS_BASE_HEADS, config.layers * config.num_heads)
-    )
-
-
 def fight_cost(fight, prices=PRICES):
     """What a fight a round recorded cost, in HP: the order its fight groups are picked by (`fight_groups.pick`)."""
     return costs.cost(fight, prices).total
@@ -335,38 +325,6 @@ def prices_digest(prices=PRICES):
     return hashlib.sha256(
         json.dumps(describe_prices(prices), sort_keys=True).encode()
     ).hexdigest()
-
-
-def distill_start(directory, characters, ascension):
-    """Choose the best admitted student, then a student eligible for head calibration."""
-    from main.network.checkpoint import checkpoints_for
-
-    directory = Path(directory)
-    models = checkpoints_for(directory)
-    admitted, calibrate = [], []
-    for line in (directory / "rounds.jsonl").read_text().splitlines(keepends=True):
-        if not line.endswith("\n"):
-            continue
-        row = json.loads(line)
-        gate = row["value_gate"]
-        if not gate or gate["ascension"] != ascension or set(gate["seeds"]) != set(characters):
-            continue
-        number = row["round"]
-        path = models / f"round-{number:04d}"
-        if not (path / "manifest.json").is_file():
-            continue
-        option = (row["kd"]["kl"], number, path)
-        if gate["passed"] and gate["student"] and gate["explained"] >= 0.1:
-            admitted.append(option)
-        elif (directory / f"value-held-{number:04d}" / "summary.json").is_file():
-            outcomes = json.loads(
-                (directory / f"value-held-{number:04d}" / "summary.json").read_text()
-            )["run"]["outcomes"]
-            if outcomes.get("win") and outcomes.get("loss"):
-                calibrate.append(option)
-    if not admitted and not calibrate:
-        raise ValueError("No matching student checkpoint has a passed value gate or both wins and losses")
-    return min(admitted or calibrate)[2]
 
 
 def sample_runs(samplers, runner, seeds, directory, ascensions, fight_entries=False):
@@ -517,18 +475,20 @@ class Driver:
         engine=None,
         runtime=None,
         say=None,
+        allow_low_value_ev=False,
     ):
         self.output, self.settings, self.device = Path(output), settings, device
         self.runtime = runtime or {}
+        self.allow_low_value_ev = allow_low_value_ev
         self.say = say or (
             lambda value: print(
                 json.dumps(value, ensure_ascii=False, allow_nan=False), flush=True
             )
         )
         if engine is None:
-            from main.env.engine import CliEngine
+            from main.env.engine import AlphaEngine
 
-            engine = lambda: CliEngine(root=settings.engine_root)  # noqa: E731
+            engine = lambda: AlphaEngine(root=settings.engine_root)  # noqa: E731
         self.base_engine = engine
         from main.play.potion_points import DISABLED, PointEngine
 
@@ -678,19 +638,28 @@ class Driver:
 
     def value_gate_valid(self):
         gate = self.learner.checkpoint_metadata.get("value_gate")
-        valid = gate and gate.get("passed") and gate.get("student")
-        if valid:
-            ev = gate.get("explained")
-            valid = isinstance(ev, (int, float)) and np.isfinite(ev) and ev >= 0.1
-            expected_digests = {policy_digest(self.learner.model)}
-            source_digest = self.learner.checkpoint_metadata.get("source_policy_digest")
-            if source_digest:
-                expected_digests.add(source_digest)
-            valid = valid and gate.get("policy_digest") in expected_digests
-            valid = valid and gate.get("ascension") == self.learner.config.ascension
-            if self.settings.ranked_combat:
-                valid = valid and set(gate.get("seeds", {})) == set(self.settings.characters)
-        return bool(valid)
+        if not gate or not gate.get("student"):
+            return False
+        ev = gate.get("explained")
+        if not isinstance(ev, (int, float)) or not np.isfinite(ev):
+            return False
+        approved_initial = (
+            self.settings.ranked_combat
+            and gate.get("continued_with_low_ev") is True
+            and (self.policy / "initial").is_dir()
+        )
+        if not (gate.get("passed") and ev >= 0.1 or approved_initial and ev < 0.1):
+            return False
+        expected_digests = {policy_digest(self.learner.model)}
+        source_digest = self.learner.checkpoint_metadata.get("source_policy_digest")
+        if source_digest:
+            expected_digests.add(source_digest)
+        return (
+            gate.get("policy_digest") in expected_digests
+            and gate.get("ascension") == self.learner.config.ascension
+            and (not self.settings.ranked_combat
+                 or set(gate.get("seeds", {})) == set(self.settings.characters))
+        )
 
     def open_values(self):
         if self.values is not None:
@@ -809,8 +778,11 @@ class Driver:
         gate = dict(result, fitted=fitted, passed=ev is not None and ev >= 0.1,
                     policy_digest=policy_digest(self.learner.model), student=True,
                     ascension=self.learner.config.ascension, seeds=held_seeds)
+        if (not gate["passed"] and self.allow_low_value_ev
+                and ev is not None and np.isfinite(ev) and fitted["steps"] > 0):
+            gate["continued_with_low_ev"] = True
         write_json(self.output / "prep" / "value-report.json", gate)
-        if not gate["passed"]:
+        if not (gate["passed"] or gate.get("continued_with_low_ev")):
             raise ProtocolError("Student held-out value EV must reach 0.1 after calibration")
         self.learner.checkpoint_metadata.update(
             value_gate=gate,

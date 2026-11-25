@@ -104,7 +104,7 @@ def test_a_run_without_an_outcome_is_only_a_segment_that_reached_its_act():
 
 def test_a_rounds_jobs_are_whole_runs_named_by_their_seed():
     jobs = start_jobs({c: [f"{c}-1"] for c in CHARACTERS}, 1, WAVE, ("act", NO_ACT))
-    assert len(jobs) == 5
+    assert len(jobs) == 6
     character, spec, _ = jobs[1]
     assert spec == dict(seed=f"{character}-1", run_id=f"{character}:{character}-1:{WAVE}-0",
                         group=f"{character}:{character}-1:{WAVE}", until_act=NO_ACT)
@@ -143,11 +143,13 @@ def test_a_round_plays_each_run_at_its_seeds_ascension(tmp_path):
 
 
 def test_outside_gae_reuses_sampled_values_and_replays_only_missing_macros(tmp_path):
+    from dataclasses import replace
     from main.iterate import Driver, Settings
     from main.learn import advantage
     from main.learn.value import Values
+    from main.network.config import ModelConfig
 
-    policy = learner()
+    policy = learner(model_config=replace(ModelConfig.tiny(), asymmetric_value=False))
     with torch.no_grad():
         policy.model.value_head.output.weight.normal_(std=0.1)
     driver = Driver(tmp_path, Settings(checkpoint="test"), checkpoints=tmp_path / "policies")

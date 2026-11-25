@@ -174,3 +174,84 @@ def test_opportunity_prices_apply_direct_prediction_with_version_fallback():
     legacy = MLPPrices(legacy_model, {potion: 4}, 1, {})
     assert legacy.to_json()["kind"] == FORMAT_V1
     assert from_json(json.loads(json.dumps(legacy.to_json()))).price(potion, fight()) == pytest.approx(3.5)
+
+
+def test_opportunity_training_resumes_after_held_rejection(tmp_path):
+    import hashlib
+    import math
+    import torch
+    from main.env.seeds import split_group
+    from main.learn.potion_model import PriceVersions
+
+    seeds = [f"opportunity-{i}" for i in range(16)]
+    ordered = sorted(seeds, key=lambda s: hashlib.sha256(("potion-held:" + split_group(s)).encode()).hexdigest())
+    potion = "POTION.FIRE_POTION"
+    fixed = costs.OPPORTUNITY_FIXED.tiers[costs.tier(potion)]
+    rows = [dict(seed=s, potion=potion, features=features(state(), "Defect", 9),
+                 target=fixed if i < 4 else fixed + 10, policy_digest="a")
+            for i, s in enumerate(ordered)]
+    first = PriceVersions(tmp_path, opportunity=True)
+    report = first.refresh(rows, round_number=0, policy_digest="a", epochs=1)
+    assert not report["accepted"] and first.version == 0
+    assert report["optimizer_steps"] == 1 and report["continued_from_round"] is None
+
+    again = PriceVersions(tmp_path, opportunity=True)
+    rows = [dict(row, policy_digest="b") for row in rows]
+    second = again.refresh(rows, round_number=1, policy_digest="b", epochs=1)
+    assert second["continued_from_round"] == 0 and second["optimizer_steps"] == 2
+    assert math.isfinite(second["held_huber"])
+    state2 = torch.load(tmp_path / "fit-state-0001.pt", weights_only=True)
+    assert any(v["exp_avg"].abs().max() > 0 for v in state2["optimizer"]["state"].values())
+    assert again.refresh(rows, round_number=1, policy_digest="b", epochs=1) == second
+
+
+def test_cross_act_potion_prefix_and_derived_branch_refresh(tmp_path):
+    from pathlib import Path
+    from main.env.protocol import ProtocolError, execution_command
+    from main.play.groups import read_save
+    from main.play.potion_points import PointEngine, branch_saves, read_point, write_gz
+
+    class Engine:
+        def frame(self):
+            act = min(2, self.index + 1)
+            player = dict(entity_type="player", act=act, floor=0)
+            potion = dict(entity_type="potion", content_id="POTION.FIRE_POTION",
+                          ref="belt", owner_ref="player", slot=0)
+            events = {1: [dict(type="encounter_started", encounter="one", kind="normal", act=2)],
+                      2: [dict(type="encounter_completed", result="victory")]}
+            return dict(boundary="decision", routing=dict(decision_id=str(self.index), state_version=self.index),
+                        public=dict(phase="combat" if self.index == 1 else "map",
+                                    entities=[player, potion] if self.index < 4 else [player]),
+                        legal=dict(candidates=[dict(candidate_ref="next", verb="PROCEED"),
+                                               dict(candidate_ref="discard", verb="DISCARD_POTION",
+                                                    source_refs=["belt"])]), events=events.get(self.index, []))
+
+        def reset(self, *_):
+            self.index = 0
+            return self.frame()
+
+        def send(self, command):
+            assert command["cmd"] == "execute_candidate"
+            self.index += 1
+            return self.frame()
+
+    engine = PointEngine(Engine(), tmp_path, None)
+    frame = engine.reset("Defect", "abc", 9)
+    for _ in range(3):
+        frame = engine.send(execution_command(frame, "next"))
+    path = next(tmp_path.glob("*.json.gz"))
+    point = read_point(path, with_replay=True)
+    assert point["anchor"] == "start" and point["refs"] == ["next"] * 2
+    saved = branch_saves([point], tmp_path / "branches")
+    keep = saved[0]["path"]
+    write_gz(Path(keep), {"at": "act", "save": {"stale": True}})
+    branch_saves([point], tmp_path / "branches")
+    kept = engine.resume(read_save(keep)["save"])
+    assert kept["public"]["entities"][1]["content_id"] == "POTION.FIRE_POTION"
+    assert engine.inner.index == 2
+    engine.resume(read_save(saved[1]["path"])["save"])
+    assert engine.inner.index == 3
+    damaged = read_save(keep)["save"]
+    damaged["potion_point_replay"]["key"] = "another decision"
+    with pytest.raises(ProtocolError, match="another decision"):
+        engine.resume(damaged)

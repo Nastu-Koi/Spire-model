@@ -1,13 +1,13 @@
 """Exact public-prefix replay for post-fight potion counterfactuals.
 
-Continue saves may rewind the current room. Resume from an act anchor and verify
-an identical public decision before applying the legal discard operation.
+Record actions from the seed, including across acts. Verify the original public
+decision before applying the legal discard operation.
 """
 
 import copy, gzip, json, time
 from pathlib import Path
 from main.env.protocol import ProtocolError, execution_command
-from main.env.saves import FightTracker, continue_save
+from main.env.saves import FightTracker
 from main.play.digests import frame_key
 from main.play.fights import state as fight_state
 
@@ -51,16 +51,9 @@ class PointEngine:
     runs started on `seeds` (character, seed) when the belt holds a potion, and resumes
     a continuation at its point.
 
-    The engine's continue save written at that decision resumes before the room the
-    point follows, and plays the room again; one written at an act's first map decision
-    resumes to that decision. So a point is how to come to it again: its anchor (the
-    run's start in the first act, else its act's first map decision, whose save is
-    `anchors/<character>-<seed>-act<act>.json.gz` beside the points), the candidates
-    taken from there and its decision's key (`point_key`), with where the player stands
-    (`fights.state`), the run's character, seed and ascension. A save holding `REPLAY`
-    (`branch_saves`) is resumed by starting the run again or resuming the anchor, taking
-    the candidates again (waiting frames advanced as the runner does), checking the key
-    and throwing the branch's potion away there."""
+    Each point stores its seed, the complete native candidate prefix and its
+    decision key. Act saves omit transient relic and map state. Legacy points
+    with an act anchor must pass the same decision check as seed replays."""
 
     def __init__(self, inner, directory, seeds):
         self.inner, self.directory, self.seeds = (
@@ -89,7 +82,7 @@ class PointEngine:
             else None
         )
         self.tracker, self.after_fight, self.count = FightTracker(), False, 0
-        self.anchor, self.refs, self.act = "start", [], 1
+        self.refs = []
         return self._seen(frame)
 
     def resume(self, save):
@@ -179,13 +172,6 @@ class PointEngine:
             return frame
         character, seed, ascension = self.active
         where = fight_state(frame) if frame["public"].get("phase") == "map" else None
-        if where and (where["act"] or 1) > self.act:
-            self.act = where["act"]
-            self.anchor, self.refs = f"{character}-{seed}-act{self.act}", []
-            write_gz(
-                self.directory / ANCHORS / f"{self.anchor}.json.gz",
-                continue_save(self.inner),
-            )
         fight, entry = self.tracker.decision()
         if entry is not None:
             self.last_entry_state = fight_state(frame)
@@ -202,7 +188,7 @@ class PointEngine:
                     ascension=ascension,
                     state=where,
                     entry_state=getattr(self, "last_entry_state", None),
-                    anchor=self.anchor,
+                    anchor="start",
                     refs=list(self.refs),
                     key=point_key(frame),
                 )
@@ -260,14 +246,10 @@ def branch_saves(points, directory):
         ]
         for name, dropped in variants:
             path = directory / f"{point['id']}-{name}.json.gz"
-            if not path.is_file():
-                drop = None if dropped is None else [int(name[len("drop") :]), dropped]
-                write_gz(
-                    path,
-                    dict(
-                        at="act", save=dict(anchor, **{REPLAY: dict(replay, drop=drop)})
-                    ),
-                )
+            drop = None if dropped is None else [int(name[len("drop") :]), dropped]
+            # Rebuild derived branch files from the current source. A repaired
+            # historical point can retain its ID and decision key with a new prefix.
+            write_gz(path, dict(at="act", save=dict(anchor, **{REPLAY: dict(replay, drop=drop)})))
             branches.append(
                 dict(point=point["id"], branch=name, dropped=dropped, path=str(path))
             )

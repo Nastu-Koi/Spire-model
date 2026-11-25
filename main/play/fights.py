@@ -23,12 +23,11 @@ and the entry saves to `<wave>/fights/` (`SAVES`), a file per fight that
 save as it hands its segment over (`handed_records`); the collecting process only
 writes the bytes (`FightWriter`).
 
-What the engine's frames do not say:
+Terminal records:
 
-- The terminal frame has no entities: a run won at its last boss has no HP after the
-  fight (`exit_hp`, `exit_max_hp` None); `last_hp`, `last_max_hp` are the player's at
-  the fight's last decision. A run lost in a fight has `exit_hp` 0 and the max HP of
-  its last decision.
+- The Alpha host reports final HP and max HP in the terminal outcome. Older frames
+  omit them, leaving a victory's exit HP unknown. Last-decision HP is recorded
+  separately. A loss records zero exit HP.
 - No event tells of a death prevented (a bottled fairy, a lizard tail): the engine
   sends `encounter_started`, `encounter_completed`, `run_completed` and
   `candidate_executed` only, and raises its own death event after every preventer
@@ -41,6 +40,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from main.encoding.entities import number
 from main.env.clock import timed
 from main.env.saves import continue_save
 
@@ -64,21 +64,34 @@ ROW = ("fight", "kind", "act", "floor", "encounter", "second_boss", "from_event"
        "ascension", "path")
 # The card types a deck is counted by (`state`), as the engine names them.
 CARD_TYPES = {"Attack": "attacks", "Skill": "skills", "Power": "powers", "Curse": "curses", "Status": "statuses"}
+
+
 def vitals(frame):
-    """The player's HP and max HP in a frame; None for each where it has no player."""
+    """Read confirmed HP from the player entity or the terminal outcome."""
     for entity in frame.get("public", {}).get("entities", ()):
         if entity.get("entity_type") == "player":
             return entity.get("hp"), entity.get("max_hp")
+    if frame.get("boundary") == "terminal":
+        outcome = frame.get("public", {}).get("outcome", {})
+        return outcome.get("hp"), outcome.get("max_hp")
     return None, None
 
 
-def state(frame):
+PERMANENT_CARD_STATS = {
+    "CARD.GENETIC_ALGORITHM": "Block",
+    "CARD.THE_SCYTHE": "Damage",
+    "CARD.SHOW_OFF": "AimPower",
+}
+
+
+def state(frame, *, resources=False):
     """Where the player stands in a frame and what they have: the act, the floor and the act's
     floors (its map's rows, as `rollout.stand` counts them), HP and max HP, the
     potions in the belt in slot order and the belt's capacity, the deck in counts
     (cards, attacks, skills, powers, curses, statuses, upgraded cards) and the relics.
     None where the frame has no player."""
     player, potions, rows, relics = None, [], [], 0
+    growth = {}
     deck = dict(cards=0, **dict.fromkeys(CARD_TYPES.values(), 0), upgraded=0)
     for entity in frame.get("public", {}).get("entities", ()):
         kind = entity.get("entity_type")
@@ -91,15 +104,22 @@ def state(frame):
             if entity.get("card_type") in CARD_TYPES:
                 deck[CARD_TYPES[entity["card_type"]]] += 1
             deck["upgraded"] += bool(entity.get("upgraded"))
+            if resources and entity.get("content_id") in PERMANENT_CARD_STATS:
+                name = entity["content_id"]
+                value = number(entity.get("stats") or {}, PERMANENT_CARD_STATS[name])
+                growth.setdefault(name, []).append(value)
         elif kind == "relic":
             relics += 1
         elif kind == "map_node" and type(entity.get("floor")) is int:
             rows.append(entity["floor"])
     if player is None:
         return None
-    return dict(act=player.get("act"), floor=player.get("floor"), act_floors=max(rows) + 1 if rows else None,
-                hp=player.get("hp"), max_hp=player.get("max_hp"), potions=[content for _, content in sorted(potions)],
-                capacity=player.get("capacity"), deck=deck, relics=relics)
+    snapshot = dict(act=player.get("act"), floor=player.get("floor"), act_floors=max(rows) + 1 if rows else None,
+                    hp=player.get("hp"), max_hp=player.get("max_hp"), potions=[content for _, content in sorted(potions)],
+                    capacity=player.get("capacity"), deck=deck, relics=relics)
+    if resources:
+        snapshot.update(gold=player.get("gold"), permanent_card_stats=growth)
+    return snapshot
 
 
 def potion_of(frame, candidate):
@@ -135,7 +155,9 @@ class FightLog:
     played from a fight's entry save to the fight's end (`RolloutRunner.run(
     until_fight_end=True)`) does not write the save it was resumed from again."""
 
-    def __init__(self, saves=True):
+    def __init__(self, saves=True, entry_frames=False, resources=False):
+        self.entry_frames = entry_frames
+        self.resources = resources
         self.fights = []  # the records, in the order the fights began
         self.open = None  # the record of the fight under way
         self.saves = saves
@@ -145,6 +167,8 @@ class FightLog:
         if this is not one of its decisions, is over: this is the first decision after it."""
         if self.open is not None and fight != self.open["fight"]:
             self.open["exit_hp"], self.open["exit_max_hp"] = vitals(frame)
+            if self.resources:
+                self.open["exit_state"] = state(frame, resources=True)
             self.open = None
 
     def entered(self, engine, frame, fight, entry, floor):
@@ -162,8 +186,10 @@ class FightLog:
                 fight=entry["fight"], kind=entry["kind"], act=entry["act"], floor=floor, encounter=entry["encounter"],
                 second_boss=entry["second_boss"], from_event=entry["from_event"], entry_hp=hp, entry_max_hp=max_hp,
                 exit_hp=None, exit_max_hp=None, last_hp=hp, last_max_hp=max_hp, potions_used=[], opening_selection=False,
-                died=False, decisions=0, entry_state=state(frame), enemy_hp=None, enemy_peak=None, save=save,
+                died=False, decisions=0, entry_state=state(frame, resources=self.resources), enemy_hp=None, enemy_peak=None, save=save,
                 played=False)
+            if self.entry_frames and save is not None:
+                self.open["public_entry"] = pack_save({k: v for k, v in frame.items() if k != "privileged"})
             self.fights.append(self.open)
         if self.open is not None and fight == self.open["fight"]:
             self.open["decisions"] += 1
@@ -287,7 +313,13 @@ class FightWriter:
                 self.saves += 1
                 self.bytes += len(record["save"])
             row = {key: record.get(key) for key in ROW}
+            if "exit_state" in record:
+                row["exit_state"] = record["exit_state"]
             row["path"] = None if path is None else str(path)
+            if path and record.get("public_entry"):
+                frame_path = path.with_name(path.name.replace(".json.gz", ".frame.json.gz"))
+                frame_path.write_bytes(record["public_entry"])
+                row["public_entry"] = str(frame_path)
             self.stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             self.rows += 1
             self.kinds[row["kind"]] += 1

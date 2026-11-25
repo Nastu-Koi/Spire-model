@@ -78,7 +78,9 @@ class Clipped:
     microbatch's by the source of its samples. It is what `trainer.Learner.fit(objective=)`
     calls for every microbatch, and it keeps what it saw of each batch until `take`."""
 
-    def __init__(self, reference, *, clip=CLIP, kl=KL):
+    def __init__(self, reference, *, clip=CLIP, kl=KL, joint=False):
+        self.joint = joint
+        self.phase_tallies = {}
         if not 0 < clip < 1:
             raise ValueError("The clip ε is in (0, 1)")
         if any(value < 0 for value in (kl.values() if isinstance(kl, dict) else [kl])):
@@ -118,7 +120,13 @@ class Clipped:
         if coefficient and self.reference is None and prepared.reference is None:
             raise ProtocolError("A decision kept no distribution it was drawn from; the KL needs a reference policy")
         with precision_context(model, learner.config.precision):
-            if not coefficient:
+            if self.joint:
+                if coefficient:
+                    raise ValueError("Two-chain PPO uses the recorded sampling ratio and phase entropy")
+                log_prob, entropy, accuracy, values = model.replay(
+                    prepared, with_accuracy=True, temperatures=temperatures, with_values=True)
+                kl = torch.zeros_like(log_prob)
+            elif not coefficient:
                 # No KL: the reference is not run, and its KL is reported as 0.
                 log_prob, entropy, accuracy = model.replay(prepared, with_accuracy=True, temperatures=temperatures)
                 kl = torch.zeros_like(log_prob)
@@ -137,6 +145,14 @@ class Clipped:
         bounded = ratio.clamp(1 - self.clip, 1 + self.clip)
         pushed = ratio * advantage
         loss = -torch.minimum(pushed, bounded * advantage) + coefficient * kl.float()
+        if self.joint:
+            targets = given([item.value_target for item in micro], model.device)
+            combat = torch.tensor([item.fight for item in micro], device=model.device)
+            coefs = torch.where(combat, learner.config.combat_entropy, learner.config.outside_entropy)
+            loss = loss + .5 * (values.float() - targets).square() - coefs * entropy.float()
+            for phase, mask in (("combat", combat), ("outside", ~combat)):
+                sums = torch.stack((entropy.detach().masked_select(mask).sum(), accuracy[:, 1].masked_select(mask).sum()))
+                self.phase_tallies[phase] = self.phase_tallies.get(phase, 0) + sums
         with torch.no_grad():
             # Clipped: the bound is the smaller term, so the ratio no longer moves it.
             clipped = ((bounded * advantage < pushed) & (advantage != 0)).sum()
@@ -185,20 +201,23 @@ class Clipped:
     def summary(self):
         """The same over everything seen; with a κ for each source, by source too (`sources`)."""
         found = dict(self.means(self._all, self._samples_all), samples=self._samples_all)
+        if self.joint:
+            found["entropy_by_phase"] = {k: float(t[0] / t[1].clamp_min(1)) for k, t in self.phase_tallies.items()}
         if isinstance(self.kl, dict):
             found["sources"] = {source: dict(self.means(tally, count), samples=count)
                                 for source, (tally, count) in sorted(self._sources.items())}
         return found
 
 
-def with_advantages(table, source, scale, *, advantage_scale=1.0):
+def with_advantages(table, source, scale, *, advantage_scale=1.0, targets=None):
     """A stream's batches with every sample's advantage, reported as `source`, weights
     times `scale`, and policy-gradient advantages scaled by `advantage_scale` (leaving
     the KL anchor weight at `scale`)."""
     def weigh(batch):
         try:
             priced = [([replace(item, source=source, weight=item.weight * scale,
-                                advantage=table[item.run_id, item.index] * advantage_scale) for item in micro], prepared)
+                                advantage=table[item.run_id, item.index] * advantage_scale,
+                                value_target=targets[item.run_id, item.index] if targets is not None else None) for item in micro], prepared)
                       for micro, prepared in batch]
         except KeyError as missing:
             raise ProtocolError(f"Sampled decision {missing.args[0]} has no advantage; compute the "

@@ -15,11 +15,11 @@ import numpy as np
 
 from main.encoding import rules
 from main.network.config import ModelConfig, TrainConfig
+from main.network import ema
 from main.network.model import PolicyNetwork
 from main.encoding.representation import encoding_version
 from main.encoding.vocabulary import Vocabulary
 from main.network.optim import TRAINING_VERSION
-from main.env.rewards import REWARD_VERSION
 from main.env.public_history import HISTORY_VERSION, require_history_version
 
 # Training runs keep their records under `runs/` and their checkpoints under
@@ -39,6 +39,43 @@ def checkpoints_for(output, checkpoints=None):
     if Path(checkpoints).resolve().is_relative_to(RUNS.resolve()):
         raise ValueError(f"Checkpoints are not kept under {RUNS}/: {checkpoints}")
     return Path(checkpoints)
+
+
+def distill_start(directory, characters, ascension):
+    """Choose the best admitted student, then a student eligible for head calibration."""
+    directory = Path(directory)
+    models = checkpoints_for(directory)
+    admitted, calibrate = [], []
+    for line in (directory / "rounds.jsonl").read_text().splitlines(keepends=True):
+        if not line.endswith("\n"):
+            continue
+        row = json.loads(line)
+        gate = row["value_gate"]
+        if not gate or gate["ascension"] != ascension or set(gate["seeds"]) != set(characters):
+            continue
+        number = row["round"]
+        path = models / f"round-{number:04d}"
+        if not (path / "manifest.json").is_file():
+            continue
+        option = (row["kd"]["kl"], number, path)
+        if "Fool" in characters:
+            from main.env.value_boundaries import VALUE_TARGET_VERSION
+            ev = gate.get("ev_by_phase", {})
+            if (gate.get("value_target_version") == VALUE_TARGET_VERSION and gate["passed"] and gate.get("parity")
+                    and all((ev.get(k) or 0.) >= .1 for k in ("combat", "outside"))):
+                admitted.append(option)
+            continue
+        if gate["passed"] and gate["student"] and gate["explained"] >= 0.1:
+            admitted.append(option)
+        elif (directory / f"value-held-{number:04d}" / "summary.json").is_file():
+            outcomes = json.loads(
+                (directory / f"value-held-{number:04d}" / "summary.json").read_text()
+            )["run"]["outcomes"]
+            if outcomes.get("win") and outcomes.get("loss"):
+                calibrate.append(option)
+    if not admitted and not calibrate:
+        raise ValueError("No matching student checkpoint has a passed value gate or both wins and losses")
+    return min(admitted or calibrate)[2]
 
 
 def archive_checkpoint(source, destination):
@@ -91,13 +128,13 @@ def save_checkpoint(
         manifest = {
             "format": 1,
             "encoding_version": encoding_version(model.config.architecture_version),
-            "training_version": TRAINING_VERSION,
+            "training_version": "phase-private-ppo-v2" if model.config.asymmetric_value else TRAINING_VERSION,
             "public_history_version": HISTORY_VERSION,
             "model": asdict(model.config),
             "vocabulary": vocabulary.state(),
-            "rules": rules.digest(),
+            "rules": rules.digest(model.config.asymmetric_value),
             "training": asdict(training or TrainConfig()),
-            "progress": {"reward_version": REWARD_VERSION, **(progress or {})},
+            "progress": {"reward_version": model.config.reward_version, **(progress or {})},
             "torch_version": str(torch.__version__),
         }
         if model.config.monster_behavior:
@@ -105,9 +142,14 @@ def save_checkpoint(
 
             manifest["monster_behavior_rules"] = behavior.digest()
             if model.config.architecture_version >= 7:
-                manifest["monster_forecast_rules"] = behavior.forecast_digest()
+                manifest["monster_forecast_rules"] = behavior.forecast_digest(alpha=model.config.asymmetric_value)
         torch.save(model.state_dict(), stage / "weights.pt")
         manifest["weights"] = ["weights.pt"]
+        if model.config.asymmetric_value:
+            if getattr(model, "ema", None) is None:
+                ema.reset(model)
+            torch.save(model.ema, stage / "ema.pt")
+            manifest["ema"] = "ema.pt"
         if optimizer:
             torch.save(optimizer.state_dict(), stage / "optimizer.pt")
             manifest["optimizer"] = "optimizer.pt"
@@ -161,7 +203,9 @@ def save_checkpoint(
         raise
 
 
-def load_model(path, device="cpu", *, allow_legacy_encoding=False):
+def load_model(path, device="cpu", *, allow_legacy_encoding=False, weights="raw"):
+    if weights not in ("raw", "ema"):
+        raise ValueError("weights must be raw or ema")
     path = Path(path)
     manifest = json.loads((path / "manifest.json").read_text())
     if manifest.get("format") != 1:
@@ -174,7 +218,7 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False):
         raise ValueError(
             "Checkpoint input encoding changed; load it with weights_only=True to start a new run from its weights"
         )
-    if manifest.get("rules") != rules.digest():
+    if manifest.get("rules") != rules.digest(manifest["model"].get("asymmetric_value", False)):
         raise ValueError("Checkpoint was trained with different rule text")
     if "ascension" not in manifest.get("training", {}):
         raise ValueError(
@@ -186,7 +230,7 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False):
 
         if manifest.get("monster_behavior_rules") != behavior.digest():
             raise ValueError("Checkpoint monster behavior rules changed")
-        if config.architecture_version >= 7 and manifest.get("monster_forecast_rules") != behavior.forecast_digest():
+        if config.architecture_version >= 7 and manifest.get("monster_forecast_rules") != behavior.forecast_digest(alpha=config.asymmetric_value):
             raise ValueError("Checkpoint monster forecast rules changed")
     # Allocate once on the destination without a second full CPU model.
     with torch.device("meta"):
@@ -203,6 +247,10 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False):
         del shard
     if loaded != expected:
         raise ValueError("Checkpoint is missing model tensors")
+    if weights == "ema":
+        if not manifest.get("ema"):
+            raise ValueError("Checkpoint has no EMA weights")
+        model.load_state_dict(ema.read(path / manifest["ema"], model))
     # Public schema symbols added since the checkpoint was saved take spare rows; every old
     # ID stays. Every reader of the checkpoint (a resumed run, its KL reference, evaluation)
     # expands it the same way, so they share one table and its digest.
@@ -218,7 +266,7 @@ def restore_training(path, optimizer, scheduler=None):
     manifest = json.loads((path / "manifest.json").read_text())
     if manifest.get("format") != 1 or "optimizer" not in manifest:
         raise ValueError("Checkpoint has no optimizer state")
-    if manifest.get("training_version") != TRAINING_VERSION:
+    if manifest.get("training_version") != ("phase-private-ppo-v2" if manifest["model"].get("asymmetric_value") else TRAINING_VERSION):
         raise ValueError(
             "Checkpoint optimizer/loss version changed; load it with weights_only=True to start a new run from its weights"
         )

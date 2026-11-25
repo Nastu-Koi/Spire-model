@@ -1,0 +1,159 @@
+"""A10 practice rewards and selection from real, independently reseeded map entries."""
+from collections import defaultdict
+import math
+import random
+from pathlib import Path
+
+
+def recent_entries(output, round_number):
+    from main.play.fights import fight_rows
+
+    starts, results = [], []
+    for number in range(max(1, round_number - 2), round_number + 1):
+        directory = Path(output) / f"round-{number:04d}"
+        for wave in sorted(directory.glob("runs-*/fights.jsonl")):
+            starts.extend(fight_rows(directory, wave.parent.name))
+        if number < round_number and (directory / "practice/fights.jsonl").is_file():
+            results.extend(fight_rows(directory, "practice"))
+    starts.sort(key=lambda r: (r["run_id"], r["fight"]))
+    return starts, results
+
+
+def planned_starts(output, number, model, vocabulary, count, seed):
+    import json
+    from main.play.rollout import write_run
+
+    plan = Path(output) / f"round-{number:04d}" / "practice-starts.json"
+    if plan.exists():
+        saved = json.loads(plan.read_text())
+        if (saved["round"], saved["seed"], saved["requested"]) != (number, seed, count):
+            raise ValueError("Practice plan disagrees with the resumed round")
+        return saved["starts"]
+    rows, previous = recent_entries(output, number)
+    values = entry_values(model, vocabulary, rows)
+    chosen = choose_starts(values, count, seed, previous=previous)
+    keys = ("path", "seed", "character", "run_id", "fight", "act", "kind", "encounter", "second_boss",
+            "p_win", "public_value", "fresh_seed")
+    starts = [{key: row[key] for key in keys} for row in chosen]
+    write_run(plan, dict(round=number, seed=seed, requested=count, eligible=len(values), starts=starts))
+    return starts
+
+
+def calibrate(rows):
+    """Monotone empirical win rate by public entry value, with a Beta(1,1) prior per bin."""
+    ordered = sorted(rows, key=lambda r: r["public_value"])
+    bins = []
+    size = max(12, math.ceil(len(ordered) / 16))
+    start = 0
+    while start < len(ordered):
+        end = min(start + size, len(ordered))
+        while end < len(ordered) and ordered[end]["public_value"] == ordered[end - 1]["public_value"]:
+            end += 1
+        group = ordered[start:end]
+        start = end
+        bins.append([group, 1 + sum(not r["died"] for r in group), 2 + len(group)])
+        while len(bins) > 1 and bins[-2][1] / bins[-2][2] >= bins[-1][1] / bins[-1][2]:
+            right, win, count = bins.pop()
+            bins[-1][0].extend(right)
+            bins[-1][1] += win
+            bins[-1][2] += count
+    for group, wins, total in bins:
+        for row in group:
+            row["p_win"] = wins / total
+
+
+def choose_starts(rows, count, seed, *, second_share=.1, previous=()):
+    rng = random.Random(seed)
+    recent = defaultdict(list)
+    for row in previous:
+        if row.get("act") == 3 and row.get("second_boss"):
+            recent[row["encounter"]].append(int(row["died"]))
+    choices = [dict(row) for row in rows if row.get("path") and row.get("public_value") is not None]
+    if not choices or count <= 0:
+        return []
+    calibrate(choices)
+    ordinary = [row for row in choices if not row["second_boss"]]
+    if ordinary:
+        cutoff = sorted(row["p_win"] for row in ordinary)[int(.15 * len(ordinary))]
+        ordinary = [row for row in ordinary if row["p_win"] >= cutoff]
+    second = defaultdict(list)
+    for row in choices:
+        if row["act"] == 3 and row["second_boss"]:
+            second[row["encounter"]].append(row)
+    if not ordinary:
+        ordinary = choices
+    weights = [(r["p_win"] * (1-r["p_win"])) ** 3 for r in ordinary]
+    total = sum(weights)
+    normalized = [.1 / len(weights) + .9 * w / total for w in weights]
+    encounters = sorted(second)
+    rates = [((1 + sum(recent[name][-100:])) / (2 + len(recent[name][-100:]))) ** 2 for name in encounters]
+    output = []
+    for i in range(count):
+        if second and i < math.floor(count * second_share + .5):
+            encounter = rng.choices(encounters, rates)[0]
+            row = rng.choice(second[encounter])
+        else:
+            row = rng.choices(ordinary, normalized)[0]
+        output.append(dict(row, fresh_seed=rng.getrandbits(64)))
+    return output
+
+
+ENTRY_VALUE_BATCH = 256
+ENTRY_VALUE_WORKERS = 8
+
+
+def _load_entry_chunk(args):
+    import gzip
+    import orjson
+    from main.encoding.batch import collate
+    from main.network.policy import observer
+
+    paths, vocabulary = args
+    observe = observer(vocabulary)
+    observations = []
+    for path in paths:
+        with gzip.open(path, "rb") as f:
+            frame = orjson.loads(f.read())
+        if "privileged" in frame:
+            raise ValueError("Practice start evaluation requires a public frame")
+        frame["episode_mode"] = "practice"
+        observations.append(observe(frame))
+    return collate(observations, vocabulary)
+
+
+def entry_values(model, vocabulary, rows, *, precision=None):
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing
+    import os
+    import torch
+    from main.play.rollout import precision_context
+
+    waiting = [r for r in rows if r.get("public_entry")]
+    if not waiting:
+        return waiting
+    if precision is None:
+        precision = "bf16" if model.device.type == "cuda" else "fp32"
+
+    paths = [r["public_entry"] for r in waiting]
+    chunk_size = min(ENTRY_VALUE_BATCH, max(16, math.ceil(len(paths) / max(1, min(ENTRY_VALUE_WORKERS, os.cpu_count() or 1)))))
+    chunks = [(paths[i : i + chunk_size], vocabulary) for i in range(0, len(paths), chunk_size)]
+    workers = min(ENTRY_VALUE_WORKERS, os.cpu_count() or 1, len(chunks))
+    if workers > 1 and len(paths) > 32:
+        ctx = multiprocessing.get_context("forkserver")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            batches = list(pool.map(_load_entry_chunk, chunks))
+    else:
+        batches = [_load_entry_chunk(chunk) for chunk in chunks]
+    model.eval()
+    offset = 0
+    with torch.inference_mode():
+        for batch in batches:
+            count = len(batch.lengths)
+            batch = batch.to(model.device)
+            with precision_context(model, precision):
+                states = model.hidden(batch)[:, 0]
+            scores = model.value_from_state(states.float(), batch.in_combat).tolist()
+            for row, value in zip(waiting[offset : offset + count], scores):
+                row["public_value"] = value
+            offset += count
+    return waiting

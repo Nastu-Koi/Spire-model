@@ -119,13 +119,15 @@ def enrich(
     effects,
     action_start,
     aliases=None,
+    revision=None,
     complex_threshold=32,
     complex_summaries=4,
     single_stack=False,
+    copy=True,
 ):
     from main.encoding import behavior
 
-    entities = [dict(e) for e in entities]
+    entities = [dict(e) for e in entities] if copy else list(entities)
     empty = effect_tree(None)
     counts = Counter()
     for e in entities:
@@ -247,7 +249,7 @@ def enrich(
                 (
                     "monster",
                     behavior.program(
-                        e.get("content_id") if e.get("known") is not False else None
+                        e.get("content_id") if e.get("known") is not False else None, revision
                     ),
                 )
             )

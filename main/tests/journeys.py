@@ -61,6 +61,11 @@ class Journey(SyntheticEngine):
         self.enter_room()
 
     def send(self, command):
+        if command["cmd"] == "enable_value_boundaries":
+            return {"type": "ok"}
+        if command["cmd"] == "fight_value_boundary":
+            player = {"current_hp": 70, "max_hp": 80}
+            return dict(type="fight_value_boundary", entry_player=player, context=dict(players=[player]))
         reply = super().send(command)
         if command["cmd"] == "write_continue_save":
             # The save names the room, which is all a fight entered again needs here.
@@ -107,11 +112,11 @@ def walked(character):
     return frames
 
 
-def learner(seed=0, **training):
+def learner(seed=0, *, model_config=None, **training):
     """A tiny policy whose vocabulary covers the rooms and the demonstrations."""
     from main.learn.trainer import Learner
 
-    config = ModelConfig.tiny()
+    config = model_config or ModelConfig.tiny()
     frames = [frame for character in CHARACTERS for frame in walked(character)]
     frames += [step["frame"] for character in CHARACTERS
                for macro in demonstration(character, "vocabulary", 4, 2)["macros"] for step in macro["steps"]]

@@ -40,6 +40,7 @@ from multiprocessing.connection import wait
 
 import torch
 
+from main.network.critic import encode_private, pad_private
 from main.network.model import SamplingGraphs
 from main.network.policy import Choice, SessionPolicy, native_choice, native_logs, prepare_decisions
 from main.env import clock
@@ -66,6 +67,11 @@ POLL_SECONDS = 0.001
 # What a round's decisions are counted under (`Samplers.channels`): the policy's network,
 # which takes every decision, inside fights and outside them.
 POLICY = "policy"
+
+
+def bias_budget(config):
+    """Maximum rows times sequence length squared for this network's sampling pass."""
+    return 1.2e8 * 96 / max(96, config.layers * config.num_heads)
 
 
 class _Waiting:
@@ -122,7 +128,8 @@ class _Waiting:
             (obs,), decisions = prepare_decisions(self.vocabulary, [frame], observe=self._observe, tensors=False)
             laps("preparing")
             observations.append(obs)
-            messages.append((job, pack(decisions, [obs], self.sent), temperature, with_value))
+            messages.append((job, pack(decisions, [obs], self.sent), temperature, with_value,
+                             encode_private(frame.get("privileged", ())) if with_value else None))
             laps("wire_packing")
         self.send(("decisions", messages))
         laps("sending")
@@ -159,7 +166,8 @@ def _without_frames(run):
     """A run as its sampling process hands it over: everything but its frames. Each
     macro-action says how many decisions it holds, as the fights of a sampled run do
     already."""
-    handed = {key: value for key, value in run.items() if key not in ("macros", "environment_actions", "after")}
+    handed = {key: value for key, value in run.items()
+              if key not in ("macros", "environment_actions", "after", "value_boundaries", "bootstrap_frame")}
     handed["macros"] = [
         macro if "steps" not in macro else
         dict({key: value for key, value in macro.items() if key != "steps"},
@@ -183,12 +191,15 @@ def _handed(run, layout):
     compressed as the line it makes in a shard, with what its index row counts."""
     # A segment's continue save goes to the collecting process beside the run, not in
     # the shard line it makes.
+    maps = run.pop("map_points", None)
     save = run.pop("save", None)
     # So do its fights' records and entry saves (`fights`), the saves compressed here.
     records = run.pop("fight_records", None)
     handed = _without_frames(run)
     if save is not None:
         handed["save"] = save
+    if maps is not None:
+        handed["map_points"] = maps
     if records is not None:
         handed["fight_records"] = handed_records(records)
     if not layout["trajectory"]:
@@ -243,6 +254,7 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
             other.close()
         # The parent's intra-op pool does not survive the fork; packing needs none.
         torch.set_num_threads(1)
+        sent, sent_key = None, None
         while True:
             try:
                 message = connection.recv()
@@ -255,6 +267,7 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
                     if engine is not None and hasattr(engine, "close"):
                         engine.close()
                     engines[slot] = None
+                sent, sent_key = None, None
                 forget()
                 release_memory()
                 send(("rested", None))
@@ -266,8 +279,11 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
             # Hashed once by the collecting process, not here from weights that are
             # not this process's to read.
             runner._digest = digest
-            # A round's encoder tables are new: nothing of them has been sent.
-            waiting = _Waiting(connection, send, vocabulary, runner, Sent(process),
+            # Reuse the encoder tables across waves that share the same policy weights and precision.
+            key = (digest, settings["precision"])
+            if sent is None or sent_key != key:
+                sent, sent_key = Sent(process), key
+            waiting = _Waiting(connection, send, vocabulary, runner, sent,
                                combat_frames=layout.get("combat_frames", True))
             finished = []
 
@@ -395,6 +411,7 @@ class Samplers:
         self._timing = _Timing()
         # The encoder's output for what the processes have sent, during a round (`wire`).
         self._tables = None
+        self._tables_key = None
         # During a round: answers the launched passes the GPU is done with (`_collect`).
         self._settle = None
         processes = min(processes, engines)
@@ -434,6 +451,7 @@ class Samplers:
         fills page by page with copies of its own."""
         if not self.samplers:
             return
+        self._tables = self._tables_key = None
         try:
             for connection in self.connections:
                 connection.send(None)
@@ -450,8 +468,13 @@ class Samplers:
             self.close()
             raise
 
+    def clear_tables(self):
+        """Release cached device encoder tables between rounds while keeping engines warm."""
+        self._tables = self._tables_key = None
+
     def close(self):
         """End the processes and their engines."""
+        self._tables = self._tables_key = None
         for connection in self.connections:
             connection.close()
         end(self.samplers)
@@ -481,9 +504,7 @@ class Samplers:
             self.close()
             raise
         finally:
-            # Rows of the weights this round sampled with; between rounds the memory is
-            # the trainer's.
-            self._tables = self._settle = None
+            self._settle = None
 
     def _collect(self, runner, jobs, sample, on_run, layout):
         self.model.eval()
@@ -494,11 +515,14 @@ class Samplers:
         self.taken.value = 0
         self.channels.clear()
         self.split.clear()
-        # Each process starts the round with nothing sent (`_sample`).
-        self._tables = tables(self.model, len(self.samplers))
+        # Reuse encoder tables across waves with the same policy digest and precision.
+        key = (runner.digest, runner.precision)
+        if self._tables is None or self._tables_key != key:
+            self._tables = tables(self.model, len(self.samplers))
+            self._tables_key = key
         settings = {name: getattr(runner, name) for name in (
             "precision", "version", "max_steps", "max_fight_steps", "timeout", "ascension", "temperatures",
-            "greedy_fights", "record_outside_values", "iteration")}
+            "greedy_fights", "record_outside_values", "two_chain", "value_boundaries", "iteration")}
         for connection in self.connections:
             connection.send((settings, runner.digest, jobs, sample, layout))
         active = dict(enumerate(self.connections))
@@ -630,17 +654,19 @@ class Samplers:
             self._settle()
             unpacked = time.monotonic()
         with torch.no_grad(), precision_context(network, runner.precision):
-            temperatures = on_device(torch.tensor([entry[2] for entry in tagged], dtype=torch.float32), network.device)
+            temps = [entry[2] for entry in tagged]
+            temperatures = 1.0 if all(t == 1.0 for t in temps) else on_device(torch.tensor(temps, dtype=torch.float32), network.device)
             requested = [row for row, entry in enumerate(tagged) if entry[3]]
             value_rows = on_device(torch.tensor(requested), network.device) if requested else None
+            private = pad_private([tagged[i][4] for i in requested])
             chosen = network.choose(decisions, sample=sample, distributions=sample, temperature=temperatures,
-                                    value_rows=value_rows)
+                                    value_rows=value_rows, value_private=on_device(private, network.device) if private is not None else None)
             # One transfer for the whole pass: chosen slot, drawn/base log-probabilities,
             # optional baseline, then the distribution for PPO's KL.
             columns = [column.float().unsqueeze(1) for column in chosen[:3]]
             if requested:
-                values = temperatures.new_zeros(len(tagged))
-                values.index_copy_(0, value_rows, chosen[-1])
+                values = chosen[1].new_zeros(len(tagged), dtype=torch.float32)
+                values.index_copy_(0, value_rows, chosen[-1].float())
                 columns.append(values.unsqueeze(1))
             table = torch.cat(columns + [chosen[3].float()] if sample else columns, dim=1)
             if table.is_cuda:

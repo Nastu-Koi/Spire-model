@@ -2,7 +2,7 @@
 
 import gzip
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from main.env.control import CONTROL_VERSION, policy_macros
@@ -40,11 +40,28 @@ def read_index(directory):
         if json.loads(next(stream, "null")) != HEADER:
             raise ProtocolError(f"Missing or stale policy index in {Path(directory)}: play the round again")
         rows = [json.loads(line) for line in stream if line.strip()]
+    older = defaultdict(dict)
     for row in rows:
         # Older imports omit source; their seed is already a split group. Old
         # sampled rounds are distinguished by the outcome fields (`row_source`).
         if "split_group" not in row:
             row["split_group"] = seed_group(dict(row, source=row_source(row)))
+        if row.get("source") == "evaluation" and "outcome" not in row:
+            older[row["shard"]][row["line"]] = row
+    for shard, missing in older.items():
+        with gzip.open(Path(directory) / shard, "rt", encoding="utf-8") as source:
+            for i, line in enumerate(source):
+                row = missing.pop(i, None)
+                if row is None:
+                    continue
+                run = json.loads(line)
+                if run["run_id"] != row["run_id"]:
+                    raise ProtocolError(f"Evaluation index disagrees with {shard} at line {i}")
+                row.update({k: run.get(k) for k in ROLLOUT_FIELDS})
+                if run.get("sampling") == "argmax":
+                    row["sampling"] = "argmax"
+        if missing:
+            raise ProtocolError(f"Missing evaluation records in {shard}")
     return rows
 
 
@@ -66,9 +83,9 @@ def index_row(run, shard=None, line=None, phases=None):
                ascension=run.get("ascension"), phases=dict(phases),
                contract=fingerprint(run["contract"]), source=source, split_group=seed_group(run))
     greedy_teacher = run.get("behavior") == "source" and run.get("sampling") == "argmax"
-    if run.get("source") == "rollout" or greedy_teacher:
+    if source in {"rollout", "evaluation"} or greedy_teacher:
         row.update({name: run.get(name) for name in ROLLOUT_FIELDS})
-    if greedy_teacher:
+    if run.get("sampling") == "argmax":
         row["sampling"] = "argmax"
     if shard is not None:
         row.update(shard=shard, line=line)

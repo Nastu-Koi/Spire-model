@@ -1,0 +1,302 @@
+"""Two decision clocks over the same native reward ledger."""
+from collections import defaultdict
+from contextlib import ExitStack
+from dataclasses import dataclass
+import math
+import random
+from statistics import fmean, pstdev
+
+
+@dataclass
+class Target:
+    value: float
+    advantage: float
+    target: float
+    combat: bool
+    act: int
+    last: bool = False
+    tail_weight: float = 0.
+
+
+def trajectory(macros, *, bootstrap=0.0, lam=.95, practice=False, fight_targets=None):
+    """Compute raw targets. A truncated segment supplies the next map's value."""
+    if not math.isfinite(bootstrap) or not 0 <= lam <= 1:
+        raise ValueError("Invalid segment bootstrap or GAE lambda")
+    n = len(macros)
+    values = [float(m["sampled_value"]) for m in macros] + [bootstrap]
+    rewards = [float(m["reward"]) for m in macros]
+    if not all(map(math.isfinite, values + rewards)):
+        raise ValueError("Non-finite sampled reward or value")
+    if fight_targets is not None and not all(map(math.isfinite, fight_targets.values())):
+        raise ValueError("Non-finite combat endpoint")
+    # Each prefix difference accounts for every intervening reward exactly once.
+    cumulative = [0.]
+    for reward in rewards:
+        cumulative.append(cumulative[-1] + reward)
+    rows = [None] * n
+    next_outside = boundary = n
+    outside_carry = 0.
+    for i in reversed(range(n)):
+        macro = macros[i]
+        fight = macro.get("fight")
+        combat = fight is not None
+        last = False
+        if combat:
+            last = i + 1 == n or macros[i + 1].get("fight") != fight
+            end = boundary if last else i + 1
+            carry = 0. if last else rows[end].advantage
+        else:
+            end, carry = next_outside, outside_carry
+        delta = cumulative[end] - cumulative[i] + values[end] - values[i]
+        if combat and fight_targets is not None:
+            delta = (fight_targets[fight] if last else values[i + 1]) - values[i]
+        adv = delta + lam * carry
+        weight = 0.
+        if combat and not practice and fight_targets is None:
+            weight = 1. if last else lam * rows[end].tail_weight
+        rows[i] = Target(values[i], adv, values[i] + adv, combat, macro["act"], last, weight)
+        if not combat:
+            next_outside, outside_carry = i, adv
+        if combat or macro["phase"] == "map":
+            boundary = i
+    return rows
+
+
+def normalize(runs):
+    """Balance combat tails by act, then standardize each phase over the update."""
+    tails = defaultdict(list)
+    phases = defaultdict(list)
+    for rows in runs.values():
+        for row in rows:
+            if row.last and row.tail_weight:
+                tails[row.act].append(row.advantage)
+            phases[row.combat].append(row)
+    offsets = {act: fmean(vals) for act, vals in tails.items()}
+    stats = {}
+    for combat, rows in phases.items():
+        for row in rows:
+            correction = row.tail_weight * offsets.get(row.act, 0.)
+            row.advantage -= correction
+            row.target -= correction
+        values = [r.advantage for r in rows]
+        mean, sd = fmean(values), pstdev(values)
+        stats["combat" if combat else "outside"] = dict(count=len(rows), mean=mean, std=sd)
+        for r, value in zip(rows, values):
+            r.advantage = (value - mean) / sd if sd > 1e-8 else 0.
+    return dict(last_combat_offset=offsets, phases=stats)
+
+
+def select_batch(runs, size, seed):
+    """Draw distinct decisions after computing targets on the complete episodes."""
+    keys = [(key, index) for key in sorted(runs) for index in range(len(runs[key]))]
+    if size is None:
+        return set(keys)
+    if not 0 < size <= len(keys):
+        raise ValueError(f"Need {size} distinct PPO decisions, collected {len(keys)}")
+    return set(random.Random(seed).sample(keys, size))
+
+
+def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None):
+    from main.learn.combat_targets import FightTargets
+    with ExitStack() as stack:
+        stack.callback(model.train, model.training)
+        model.eval()
+        if engine_root is None:
+            scorer = FightTargets(model, vocabulary, stack)
+        else:
+            from main.env.engine import AlphaEngine
+            scorer = FightTargets(model, vocabulary, stack, engine_factory=lambda: AlphaEngine(root=engine_root, privileged=True))
+        return _price(waves, size, seed, scorer)
+
+
+def _read_wave_shard(args):
+    from main.data.shards import RunShards
+    from main.env.rewards import GAE_REWARD_VERSION
+    from main.env.value_boundaries import VALUE_TARGET_VERSION
+
+    path, names = args
+    shards = RunShards(path)
+    out = []
+    for run in shards.runs(names):
+        key = run["run_id"]
+        if run["reward_version"] != GAE_REWARD_VERSION:
+            raise ValueError(f"Duplicate episode or incompatible rewards in {key}")
+        if run.get("value_target_version") != VALUE_TARGET_VERSION:
+            raise ValueError("PPO combat labels and frozen outside critic must use the same target contract")
+        practice_mode = run.get("outcome") in ("practice_win", "practice_loss")
+        frame = None
+        if run.get("victory") is None and not practice_mode:
+            frame = run.get("bootstrap_frame")
+            if run.get("outcome") != "reached" or frame is None:
+                raise ValueError("A truncated trajectory needs the next map frame")
+        macros = [
+            dict(
+                act=m["act"],
+                phase=m.get("phase"),
+                fight=m.get("fight"),
+                reward=m["reward"],
+                sampled_value=m["sampled_value"],
+            )
+            for m in run["macros"]
+        ]
+        fights = sorted({m["fight"] for m in macros if m["fight"] is not None})
+        boundaries = {f: run["value_boundaries"][str(f)] for f in fights}
+        out.append((key, macros, practice_mode, frame, boundaries))
+    return out
+
+
+def _price(waves, size, seed, scorer):
+    """Targets remain on their native reward scale across all waves in an update."""
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing
+    import os
+    from main.data.shards import RunShards
+    from main.learn.advantage import write
+
+    jobs = []
+    for name, path in waves.items():
+        for names in RunShards(path).window_names(shards=1):
+            jobs.append((name, path, names))
+    workers = min(8, os.cpu_count() or 1, len(jobs))
+    if workers > 1 and len(jobs) > 1:
+        ctx = multiprocessing.get_context("forkserver")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            decoded = list(pool.map(_read_wave_shard, [(p, n) for _, p, n in jobs]))
+    else:
+        decoded = [_read_wave_shard((p, n)) for _, p, n in jobs]
+
+    runs, by_wave = {}, {name: [] for name in waves}
+    wave_runs = []
+    bootstraps = []
+    fight_items = []
+    seen_keys = set()
+    for (name, _, _), shard_runs in zip(jobs, decoded):
+        for key, macros, practice_mode, frame, boundaries in shard_runs:
+            if key in seen_keys:
+                raise ValueError(f"Duplicate episode or incompatible rewards in {key}")
+            seen_keys.add(key)
+            boot_slot = None
+            if frame is not None:
+                boot_slot = len(bootstraps)
+                bootstraps.append(frame)
+            fight_slots = {}
+            for f, rec in boundaries.items():
+                fight_slots[f] = len(fight_items)
+                fight_items.append(rec)
+            wave_runs.append((key, macros, practice_mode, boot_slot, fight_slots))
+            by_wave[name].append(key)
+    boot_values = scorer.map_values(bootstraps) if bootstraps else []
+    if fight_items:
+        fight_values = (
+            scorer.score_many(fight_items)
+            if hasattr(scorer, "score_many")
+            else [scorer.score(rec) for rec in fight_items]
+        )
+    else:
+        fight_values = []
+    for key, macros, practice_mode, boot_slot, fight_slots in wave_runs:
+        bootstrap = 0. if boot_slot is None else boot_values[boot_slot]
+        labels = {f: fight_values[slot] for f, slot in fight_slots.items()}
+        runs[key] = trajectory(macros, bootstrap=bootstrap, fight_targets=labels, practice=practice_mode)
+    chosen = select_batch(runs, size, seed)
+    stats = normalize({key: [row for i, row in enumerate(rows) if (key, i) in chosen]
+                       for key, rows in runs.items()})
+    result = {}
+    for name, ids in by_wave.items():
+        samples = {key: [(i, row.value, row.advantage) for i, row in enumerate(runs[key]) if (key, i) in chosen] for key in ids}
+        targets = {key: [(i, row.target) for i, row in enumerate(runs[key]) if (key, i) in chosen] for key in ids}
+        method = "two-chain-gae-terminal-win-v3"
+        result[name] = write(waves[name], {"method": method, **stats}, samples, targets=targets)
+    return result
+
+
+def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None):
+    """Replay one selected batch for `epochs` passes, packing from shards once on epoch 1."""
+    from dataclasses import replace
+    from main.data.shards import RunShards
+    from main.learn import advantage
+    from main.learn.clipped import Clipped, with_advantages
+    from main.learn.loader import stream
+
+    if type(epochs) is not int or epochs < 1:
+        raise ValueError("PPO requires a positive epoch count")
+    cfg = learner.config
+    paths = list(waves.values())
+    data = RunShards(paths)
+    table = advantage.read(paths)
+    targets = {key: value for path in paths for key, value in advantage.read_targets(path).items()}
+    size = cfg.ppo_batch_size
+    step_size = min(cfg.ppo_step_size, size)
+    if (
+        len(table) != size
+        or targets.keys() != table.keys()
+        or size % step_size
+        or step_size % cfg.logical_batch_size
+    ):
+        raise ValueError("PPO requires one value target and advantage per selected decision")
+    steps = size // step_size
+    # Smaller logical chunks feed more parallel loader workers on small diagnostic batches;
+    # full 32k runs keep logical_batch_size=1024 so GPU microbatches reach full size.
+    pack_size = (
+        min(cfg.logical_batch_size, 512)
+        if cfg.loader_workers and size <= 4096 and step_size % 512 == 0
+        else cfg.logical_batch_size
+    )
+    stream_cfg = cfg if pack_size == cfg.logical_batch_size else replace(cfg, logical_batch_size=pack_size)
+    weights = dict.fromkeys(data.source_counts, 1 / size)
+    weigh = with_advantages(table, "two_chain", 1., targets=targets)
+    cached = [] if epochs > 1 else None
+    rng = random.Random(seed) if seed is not None else random
+    reports = []
+
+    for epoch in range(epochs):
+        seen = set()
+        if epoch == 0:
+            replay = stream(data, learner.vocabulary, stream_cfg, window_shards=window_shards, shuffle=True,
+                            weights=weights, include=set(table))
+
+            def logicals():
+                try:
+                    for batch in replay:
+                        items = [(s.run_id, s.index) for part, _ in batch for s in part]
+                        if (len(items) != pack_size or len(set(items)) != len(items)
+                            or seen.intersection(items) or not set(items).issubset(table)):
+                            raise ValueError("Incomplete or duplicate decision in PPO replay")
+                        seen.update(items)
+                        weighted = weigh(batch)[0]
+                        if cached is not None:
+                            cached.append(weighted)
+                        yield weighted
+                finally:
+                    replay.close()
+        else:
+            order = list(cached)
+            rng.shuffle(order)
+
+            def logicals():
+                for batch in order:
+                    for part, _ in batch:
+                        seen.update((s.run_id, s.index) for s in part)
+                    yield batch
+
+        updates = learner.updates
+        objective = Clipped(None, clip=clip, kl=0., joint=True)
+        report = learner.fit(logicals(), total=size, objective=objective, accumulate=step_size // pack_size)
+        skipped = int(report.get("nonfinite_skipped", 0))
+        if (
+            seen != table.keys()
+            or report["samples"] != size
+            or learner.updates + skipped != updates + steps
+            or learner.updates == updates
+        ):
+            raise ValueError("PPO epoch did not apply complete finite optimizer steps")
+        report["distinct_decisions"] = len(seen)
+        report["optimizer_steps"] = learner.updates - updates
+        report["entropy_by_phase"] = objective.summary()["entropy_by_phase"]
+        reports.append(report)
+    return reports
+
+
+def fit_epoch(learner, waves, *, clip, window_shards):
+    """Replay one complete selected batch once, applying one optimizer step per ppo_step_size."""
+    return fit_epochs(learner, waves, epochs=1, clip=clip, window_shards=window_shards)[0]

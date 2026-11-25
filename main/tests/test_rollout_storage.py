@@ -131,7 +131,7 @@ def test_evaluate_writes_each_runs_summary_and_the_report(tmp_path, monkeypatch,
     report = json.loads((tmp_path / "eval" / "report.json").read_text())
     assert report["comparable"] is True and shown["checkpoint"] == str(checkpoint)
     runs = [json.loads(p.read_text()) for p in sorted((tmp_path / "eval").glob("*.json")) if p.name != "report.json"]
-    assert len(runs) == 5 and all(run["source"] == "evaluation" and run["iteration"] is None for run in runs)
+    assert len(runs) == len(CHARACTERS) and all(run["source"] == "evaluation" and run["iteration"] is None for run in runs)
     assert not any("macros" in run for run in runs) and all("climb" in run and "ledger" in run for run in runs)
     assert not list((tmp_path / "eval").glob("*.jsonl")) and not (tmp_path / "eval" / INDEX).exists()
     # An evaluation can play another ascension than the checkpoint was trained at.

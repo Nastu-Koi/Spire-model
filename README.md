@@ -1,8 +1,8 @@
 # Spire Model
 
-基于玩家公开信息，为《杀戮尖塔 2》训练覆盖整局的策略，最终目标是**五角色 A10 整局通关率**，当前以五角色 A9 联合训练验证方法；最终接管 Steam 游戏。当前适配游戏 **0.111.0**。
+基于玩家公开信息，为《杀戮尖塔 2》训练覆盖整局的共享策略。新主线使用 A10，覆盖铁甲战士、静默猎手、故障机器人、储君、亡灵契约师与愚者。
 
-一个结构7网络做局外与战斗的全部策略决策。先从冻结策略蒸馏，同时训练停止主干梯度的价值头；之后显式进入合并PPO，局外按整局结果、战斗按分组续局代价更新。
+A10 使用一个共享主干和战斗、局外两组动作头与价值头。蒸馏先学习原五角色教师的动作分布，愚者由共享学生自玩。每轮固定策略主干，用整局通关 +1、死亡 −1 预热局外头（V = 2p − 1，p 为通关概率），再冻结局外估值，用每场战斗相对战前地图估值的边际价值差预热战斗头（终局 Boss 胜利出场端取 +1，任何战斗死亡出场端取 −1）。楼层与前三场 Boss 的奖励均为 0。PPO 用两条 GAE 链联合更新主干。
 
 | 文档 | 内容 |
 | --- | --- |
@@ -46,11 +46,11 @@ pip install -e '.[test]'
 
 在支持的 NVIDIA GPU 上，字段推理会使用 PyTorch 环境中的 Triton，首次调用时编译并缓存数值展开核。未安装 Triton 或找不到宿主编译器时自动使用 PyTorch 实现。
 
-构建无头引擎（把游戏程序集复制到 `sts2-cli/lib` 并修改该副本）：
+训练主线使用 AlphaDefect v0.114.0 原生宿主。从 Steam 安装目录构建适配层。
 
 ```bash
 export GAME_DIR="$HOME/.local/share/Steam/steamapps/common/Slay the Spire 2"
-bash sts2-cli/setup.sh "$GAME_DIR"
+python scripts/build_alpha_host.py --game-dir "$GAME_DIR"
 ```
 
 求解器依赖按 [solver](docs/implementation/solver.md#配置) 配置；Steam Mod 按 [steam](docs/implementation/steam.md) 从游戏原始程序集单独构建。
@@ -67,9 +67,9 @@ python -m pytest sts2-cli/tests -q
 
 ## 备份与模型
 
-主模型使用结构 7，默认宽 288、16 层、约 1,942 万参数。实体、敌人意图、路线摘要和合法动作从第 1 层共同参与注意力。结构 6 检查点按原配置加载。新建结构 7 策略后通过蒸馏或训练获得权重。[网络与检查点](docs/implementation/network.md)
+主模型使用结构 7，默认宽 384、8 层、6 个注意力头、SwiGLU 中间宽度 1024。实体、敌人意图、路线摘要和合法动作从第 1 层共同参与注意力。结构 6 检查点按原配置加载。新建结构 7 策略后通过蒸馏或训练获得权重。[网络与检查点](docs/implementation/network.md)
 
-冻结备份在`checkpoints/backups/20261118-pre-rebuild/`：五份权重、实际旧代码/资源、依赖清单、SHA256及固定帧参考输出。读取方法见[backup](docs/implementation/backup.md)。旧权重只由冻结服务读取。
+冻结备份已抽离至仓库外独立目录 `../Spire-teacher-frozen/`：包含五角色组合教师（`all-outside`、`all-fight`）与故障机器人教师（`defect-best`）、实际旧代码/资源、依赖清单、SHA256 及固定帧参考输出。读取方法见 [backup](docs/implementation/backup.md)。旧权重只由冻结服务读取。
 
 ## 扩展既有检查点的公开词表
 
@@ -83,12 +83,12 @@ python -m scripts.expand_checkpoint_vocabulary checkpoints/<源> checkpoints/<�
 
 ```bash
 python -m main --device cuda distill \
-  --teachers checkpoints/backups/20261118-pre-rebuild \
+  --teacher-transport parallel --ascension 10 --teachers ../Spire-teacher-frozen \
   --profile configs/rtxpro6000.json --output runs/<运行> \
   --checkpoints checkpoints/<运行> --seed-root <种子根> --rounds 20
 ```
 
-默认 A9，五角色各192局/轮，首轮源执行，之后源/学生各半；完整分布蒸馏。首轮用源对局结果预热价值头，之后只用学生结果。默认 `--held-runs 48` 分别用于固定教师 KL 留出集和每轮新采的学生价值留出集，每角色各48局。按轮保存检查点，`best` 是留出 KL 最低的检查点，不保证价值达标；重复同命令可续跑。蒸馏命令本身不启动强化学习。
+默认 A10。每轮五个原角色各 192 局，另外为愚者生成等量共享学生自玩对局。固定教师留出集衡量策略 KL，另一组固定校准种子衡量学生双阶段 EV 及五角色与教师的同种子胜率。两项 EV 均达到 0.1 且五角色合计胜率追平教师后，在达标轮中按最低留出 KL 交接 PPO。愚者胜率单列。
 
 `--workers` 控制同时运行的引擎数；建议按采样吞吐和峰值内存调整。单局引擎失败会隔离并记录，其余对局照常采样，已隔离局不进入训练或留出统计。未完成波有匹配的身份清单和完整索引时，只补采既未完成也未隔离的对局；无匹配清单的旧分片另存供核对。
 
@@ -102,19 +102,24 @@ python -m main --device cuda distill \
 
 蒸馏可用 `--learning-rates configs/learning-rates-bc.json` 采用 BC 的稳定阶段学习率。已有运行使用同一输出和 profile 从最近保存的检查点恢复优化器与日程。完整采样波可继续用于该轮更新，逐轮日志与检查点记录学习率。由蒸馏交接到 RL 时，可用 `iterate --learning-rates configs/learning-rates-grpo.json` 单独指定 PPO 学习率。
 
-## 合并轮训练
+## 六角色 A10 双链 PPO
 
-蒸馏完成后启动五角色 A9 强化学习。
+训练入口读取蒸馏日志中的达标检查点。使用对应的运行目录和同名检查点目录。
 
 ```bash
-python -m main --device cuda iterate \
-  --distill-run runs/v7-20261123-teacher-fixed/distill \
-  --output runs/v7-all-character-rl --seed-root v7-all-character-rl --iterations 20
+python -m main --device cuda iterate --distill-run runs/a10-six/distill \
+  --output runs/a10-six/ppo --seed-root a10-six-ppo --iterations 10
 ```
 
-新运行默认 A9、五个角色共用一个策略（默认从蒸馏策略热克隆独立的战斗与局外动作打分头），每轮每角色 320 局。先用学生独立留出 EV ≥ 0.1 的轮次，再按固定教师留出 KL 选最低者。若只有学生已经打出胜负、价值头仍未达标的检查点，入口会冻结策略，用新的学生对局多轮留出早停校准价值头，再换留出种子验证。可用 `--checkpoint` 显式指定起点。
+每轮以温度 1.0 运行六角色整局，从当前及前两轮真实存档选取换种子练习，并从本轮整局与练习中抽取 32,768 个不同宏决策。战斗与局外分别归一化优势。默认每轮按 4,096 决策步长训练 2 个 epoch（共 16 次优化步），维护衰减率 0.99 的 FP32 EMA 权重。第 10 轮后，蒸馏起点、第 10 轮实时权重及 EMA 分别在同一组 600 局上做 FP32 贪心评估。报告位于 `evaluation-0010/report.json`。
 
-训练前先完成固定开发集评估及首版动态药价拟合。以后每 20 轮评估和尝试刷新药价，分别可用 `--eval-every`、`--price-every` 修改，`--price-pairs` 默认 1024 对。开发集每角色 100 局，使用 greedy FP32，报告各角色及等权平均通关率和对起点的配对胜负。`--dev-seeds` 可指定独立开发集，`--exclude-seeds` 可指定其他保留种子文件。
+## 旧单价值头检查点
+
+旧五角色检查点保留原合并轮驱动。以下校准、药价与秩优势参数适用于该驱动。
+
+接受一次校准后低于门槛的有限 EV 时，可显式传入 `--allow-low-value-ev`。运行复用已完成的校准和留出采样，保存拟合后的价值头、优化器以及实际留出结果。当前本地启动脚本接受 `--start-rl --allow-low-value-ev`。
+
+训练前先完成固定开发集评估及首版动态药价拟合。以后每 20 轮做一次开发集评估，每轮结束从上次药价训练的权重与 AdamW 状态继续微调，验证改善的价格从下一轮生效。两个周期分别可用 `--eval-every`、`--price-every` 修改，`--price-pairs` 默认 1024 对。开发集每角色 100 局，使用 greedy FP32，报告各角色及等权平均通关率和对起点的配对胜负。`--dev-seeds` 可指定独立开发集，`--exclude-seeds` 可指定其他保留种子文件。
 
 局外温度 0.7，整局战斗取 greedy，另按战斗类型分层温度（普通 0.45、精英 0.35、Boss 0.30）从战斗入场采组。首批 `--fight-groups` 默认 64 个不同入场，普通、精英、Boss 各续打 8、8、16 次，默认目标宏动作比例 `--fight-macro-ratio 0.5`。补采优先取新入场。战斗按零均值成对并列秩（含血量死区与全死敌血进度）计算优势，局外 GAE 按角色与幕做收缩去偏。两侧按整局有效宏动作比例设定 KL 锚定权重，并通过 `--outside-pg-scale`（默认 2.0）平衡局外策略梯度，每批轨迹做一遍 PPO。
 
@@ -125,14 +130,14 @@ python -m main --device cuda iterate \
 ```bash
 # seeds.json 按角色列种子：五个角色各等量，只评部分角色时只列它们；评估种子须与训练隔离
 python -m main --device cuda evaluate --checkpoint checkpoints/<奖励训练>/current \
-  --seeds runs/bootstrap-20261008/eval-a0/seeds-dev.json --ascension 9 --precision fp32 \
-  --output runs/<运行>/eval-a9/iteration-NNNN
-python -m main compare runs/<运行>/eval-a9/<a> runs/<运行>/eval-a9/<b> --head 60      # 配对符号检验
+  --seeds configs/dev-a10-six.json --ascension 10 --precision fp32 --weights ema \
+  --output runs/<运行>/eval-a10/iteration-NNNN
+python -m main compare runs/<运行>/eval-a10/<a> runs/<运行>/eval-a10/<b> --head 60      # 配对符号检验
 ```
 
-- `evaluate` 按检查点训练时的难度对局，`--ascension` 改难度；不给 `--precision` 时按检查点的精度（bf16），`fp32` 降低噪声。`--limit N` 只打每角色前 N 个种子。`--workers` 默认 48。
+- `evaluate` 按检查点训练时的难度对局，`--ascension` 改难度；默认使用 FP32 贪心。`--limit N` 只打每角色前 N 个种子。`--workers` 默认 48。
 - 输出目录写 `metadata/seeds.json`、每局的摘要 `<角色>-<序号>.json`（不带帧）与 `report.json`。评估口径见 [play](docs/implementation/play.md#评估)。
-- 开发集是 `runs/bootstrap-20261008/eval-a0/seeds-dev.json`（五角色各 100 个种子）；`seeds-final-test.json` 留到最后验收。
+- A10 六角色开发集为 `configs/dev-a10-six.json`，每角色 100 个种子，同时报告原五角色 500 局小计；`seeds-final-test.json` 留到最后验收。
 
 ## 战斗评估
 
@@ -178,8 +183,18 @@ python -m main --device cuda play-steam --checkpoint <检查点> --bridge-dir "$
 ## 固定帧性能检查
 
 ```bash
-python -m scripts.profile_pipeline --frames checkpoints/backups/20261118-pre-rebuild/frames.json \
+python -m scripts.profile_pipeline --frames ../Spire-teacher-frozen/frames.json \
   --device cuda --output .scratch/model-rebuild/profile-local.json
 ```
 
 使用已有公开帧，覆盖解析、打包、设备复制、wire、普通/缓存推理及反向；不运行对局或更新参数。`--trace <路径>`额外导出算子与trace。固定帧性能结果与适用范围见[重构记录](docs/trials/74-model-system-rebuild.md#固定帧性能验收)。历史战斗信号实验见[试错73](docs/trials/73-multifuture-multiturn-budget.md)。
+
+### 构建 AlphaDefect 原生宿主
+
+在仓库根目录运行以下命令，使用本机安装的 v0.114.0 和 .NET 9 SDK。构建脚本从固定提交准备源码，校验游戏程序集 SHA-256，并将 DLL 与本地化资源复制到 `build/alpha-game/`。已有参考项目克隆时可追加 `--source /path/to/AlphaDefect-Public`。
+
+```sh
+python3 scripts/build_alpha_host.py --game-dir "/path/to/Slay the Spire 2"
+```
+
+`main.env.engine.AlphaEngine` 支持六角色原生对局。原五角色沿用冻结蒸馏源，愚者从共享学生学习。正式 600 局开发集与训练、教师校准分开。

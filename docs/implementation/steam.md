@@ -1,6 +1,6 @@
 # steam：接管 Mod 与实机接管
 
-`steam_takeover/` 是让模型接管 Steam 游戏的 Mod（游戏内 Mod ID `SpireTakeover`，显示名“模型接管 / Spire Takeover”），`main/steam/` 是 Python 控制端（`__init__.py` 控制循环与拼帧，`snapshot.py` 把 Mod 的快照转成模型看到的公开状态）。Mod 适配 Slay the Spire 2 **0.111.0、单人对局**，接管不限难度（训练按 `iterate --ascension`，主线 A9）。设置与桥接写在 `user://spire_takeover`。
+`steam_takeover/` 是让模型接管 Steam 游戏的 Mod（游戏内 Mod ID `SpireTakeover`，显示名“模型接管 / Spire Takeover”），`main/steam/` 是 Python 控制端（`__init__.py` 控制循环与拼帧，`snapshot.py` 把 Mod 的快照转成模型看到的公开状态）。Mod 支持 Slay the Spire 2 的 0.111.0 与 0.113.1 单人对局。接管读取实际难度，Alpha 六角色主线训练为 A10。设置与桥接写在 `user://spire_takeover`。
 
 | 文件（`steam_takeover/SpireTakeover/`） | 内容 |
 | --- | --- |
@@ -13,6 +13,8 @@
 | `LivePanel.cs`、`FeatureSettings.cs` | 游戏内控制面板与它的设置 |
 
 战斗快照保留每项可见能力的持有者、层数、图标计数与已观察的触发进度。遗物按实例报告图标状态和战斗内闪光次数。敌人和召唤物的生命显示遵循原生生命栏。计数口径见[引擎实现](env.md)。
+
+药水栏已满时，奖励页有尚未领取的药水，或商店有在售且买得起的药水，才向策略提供弃药候选。腾出一格后即可领取或购买，新快照随即更新候选。
 
 快照携带游戏进程实际加载的程序集 SHA-256，控制端将其传入决策帧契约。模型据此选择适用的已核验机制标签。旧快照缺少此值时，控制端保留版本未知状态。
 
@@ -63,3 +65,7 @@ Python 控制端对只有一个可用事件选项、其余仅能丢药的事件�
 - 营火的“继续”在第一项选完时就启用（`NRestSiteRoom.AfterSelectingOptionAsync` 先 `ShowProceedButton`，再淡入剩下的选项），模型那时还看不到剩下的选项。0.6.4 之前 `advance` 点所有可点的“继续”，带小帐篷的实机营火每次只选一项；无头引擎不受影响。
 - 一局赢下时游戏会结束两次：`RunManager.WinRun()` 先调 `OnEnded(isVictory: true)`，再 `GuaranteeKillAllPlayers()`，玩家死亡的路径（`CreatureCmd`）又调一次 `OnEnded(isVictory: false)`。挂在 `OnEnded` 上的补丁两次都会运行，所以胜负只认同一局的第一次（`LiveBridge.RunEnded`）。0.6.2 之前桥接取最后一次，`bridge/runs.jsonl` 把胜局记成 `victory: false`。这条路径在无头引擎里不出现（游戏在测试模式下不走它），只能实机验证；0.6.2 已在实机赢局上核对过，记为 `victory: true`。
 - 商人按钮不能按 `CanClick` 判断：换商人外观的模组（如 Merchant2CuteII）会让它过不了不透明度或鼠标过滤的检查，人手却点得开，0.6.5 因此一直不展开货架。所以展开货架直接调用 `NMerchantRoom.OpenInventory()`，只要求商人按钮启用且可见。
+
+v0.114.0 的 Steam 适配器与无头宿主共用卡牌旋律、打击/防御牌族和当前回合的旋律计数。商店通过游戏的 `MerchantSynchronizer` 读本地货架并提交购买；旧程序集沿用房间的本地货架接口。
+
+Alpha 宿主与 Steam 复用原生选牌提示的公开语义。战斗中「生存者」的单次手牌弃置向策略标记来源为手牌、目的地为弃牌堆，选定卡牌通过公开实例引用结算回合末预览。

@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Combat.History.Entries;
@@ -44,6 +45,7 @@ public static partial class NativeHistory
     {
         public CombatHistory() { }
         public bool ObservedStart;
+        public readonly PublicStunHistory Stuns = new();
         public readonly HashSet<CardModel> CreatedGrowthCards = new();
         public readonly HashSet<CardModel> AmbiguousGrowthCards = new();
         public readonly Dictionary<RelicModel, (int Total, int Round, int ThisRound)> Flashes = new();
@@ -63,6 +65,13 @@ public static partial class NativeHistory
     private static readonly ConditionalWeakTable<CardPile, DrawKnowledge<CardModel>> Draws = new();
     private static readonly AsyncLocal<AddScope?> Adding = new();
     private static readonly AsyncLocal<bool> Shuffling = new();
+    private sealed class PostPlayTrigger
+    {
+        public required PowerModel Power;
+        public int Used;
+        public CardModel? Card;
+    }
+    private static readonly ConditionalWeakTable<Player, PostPlayTrigger> PostPlayTriggers = new();
     private static bool _installed;
 
     public static void Install(Harmony harmony)
@@ -90,6 +99,13 @@ public static partial class NativeHistory
         Patch(typeof(CardPile), "AddInternal", postfix: nameof(CardAdded));
         Patch(typeof(CardPile), "RemoveInternal", prefix: nameof(CardRemoving));
         Patch(typeof(GameCombatHistory), "CardGenerated", postfix: nameof(GrowthCardCreated));
+        if (PublicCardTags.Supported)
+        {
+            foreach (var name in new[] { "SimpletonPower", "StampedePower" })
+                Patch(typeof(PowerModel).Assembly.GetType("MegaCrit.Sts2.Core.Models.Powers." + name, true)!,
+                    "AfterAutoPostPlayPhaseEntered", prefix: nameof(PostPlayPowerStarted));
+            Patch(typeof(CardCmd), "AutoPlay", prefix: nameof(ObserveAutomaticPlay));
+        }
         Patch(typeof(RelicModel), "Flash", postfix: nameof(RelicFlashed), args: new[] { typeof(IEnumerable<Creature>) });
         Patch(typeof(RelicModel), "AfterObtained", postfix: nameof(RingObtained));
         Patch(typeof(NightmarePower), "SetSelectedCard", postfix: nameof(NightmareSelected));
@@ -244,9 +260,12 @@ public static partial class NativeHistory
             Draws.GetOrCreateValue(__instance).Removed(card, __instance.Cards.Count);
         }
     }
+    private static bool CanGrowPermanently(CardModel card) =>
+        card is TheScythe or GeneticAlgorithm || card.Id.Entry == "SHOW_OFF";
+
     private static void GrowthCardCreated(ICombatState combatState, CardModel card)
     {
-        if (card is not (TheScythe or GeneticAlgorithm) || combatState is not CombatState state) return;
+        if (!CanGrowPermanently(card) || combatState is not CombatState state) return;
         lock (Gate) Combats.GetOrCreateValue(state).CreatedGrowthCards.Add(card);
     }
 
@@ -262,7 +281,7 @@ public static partial class NativeHistory
 
     private static void RememberGrowthAmbiguity(CardModel card, CardPile pile)
     {
-        if (card is not (TheScythe or GeneticAlgorithm) || card.CombatState is not CombatState state ||
+        if (!CanGrowPermanently(card) || card.CombatState is not CombatState state ||
             !Combats.TryGetValue(state, out var history)) return;
         // Compare identities only through the visible multiset and public order. An exact
         // placement or a known order between both copies keeps them distinguishable.
@@ -285,7 +304,7 @@ public static partial class NativeHistory
     public static string? GrowthScope(CardModel card)
     {
         if (card is Rampage or Claw or Maul or TheBall or KinglyPunch or Thrash or SovereignBlade) return "combat";
-        if (card is not (TheScythe or GeneticAlgorithm)) return null;
+        if (!CanGrowPermanently(card)) return null;
         if (card.CombatState is not CombatState state) return "run";
         if (!card.Owner.Deck.Cards.Any(c => c.GetType() == card.GetType())) return "combat";
         lock (Gate)
@@ -441,7 +460,7 @@ public static partial class NativeHistory
             captured["exhaust_on_next_play"] = card.ExhaustOnNextPlay;
             captured["stats"] = card.DynamicVars.Values.ToDictionary(v => v.Name, v => v.BaseValue);
             if (card is MadScience mad) captured["rider_effect"] = mad.TinkerTimeRider.ToString();
-            if (card is TheScythe or GeneticAlgorithm || GrowthScope(card) == "combat") captured["growth_scope"] = "combat";
+            if (CanGrowPermanently(card) || GrowthScope(card) == "combat") captured["growth_scope"] = "combat";
             if (card.GetEnchantedReplayCount() is > 0 and var replays) captured["replay_count"] = replays;
             if (card.Enchantment is { } enchant)
             {
@@ -455,16 +474,114 @@ public static partial class NativeHistory
         }
     }
 
-    public static Dictionary<string, object?>? AttackPreview(CardModel card, Creature target)
+    public static bool NeedsAutomaticPilePreview(CardModel card)
+    {
+        if (!PublicCardTags.Supported || card.IsCanonical) return false;
+        var id = card.Id.Entry;
+        if (!(id.StartsWith("DEFEND_", StringComparison.Ordinal) || id.StartsWith("STRIKE_", StringComparison.Ordinal)
+            || id is "LEAP" or "DEFLECT" or "FINESSE" or "IMPERVIOUS" or "BACKFLIP" or "SHRUG_IT_OFF"
+                or "ESCAPE_PLAN" or "SURVIVOR" or "HOLOGRAM" or "CLOAK_AND_DAGGER" or "SHIV" or "TWIN_STRIKE"
+                or "BLUDGEON" or "CLEAVE" or "BACKSTAB" or "DAGGER_SPRAY" or "POMMEL_STRIKE" or "SWEEPING_BEAM" or "FLASH_OF_STEEL"
+            || AutomaticCards.Value.Contains(id)))
+            return false;
+        return card.Pile?.Type is (PileType.Draw or PileType.Discard) && card.Owner.PlayerCombatState != null
+            && card.Owner.Creature.Powers.Any(p => p.Id.Entry is "SIMPLETON_POWER" or "STAMPEDE_POWER");
+    }
+
+    // The native per-application block, including Fasten and Dexterity.
+    public static decimal? DisplayedBlock(CardModel card, bool automaticPile = false)
+    {
+        if (card is MadScience && card.Type != CardType.Skill) return null;
+        if ((automaticPile || PublicCardTags.Supported && card.Id.Entry == "I_AM_INVINCIBLE" && card.Pile?.Type is (PileType.Draw or PileType.Discard))
+            && card.DynamicVars.ContainsKey("Block")
+            && card.CombatState != null)
+        {
+            var value = card.DynamicVars.Block;
+            return decimal.Truncate(Hook.ModifyBlock(card.CombatState, card.Owner.Creature, value.BaseValue,
+                value.Props, card, null, out _));
+        }
+        if (PublicCardTags.Supported && card.Id.Entry == "ENTRENCH" && card.CombatState != null)
+        {
+            var owner = card.Owner.Creature;
+            var props = MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered | MegaCrit.Sts2.Core.ValueProps.ValueProp.Move;
+            return decimal.Truncate(Hook.ModifyBlock(card.CombatState, owner, owner.Block, props, card, null, out _));
+        }
+        if (!card.DynamicVars.ContainsKey("Block") && !card.DynamicVars.ContainsKey("CalculatedBlock"))
+            return null;
+        if (PublicCardTags.Supported && card.Id.Entry == "BONE_SHARDS" && card.Owner.IsOstyMissing) return 0;
+        var vars = card.DynamicVars.Clone(card);
+        card.UpdateDynamicVarPreview(CardPreviewMode.Normal, null, vars);
+        decimal displayed = vars.TryGetValue("CalculatedBlock", out var calc) ? calc.PreviewValue : vars.Block.PreviewValue;
+        return decimal.Truncate(displayed);
+    }
+
+    private static void PostPlayPowerStarted(PowerModel __instance, Player player)
+    {
+        if (__instance.Owner.Player != player) return;
+        PostPlayTriggers.Remove(player);
+        PostPlayTriggers.Add(player, new PostPlayTrigger { Power = __instance });
+    }
+
+    private static void ObserveAutomaticPlay(PlayerChoiceContext choiceContext, CardModel card)
+    {
+        if (!PostPlayTriggers.TryGetValue(card.Owner, out var trigger)) return;
+        trigger.Card = null;
+        if (choiceContext.LastInvolvedModel != trigger.Power) return;
+        trigger.Used++;
+        trigger.Card = card;
+    }
+
+    public static int? RemainingAutomaticPlays(CardModel card)
+    {
+        if (!PublicCardTags.Supported || card.Pile?.Type != PileType.Play
+            || card.Owner.PlayerCombatState?.Phase.ToString() != "AutoPostPlay"
+            || !PostPlayTriggers.TryGetValue(card.Owner, out var trigger) || trigger.Card != card) return null;
+        int? remaining = null;
+        foreach (var power in card.Owner.Creature.Powers)
+        {
+            if (power == trigger.Power) remaining = Math.Max(0, power.Amount - trigger.Used);
+            else if (remaining.HasValue && power.Id.Entry is ("SIMPLETON_POWER" or "STAMPEDE_POWER"))
+                remaining += power.Amount;
+        }
+        return remaining;
+    }
+
+    public static decimal? AdroitBlock(CardModel card)
+    {
+        if (!PublicCardTags.Supported || card.Enchantment?.Id.Entry != "ADROIT" || card.CombatState == null)
+            return null;
+        var block = card.Enchantment.DynamicVars.Block;
+        return Math.Max(0m, decimal.Truncate(Hook.ModifyBlock(card.CombatState, card.Owner.Creature,
+            block.BaseValue, block.Props, card, null, out _)));
+    }
+
+    private static readonly Lazy<HashSet<string>> SingleAttacks = new(() => ReadTurnCatalog("single_attack"));
+    private static readonly Lazy<HashSet<string>> AutomaticCards = new(() => ReadTurnCatalog("automatic_cards"));
+    private static HashSet<string> ReadTurnCatalog(string group)
+    {
+        using var stream = typeof(NativeHistory).Assembly.GetManifestResourceStream(PublicCardTags.UsesV114Rules ? "Spire.TurnEffects.V114" : "Spire.TurnEffects.V113");
+        if (stream == null) return new HashSet<string>(); // Archived adapter.
+        using var catalog = JsonDocument.Parse(stream);
+        return catalog.RootElement.GetProperty(group).EnumerateArray()
+            .Select(item => item.GetString()!).ToHashSet(StringComparer.Ordinal);
+    }
+
+    public static Dictionary<string, object?>? AttackPreview(CardModel card, Creature target, bool automaticPile = false)
     {
         if (card.Type != CardType.Attack || !target.IsHittable || target.Side == card.Owner.Creature.Side) return null;
         var vars = card.DynamicVars.Clone(card);
-        card.UpdateDynamicVarPreview(CardPreviewMode.MultiCreatureTargeting, target, vars);
+        if (automaticPile)
+        {
+            foreach (var variable in vars.Values)
+                variable.UpdateCardPreview(card, CardPreviewMode.MultiCreatureTargeting, target, true);
+        }
+        else card.UpdateDynamicVarPreview(CardPreviewMode.MultiCreatureTargeting, target, vars);
         var damage = vars.Values.FirstOrDefault(v => v.Name.Equals("CalculatedDamage", StringComparison.OrdinalIgnoreCase))
             ?? vars.Values.FirstOrDefault(v => v.Name.Equals("Damage", StringComparison.OrdinalIgnoreCase));
-        if (damage == null && !card.Owner.IsOstyMissing && vars.TryGetValue("OstyDamage", out var ostyDamage))
+        if (damage == null && vars.TryGetValue("OstyDamage", out var ostyDamage))
             damage = ostyDamage;
         if (damage == null) return null;
+        int displayedDamage = (int)damage.PreviewValue;
         // A displayed Repeat/CalculatedHits variable and explicit native hit-count rules can
         // be previewed. Other attacks may branch, scale with hand contents or issue multiple
         // commands. Preserve their visible per-hit value and leave the count unknown.
@@ -474,16 +591,73 @@ public static partial class NativeHistory
             DaggerSpray or TwinStrike or RipAndTear or Maul or Uproar or AstralPulse or Refract or Thrash => 2,
             Whirlwind or Volley => Hook.ModifyXValue(card.CombatState!, card, card.EnergyCost.GetAmountToSpend()),
             Stardust => Hook.ModifyXValue(card.CombatState!, card, card.Owner.PlayerCombatState!.Stars),
+            Spite when !vars.TryGetValue("Repeat", out _) => null,
             Spite => CombatManager.Instance.History.Entries.OfType<DamageReceivedEntry>().Any(e =>
                 e.HappenedThisTurn(card.CombatState) && e.Receiver == card.Owner.Creature && e.Result.UnblockedDamage > 0)
                 ? vars.Repeat.IntValue : 1,
             Ricochet or SevenStars or Conflagration or CelestialMight or SovereignBlade or GunkUp or FightMe or
-                Exterminate or SwordBoomerang or Peck => vars.Repeat.IntValue,
+                Exterminate or SwordBoomerang or Peck => vars.TryGetValue("Repeat", out var repeat) ? repeat.IntValue : null,
             StrikeIronclad or StrikeSilent or StrikeDefect or StrikeRegent or StrikeNecrobinder or Bash or Headbutt or
                 IceLance or HeirloomHammer or Shiv or SweepingGaze or Rampage or TheScythe or Claw or KinglyPunch => 1,
             _ => vars.TryGetValue("CalculatedHits", out var calculatedHits) ? calculatedHits.PreviewValue : null
         };
-        return new() { ["damage"] = (int)damage.PreviewValue, ["hits"] = hits,
+        if (PublicCardTags.Supported && card.CombatState is { } combat)
+        {
+            // HitCountVar is already adjusted by the native preview hook (including Thumbscrew).
+            if (vars.TryGetValue("HitCount", out var count))
+                hits = card switch
+                {
+                    Dismantle when !target.HasPower<VulnerablePower>() => 1,
+                    Spite when !CombatManager.Instance.History.Entries.OfType<DamageReceivedEntry>().Any(e =>
+                        e.HappenedThisTurn(combat) && e.Receiver == card.Owner.Creature && e.Result.UnblockedDamage > 0) => 1,
+                    _ => count.PreviewValue
+                };
+            else
+            {
+                if (SingleAttacks.Value.Contains(card.Id.Entry)) hits = 1;
+                switch (card.Id.Entry)
+                {
+                    case "WAH_BLAST":
+                        bool melody = PublicCardTags.UsesV114Rules ? CombatManager.Instance.History.CardPlaysStarted.Any(e =>
+                            e.CardPlay.Player == card.Owner && e.HappenedThisTurn(combat) &&
+                            (PublicCardTags.Mask(e.CardPlay.Card) & 6) != 0) : CombatManager.Instance.History.CardPlaysFinished.Any(e =>
+                            e.CardPlay.Card.Owner == card.Owner && e.HappenedThisTurn(combat) &&
+                            (PublicCardTags.Mask(e.CardPlay.Card) & 6) != 0);
+                        hits = melody ? 2 : 1;
+                        break;
+                    case "REPEAT_SHOT": case "SKEWER": case "ERADICATE":
+                        hits = Hook.ModifyXValue(combat, card, card.EnergyCost.GetAmountToSpend());
+                        break;
+                    case "HEAVENLY_DRILL":
+                        int x = Hook.ModifyXValue(combat, card, card.EnergyCost.GetAmountToSpend());
+                        hits = x >= vars.Energy.IntValue ? 2 * x : x;
+                        break;
+                    case "FOOLISH_SHOT": case "TRICK_SHOT":
+                        hits = PublicCardTags.ArrowsAvailable(card.Owner) switch { 0 => 0, > 0 => 1, _ => null };
+                        break;
+                    case "STRIKE_FOOL": case "WHISTLE": case "WAH_TOUCH": case "WAH_HAMMER":
+                    case "WAH_SWEEP": case "WAH_SYMPHONY": case "WAH_CHO": case "WAH_CHO_KI":
+                    case "KI_WHIP": case "KI_HOP": case "POMMEL_STRIKE": case "DASH":
+                    case "NAIL": case "IRON_WAVE": case "BLUDGEON": case "BACKSTAB": case "ROCKET_PUNCH":
+                    case "MIND_BLAST": case "ULTIMATE_STRIKE": case "BALL_LIGHTNING": case "COLD_SNAP":
+                        hits = 1;
+                        break;
+                }
+                if (hits is > 1 && !vars.ContainsKey("CalculatedHits"))
+                    hits = Hook.ModifyAttackHitCount(combat, DamageCmd.Attack(0m).FromCard(card, null), (int)hits.Value);
+            }
+            if (card is MadScience mad && mad.TinkerTimeRider.ToString() == "Violence"
+                    && vars.TryGetValue("ViolenceHits", out var violence))
+                hits = violence.PreviewValue;
+            if (PublicCardTags.CannotShoot(card) || card.Tags.Contains(CardTag.OstyAttack) && card.Owner.IsOstyMissing
+                    || card.Id.Entry == "NAIL" && !target.Powers.Any(p => p.Id.Entry == "IMPALED_POWER")
+                    || card.Id.Entry == "PACTS_END" && PileType.Exhaust.GetPile(card.Owner).Cards.Count < vars.Cards.IntValue)
+            {
+                hits = 0;
+                displayedDamage = 0;
+            }
+        }
+        return new() { ["damage"] = displayedDamage, ["hits"] = hits,
             ["scope"] = "before_block", ["hit_scope"] = card.TargetType == TargetType.RandomEnemy ? "if_hit" : "guaranteed" };
     }
 
@@ -494,10 +668,13 @@ public static partial class NativeHistory
         var clone = (CardModel)card.ClonePreservingMutability();
         clone.UpgradeInternal();
         clone.FinalizeUpgradeInternal();
-        return new() { ["cost"] = clone.EnergyCost.GetWithModifiers(CostModifiers.Local),
+        var fields = new Dictionary<string, object?> { ["cost"] = clone.EnergyCost.GetWithModifiers(CostModifiers.Local),
             ["star_cost"] = clone.CurrentStarCost, ["card_type"] = clone.Type.ToString(),
             ["keywords"] = clone.Keywords.Select(k => k.ToString()).Order().ToArray(),
             ["stats"] = clone.DynamicVars.Values.ToDictionary(v => v.Name, v => v.BaseValue) };
+        fields["card_family"] = PublicCardTags.Families(clone);
+        if (PublicCardTags.OnCard(clone) is { } melodies) fields["melodies"] = melodies;
+        return fields;
     }
 
     // A change of intention is observable within a player turn. Only record
@@ -620,6 +797,7 @@ public static partial class NativeHistory
                 memory.Add(LastAttack("history_course_last_player_turn", counters.LastAttackLastPlayerTurn));
             }
             var previous = Combats.GetOrCreateValue(combat);
+            if (PublicCardTags.Supported) previous.Stuns.Observe(combat);
             foreach (var enemy in combat.Enemies)
             {
                 string? owner = reference(enemy);
@@ -638,6 +816,7 @@ public static partial class NativeHistory
                 if (previous.IntentHistory.TryGetValue(enemy, out var turns))
                     memory[^1]["intent_history"] = turns.ToArray();
                 memory[^1]["history_from_start"] = fromStart;
+                previous.Stuns.Write(enemy, memory[^1]);
                 if (previous.ReplacedDisplays.TryGetValue(enemy, out var replaced))
                     memory[^1]["replaced_intent"] = replaced;
                 // These encounter layouts display distinct stable room positions.

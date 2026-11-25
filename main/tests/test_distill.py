@@ -183,6 +183,28 @@ def test_value_held_skips_teacher_labels(tmp_path):
             assert step.get("teacher_log_probs") is None
 
 
+def test_fool_self_play_warms_both_heads_with_the_backbone_fixed(tmp_path):
+    from main.learn.value import Values
+    from main.learn.segments import RETURNS
+
+    student = learner()
+    teachers = Teachers()
+    sample_round(student, teachers, {"Fool": ["warmup"]}, tmp_path, 1,
+                 student_only=True, unlabelled_student=True, private_value=True,
+                 engine_factory=Journey)
+    assert not teachers.routes
+    wave = RunShards(tmp_path / "student-value")
+    values = Values(tmp_path / "values.pt", student.model, student.config, "cpu")
+    original = {k: p.detach().clone() for k, p in student.model.named_parameters()}
+    result = values.fit(wave, student.vocabulary, {r["run_id"]: RETURNS[r["outcome"]] for r in wave.rows})
+    counts = result["decisions_by_phase"]
+    assert min(counts.values()) > 0 and sum(counts.values()) == result["decisions"]
+    changed = {k for k, p in student.model.named_parameters() if not torch.equal(p.detach(), original[k])}
+    assert all(k.startswith("value_head.") for k in changed)
+    for phase in ("combat", "outside"):
+        assert any(k.startswith(f"value_head.{phase}.") for k in changed)
+
+
 def test_teacher_only_wave_executes_even_and_odd_seeds_with_teacher(tmp_path):
     model = learner()
     teachers = Teachers()
@@ -308,7 +330,7 @@ def test_two_round_distillation_saves_value_and_resumes_without_new_games(
             pass
 
     monkeypatch.setattr(module, "FrozenTeacher", Source)
-    monkeypatch.setattr(module, "CliEngine", Journey)
+    monkeypatch.setattr(module, "AlphaEngine", lambda **kwargs: Journey())
     backup = tmp_path / "backup"
     backup.mkdir()
     (backup / "backup.json").write_text(
@@ -403,14 +425,14 @@ def test_two_round_distillation_saves_value_and_resumes_without_new_games(
     before = policy_digest(restored.model)
     monkeypatch.setattr(
         module,
-        "CliEngine",
+        "AlphaEngine",
         lambda: (_ for _ in ()).throw(AssertionError("unexpected engine")),
     )
     module.run(args)
     again, _ = Learner.load(tmp_path / "policies/round-0002", "cpu")
     assert policy_digest(again.model) == before
 
-    monkeypatch.setattr(module, "CliEngine", Journey)
+    monkeypatch.setattr(module, "AlphaEngine", lambda **kwargs: Journey())
     evaluated = []
 
     def student_at_milestone(learner, values, teachers, output, number, seeds, workers):

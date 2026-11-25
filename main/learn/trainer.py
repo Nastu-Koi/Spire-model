@@ -3,14 +3,14 @@
 import math
 import time
 from collections import defaultdict
-from itertools import count
+from itertools import chain, count, islice
 from pathlib import Path
 
 import torch
 
-from main.env.rewards import MilestoneLedger
 from main.network.checkpoint import load_model, restore_training, save_checkpoint
 from main.network.config import TrainConfig
+from main.network import ema
 from main.encoding.batch import given
 from main.learn.loader import batches
 from main.network.optim import BootstrapSchedule, build_optimizer, clear_momentum
@@ -58,15 +58,11 @@ def _steps(logicals, accumulate):
         yield from iterator
         return
     while True:
-        step = []
-        for _ in range(accumulate):
-            logical = next(iterator, None)
-            if logical is None:
-                break
-            step.extend(logical)
-        if not step:
+        first = next(iterator, None)
+        if first is None:
             return
-        yield step
+        # Consume each packed batch before asking a feeder for the next one.
+        yield chain.from_iterable(chain((first,), islice(iterator, accumulate - 1)))
 
 
 class _Readback:
@@ -131,6 +127,10 @@ class Learner:
                 "v1 uses one GPU learner; distributed reductions have not been enabled"
             )
         self.model, self.vocabulary = model, vocabulary
+        if self.config.compile_model and model.device.type == "cuda" and hasattr(model, "enable_compile"):
+            model.enable_compile(True)
+        if model.config.asymmetric_value:
+            ema.reset(model)
         self.optimizer = build_optimizer(model, self.config)
         self.value_optimizer = torch.optim.AdamW(
             model.value_head.parameters(), lr=2e-4, weight_decay=0.01
@@ -167,6 +167,7 @@ class Learner:
         inference=False,
         rates=None,
         split_phase_heads=False,
+        weights="raw",
     ):
         """A checkpoint's policy with its training state, as (learner, manifest).
         `inference` loads it to play only: nothing is resumed, so a checkpoint whose
@@ -174,10 +175,12 @@ class Learner:
         starts a new run from its weights. `rates` (`LearningRates`) are the rates the
         run trains at instead of the checkpoint's; the optimizer's state and the
         schedule's progress go on."""
+        if weights != "raw" and not inference:
+            raise ValueError("EMA selection is for evaluation")
         if split_phase_heads and not weights_only:
             raise ValueError("split_phase_heads migration requires weights_only=True")
         model, vocab, manifest = load_model(
-            checkpoint, device, allow_legacy_encoding=weights_only
+            checkpoint, device, allow_legacy_encoding=weights_only, weights=weights
         )
         source_policy_digest = None
         if split_phase_heads and not model.config.split_phase_heads:
@@ -218,6 +221,10 @@ class Learner:
                 raise ValueError(
                     "Checkpoint has no optimizer state; load it with weights_only=True to start a new run from its weights"
                 )
+            if model.config.asymmetric_value:
+                if not manifest.get("ema"):
+                    raise ValueError("Strict resume requires EMA weights")
+                model.ema = ema.read(Path(checkpoint) / manifest["ema"], model)
             progress = restore_training(
                 checkpoint, learner.optimizer, learner.scheduler
             )
@@ -268,7 +275,7 @@ class Learner:
             ),
             progress={
                 **metadata,
-                "reward_version": MilestoneLedger().version,
+                "reward_version": self.model.config.reward_version,
                 "policy_version": self.policy_version,
                 "updates": self.updates,
             },
@@ -468,6 +475,10 @@ class Learner:
                 (p for group in self.optimizer.param_groups for p in group["params"]),
                 cfg.max_grad_norm,
             )
+            if self.model.config.asymmetric_value and not torch.isfinite(norm).item():
+                self.optimizer.zero_grad(set_to_none=True)
+                total_metrics["nonfinite_skipped"] += 1
+                continue
             self.scheduler.prepare()
             last_rates = {g["name"]: g["lr"] for g in self.optimizer.param_groups}
             snapshots = []
@@ -484,6 +495,7 @@ class Learner:
                     for group in self.optimizer.param_groups
                 ]
             self.optimizer.step()
+            ema.update(self.model, decay=cfg.ema_decay)
             parameter_changes = {}
             for name, pairs in snapshots:
                 if not pairs:
@@ -602,6 +614,7 @@ class Learner:
         macro-action of a microbatch (`main/learn/grpo.py`)."""
         if self.scheduler.exhausted:
             raise ValueError("The decay has finished; this checkpoint is final")
+        before = self.updates
         metrics = self._optimize(
             logicals,
             total=total,
@@ -609,5 +622,6 @@ class Learner:
             objective=objective,
             accumulate=accumulate,
         )
-        self.policy_version += 1
+        if self.updates > before:
+            self.policy_version += 1
         return metrics

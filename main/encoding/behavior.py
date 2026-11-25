@@ -6,10 +6,14 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from main.env.protocol import ALPHA_GAME, V113_GAME
 from main.encoding.fields import fields_of
 from main.encoding.programs import Effect
 
 CATALOG = Path(__file__).with_name('monster_behaviors.json')
+V113_RULES = CATALOG.with_name("monster_behaviors_v113.json")
+ALPHA_RULES = CATALOG.with_name("monster_behaviors_v114.json")
+ALPHA_GAMES = {V113_GAME, ALPHA_GAME}
 RELATIONS = ('behavior_contains', 'behavior_within', 'behavior_fixed',
              'behavior_random', 'behavior_conditional', 'behavior_initial',
              'behavior_rule', 'behavior_next', 'behavior_previous')
@@ -18,14 +22,19 @@ KINDS = ('behavior', 'behavior_move', 'behavior_random', 'behavior_conditional',
 WORDS = re.compile(r'[A-Za-z_][A-Za-z_0-9]*|\d+(?:\.\d+)?|[^\w\s]')
 
 
-@lru_cache(maxsize=1)
-def catalog():
+@lru_cache(maxsize=3)
+def catalog(revision=None):
     value=json.loads(CATALOG.read_text())
     if value['format']!='monster-behavior-rules-v1':
         raise ValueError('Unknown monster behavior catalog')
-    game = Path(__file__).resolve().parents[2] / 'sts2-cli/lib/sts2.dll'
+    game = Path(__file__).resolve().parents[3] / 'Spire-teacher-frozen/sts2-cli/lib/sts2.dll'
     if hashlib.sha256(game.read_bytes()).hexdigest() != value['game_sha256']:
         raise ValueError('Monster behavior catalog does not match the installed game')
+    if revision in ALPHA_GAMES:
+        delta = json.loads((ALPHA_RULES if revision == ALPHA_GAME else V113_RULES).read_text())
+        if delta["base"] != value["game_sha256"] or delta["game_sha256"] != revision:
+            raise ValueError("Monster rule revision mismatch")
+        return {k: v for k, v in (value["monsters"] | delta["monsters"]).items() if k not in delta["removed"]}
     return value['monsters']
 
 
@@ -33,8 +42,11 @@ def digest():
     return hashlib.sha256(CATALOG.read_bytes()).hexdigest()
 
 
-def forecast_digest():
+def forecast_digest(*, alpha=False):
     """Version the v7 public inference semantics independently of the v6 graph exporter."""
+    if alpha:
+        version = b"public-current-and-future-v114:" + bytes.fromhex(digest()) + ALPHA_RULES.read_bytes()
+        return hashlib.sha256(version).hexdigest()
     return hashlib.sha256(("public-move-forecast-v1:" + digest()).encode()).hexdigest()
 
 
@@ -58,15 +70,20 @@ def _texts(entry):
 def symbols():
     result={'kind='+kind for kind in KINDS}
     result|={'number=<number>', 'known=True','known=False'}
-    for entry in catalog().values():
+    for entry in (*catalog().values(), *catalog(ALPHA_GAME).values()):
         for text in _texts(entry):
             result.update('word='+w for w in _tokens(text) if not w[0].isdigit())
+    for monster, entry in catalog(ALPHA_GAME).items():
+        result.add("kind=stun_source")
+        result.add(f"content_id=MOVE:{monster.removeprefix('MONSTER.')}.STUNNED")
+        result.update("content_id=MOVE:" + monster.removeprefix("MONSTER.") + "." + state["id"]
+                      for state in entry["states"] if state["kind"] == "move")
     return result
 
 
 @lru_cache(maxsize=256)
-def program(content_id):
-    entry=catalog().get(content_id,dict(coverage='unknown',states=[],edges=[],initial=[]))
+def program(content_id, revision=None):
+    entry=catalog(revision).get(content_id,dict(coverage='unknown',states=[],edges=[],initial=[]))
     effect=Effect(nodes=[fields_of(dict(kind='behavior',known=entry['coverage']!='unknown'))])
     effect.nodes.append(fields_of(dict(kind='behavior_'+entry['coverage'])))
     effect.edges.extend([(0,1,'behavior_contains'),(1,0,'behavior_within')])
@@ -306,8 +323,8 @@ def _normalize(table):
 
 
 @lru_cache(maxsize=512)
-def _move_graph(content, deadly=None):
-    return MoveGraph(content, catalog().get(content, {}), deadly)
+def _move_graph(content, deadly=None, revision=None):
+    return MoveGraph(content, catalog(revision).get(content, {}), deadly)
 
 
 def _candidates(graph, places, icons, slot, *, resync=True):
@@ -335,11 +352,11 @@ def _candidates(graph, places, icons, slot, *, resync=True):
     return _normalize(found)
 
 
-def _after_interrupt(graph, places, icons, slot):
+def _after_interrupt(graph, places, icons, slot, stun_sources=()):
     replacements = [m for m in graph.moves if graph.matches(m, icons)]
     result = {}
     for place in places or (Position(""),):
-        for move in replacements:
+        for move in (() if stun_sources else replacements):
             # SetMoveImmediate does not append to the native random state log.
             result[Position(move, place.recent, place.used_once, place.from_start, place.completed)] = None
         is_revival = icons == ("Heal",) and graph.name in ("EYE_WITH_TEETH", "PARAFRIGHT")
@@ -347,10 +364,14 @@ def _after_interrupt(graph, places, icons, slot):
             # A dynamic STUNNED node routes directly to the old move when a
             # whistle interrupts it. Some powers choose another successor.
             follow = set(place.recent[-1:]) or set(graph.moves)
-            if not is_revival and (name := _STUN_FOLLOWUPS.get(graph.name)):
+            if not stun_sources and not is_revival and (name := _STUN_FOLLOWUPS.get(graph.name)):
                 follow.add(name)
             if graph.name == "THIEVING_HOPPER":
                 follow.update(graph.next(place, slot))
+            if "POWER.SHRIEK_POWER" in stun_sources:
+                if len(stun_sources) == 1:
+                    follow.clear()
+                follow.add("TERROR_MOVE")
             for move in follow:
                 if move in graph.moves:
                     result[Position("resume:" + move, place.recent, place.used_once, place.from_start, place.completed)] = None
@@ -358,7 +379,7 @@ def _after_interrupt(graph, places, icons, slot):
 
 
 @lru_cache(maxsize=2048)
-def forecast(content, observed, from_start, slot=None, deadly=None, tracked_changes=True):
+def forecast(content, observed, from_start, slot=None, deadly=None, tracked_changes=True, *, revision=None, current=False, stun_sources=()):
     """Return two distributions over complete moves from the public icon history.
 
     Each turn consists of one or more displayed icons. A '>' in the history
@@ -366,9 +387,10 @@ def forecast(content, observed, from_start, slot=None, deadly=None, tracked_chan
     Recent state keys retain only the suffix and once-used flags consulted by
     the native random branches; ambiguous paths can merge without a search cap.
     """
-    graph = _move_graph(content or "", deadly)
+    graph = _move_graph(content or "", deadly, revision)
     places = {Position("", from_start=from_start): 1.0}
-    for turn in observed:
+    for turn_index, turn in enumerate(observed):
+        sources = stun_sources if turn_index + 1 == len(observed) else ()
         displays = [part.split(",") for part in turn.split(">")] if isinstance(turn, str) else [turn]
         first = tuple(filter(None, displays[0]))
         if not first:
@@ -378,31 +400,62 @@ def forecast(content, observed, from_start, slot=None, deadly=None, tracked_chan
             # Old recordings can show a stun without the interrupted display.
             # Consider naturally scheduled stun moves and a potential override.
             natural = _candidates(graph, places, first, slot, resync=False)
-            if from_start and tracked_changes and natural:
+            if from_start and tracked_changes and natural and not sources:
                 places = natural
             else:
                 incoming = _next_positions(graph, places, slot)
                 if not incoming:
                     incoming = {graph.record(Position(""), m): None for m in graph.moves}
-                places = _normalize({**natural, **_after_interrupt(graph, incoming, first, slot)})
+                places = _normalize({**({} if sources else natural), **_after_interrupt(graph, incoming, first, slot, sources)})
         else:
             places = _candidates(graph, places, first, slot)
-        for new_icons in displays[1:]:
-            places = _after_interrupt(graph, places, tuple(filter(None, new_icons)), slot)
+        for index, new_icons in enumerate(displays[1:], start=1):
+            places = _after_interrupt(graph, places, tuple(filter(None, new_icons)), slot,
+                                      sources if index == len(displays) - 1 else ())
     results = []
-    for _ in range(2):
-        places = _next_positions(graph, places, slot)
+    for horizon in (range(3) if current else (1, 2)):
+        if horizon:
+            places = _next_positions(graph, places, slot)
         totals = {}
         for place, chance in places.items():
             _add(totals, place.move, chance)
+        if horizon == 0 and observed and catalog(revision).get(content, {}).get("coverage") != "complete":
+            # Partial graphs can omit transitions. Visible icons still rule moves out,
+            # while a transition missing from the extractor cannot prove impossibility.
+            last = observed[-1]
+            icons = tuple(last.rsplit(">", 1)[-1].split(",")) if isinstance(last, str) else tuple(last)
+            matches = {move for move in graph.moves if graph.matches(move, icons)}
+            if matches - totals.keys():
+                totals = dict.fromkeys(totals.keys() | matches)
+        if horizon == 0 and revision in ALPHA_GAMES and observed:
+            display = observed[-1]
+            icons = display.rsplit(">", 1)[-1].split(",") if isinstance(display, str) else list(display)
+            if icons == ["Stun"]:
+                # CreatureCmd.Stun creates a runtime STUNNED state. A monster's own
+                # scripted Stun intent can share its icon with that interruption.
+                totals = {key: probability for key, probability in totals.items() if not key.startswith("resume:")}
+                totals = ({"STUNNED": 1.0} if stun_sources else
+                          dict.fromkeys(totals.keys() | {"STUNNED"}))
         rows = []
         for move, chance in sorted(_normalize(totals).items()):
             if move == _UNKNOWN_BRANCH:
                 rows.append(fields_of({"intent": "Unknown", "move_probability": None}))
                 continue
+            # Forced stun/revival is the current display; its stored suffix names
+            # the move to resume after the interrupt, never a current attack.
+            if move.startswith("resume:"):
+                rows.append(fields_of({"intent": "Stun", "move_probability": chance}))
+                continue
+            if move == "STUNNED" and move not in graph.moves:
+                rows.append(fields_of({"intent": "Stun", "content_id": f"MOVE:{graph.name}.STUNNED",
+                                       "move_probability": chance}))
+                continue
             icons, hits = graph.moves[move]
-            rows.append(fields_of({"intent": icons and list(icons) or ["Unknown"], "attempt": _tokens(move),
-                                   "move_probability": chance, "hits": hits, "damage": None}))
+            row = {"intent": icons and list(icons) or ["Unknown"], "attempt": _tokens(move),
+                   "move_probability": chance, "hits": hits, "damage": None}
+            if revision in ALPHA_GAMES:
+                row["content_id"] = f"MOVE:{graph.name}.{move}"
+            rows.append(fields_of(row))
         results.append(Effect(nodes=rows or [fields_of({"intent": "Unknown", "move_probability": None})]))
     return tuple(results)
 
@@ -433,7 +486,7 @@ def _icon(row):
     return f"{icon}:{hits}" if icon in ("Attack", "DeathBlow") and type(hits) is int else icon
 
 
-def horizon_entities(entities):
+def horizon_entities(entities, revision=None):
     """Replace the two adapters' anonymous intent records with three owned tokens."""
     now, prior = {}, {}
     foes = [e for e in entities if e.get("entity_type") == "enemy" and e.get("ref")]
@@ -471,8 +524,13 @@ def horizon_entities(entities):
                           for r in current]
         memory = Effect(nodes=[fields_of(r) for r in current_values] or [fields_of({"intent": "Unknown"})])
         content = _visible(enemy, "content_id")
+        sources = tuple(next((row["stun_sources"] for row in previous if row.get("stun_sources")), ()))
         future = forecast(content if isinstance(content, str) else None, history, start, slot, deadly,
-                          tracked_changes=bool(prefix))
+                          tracked_changes=bool(prefix), revision=revision, current=revision in ALPHA_GAMES, stun_sources=sources)
+        if revision in ALPHA_GAMES:
+            possible, *future = future
+            triggers = [fields_of({"content_id": source, "kind": "stun_source"}) for source in sources]
+            memory = Effect(nodes=[*memory.nodes, *possible.nodes, *triggers])
         for i, effect in enumerate((memory, *future)):
             known = any(f.name == "intent" and f.number[1] and f.symbol != "intent=Unknown"
                         for row in effect.nodes for f in row)
@@ -484,6 +542,8 @@ def horizon_entities(entities):
                 # excludes program payloads from the entity embedding.
                 entity["semantic_program"] = dict(op="OPAQUE_RULE", observed=current_values, history=history,
                                                   start=start, slot=slot, tracked_changes=bool(prefix))
+                if sources:
+                    entity["semantic_program"]["stun_sources"] = sources
             programs[id(entity)] = effect
             output.append(entity)
     return output, programs

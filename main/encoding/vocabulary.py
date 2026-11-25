@@ -59,7 +59,7 @@ REFERENCE_ROLES = ("source", "target", "option", "owner")
 
 
 # Roles of the relations the engine publishes between entities.
-ENGINE_RELATIONS = ("map_edge", "offers", "known_draw_before")
+ENGINE_RELATIONS = ("map_edge", "offers", "known_draw_before", "matches_card_family")
 
 
 MAP_RELATIONS = (
@@ -181,7 +181,7 @@ class Vocabulary:
     @classmethod
     def from_frames(cls, frames, config):
         symbols, fields, relations = names_from_frames(
-            frames,
+            frames, alpha_rules=config.asymmetric_value,
             merge_cards=merges_cards(config),
             monster_behavior=config.monster_behavior,
             single_stack=config.architecture_version >= 7,
@@ -223,10 +223,10 @@ class Vocabulary:
             complex_summaries=config.complex_summaries,
         )
 
-    def expanded(self, *, native=True, shared_effects=operations.VERSION, combat_piles_only=True):
+    def expanded(self, *, native=True, shared_effects=operations.VERSION, combat_piles_only=True, alpha_rules=False):
         """Add current public schema symbols in spare rows, preserving every old ID."""
         reading = dict(self.reading, shared_effects=shared_effects, combat_piles_only=combat_piles_only)
-        required, schema_fields, schema_relations = names_from_frames((), native=native, **reading)
+        required, schema_fields, schema_relations = names_from_frames((), native=native, alpha_rules=alpha_rules, **reading)
         fields = list(self.fields.names)
         relations = list(self.relations.names)
         if shared_effects:
@@ -292,6 +292,7 @@ def names_from_frames(
     complex_threshold=32,
     complex_summaries=4,
     native=True,
+    alpha_rules=False,
     shared_effects=operations.VERSION,
     combat_piles_only=True,
     single_stack=False,
@@ -309,8 +310,11 @@ def names_from_frames(
         "source": "unknown hand deck draw_pile discard_pile exhaust_pile",
         "destination": "unknown hand deck draw_pile discard_pile exhaust_pile removed",
         "mode": "buffered sequential Small Big",
+        "episode_mode": "run practice",
         "effect_coverage": "opaque partial complete unknown",
-        "character": "IRONCLAD SILENT DEFECT REGENT NECROBINDER Ironclad Silent Defect Regent Necrobinder",
+        "character": "IRONCLAD SILENT DEFECT REGENT NECROBINDER FOOL Ironclad Silent Defect Regent Necrobinder Fool",
+        "card_family": "None Strike Defend",
+        "melodies": "None Wah Cho Ki",
         "card_type": "None Attack Skill Power Status Curse Quest",
         "rarity": "None Basic Common Uncommon Rare Ancient Special Token Event Status Curse Quest",
         "target_type": "None Self AnyEnemy AllEnemies RandomEnemy AnyPlayer AnyAlly AllAllies TargetedNoCreature Osty",
@@ -366,6 +370,9 @@ def names_from_frames(
     from main.encoding import rules
 
     symbols |= rules.symbols()
+    if alpha_rules:
+        symbols |= rules.symbols(True)
+        symbols.add("operation=move")
     if native:
         symbols.update(native_catalog_symbols())
     # The alternatives of a card reward have no model of their own; the reward
@@ -380,10 +387,11 @@ def names_from_frames(
     for name, values in categories_extra.items():
         symbols.update(f"{name}={v}" for v in values.split())
     symbols.update(f"{name}=<number>" for name in DERIVED)
+    entity_fields = ENTITY_FIELDS if alpha_rules else ENTITY_FIELDS - {"enchantment_block", "resolving_post_play", "remaining_auto_plays"}
     fields = (
         set(DERIVED)
         | {"rule_kind", "component_kind"}
-        | set(ENTITY_FIELDS)
+        | entity_fields
         | CONTAINERS
         | {"empty", "selected", "selected_order"}
     )
@@ -397,6 +405,13 @@ def names_from_frames(
     fields.update(DERIVED | {"rule_kind", "component_kind"})
     for name in DERIVED:
         symbols.add(name + "=<number>")
+    from main.encoding.turn_preview import FIELDS as TURN_FIELDS
+    # Preserve legacy table construction. New direct-effect features belong to the A10 student.
+    fields.update(name for name in TURN_FIELDS if single_stack or name not in {"block_gained", "hp_healed", "cards_generated"})
+    if single_stack:
+        flags = {"target_killed", "pending_discard"}
+        symbols.update(f"{name}=<number>" for name in TURN_FIELDS if name not in flags)
+        symbols.update(f"{name}={value}" for name in flags for value in (True, False))
     fields.update(rules.TEXT_FIELDS)
     if native:
         fields.update(("verb", "keywords"))
@@ -406,10 +421,10 @@ def names_from_frames(
         symbols.update(behavior.symbols())
 
     # Every public field may be a number or a flag, whichever frames were seen.
-    for name in ENTITY_FIELDS:
+    for name in entity_fields:
         symbols.update((f"{name}=<number>", f"{name}=True", f"{name}=False"))
     # Values a description displays are exported under the same name in `stats`.
-    for name in rules.displayed() | {"passive", "evoke"}:
+    for name in rules.displayed() | (rules.displayed(True) | {"MaxHpLoss"} if alpha_rules else set()) | {"passive", "evoke"}:
         fields.add("stats." + name)
         symbols.add(f"stats.{name}=<number>")
         # Event/rest options export these as owned displayed_variable entities.
@@ -445,9 +460,9 @@ def names_from_frames(
                           for v in rules.variables("CARD." + key[:-12])}
         upgraded_numbers = {"after_upgrade.cost", "after_upgrade.star_cost"} | {
             "after_upgrade.stats." + name for name in card_variables}
-        fields.update(upgraded_numbers | {"after_upgrade.card_type", "after_upgrade.keywords", "trigger"})
+        fields.update(upgraded_numbers | {"after_upgrade.card_type", "after_upgrade.keywords", "after_upgrade.melodies", "after_upgrade.card_family", "trigger"})
         symbols.update(name + "=<number>" for name in upgraded_numbers)
-        symbols.update("after_upgrade." + name for name in tuple(symbols) if name.startswith(("keywords=", "card_type=")))
+        symbols.update("after_upgrade." + name for name in tuple(symbols) if name.startswith(("keywords=", "card_type=", "melodies=", "card_family=")))
         relations.update({"route_summary", "reverse_route_summary", "uses_power_rule", "reverse_uses_power_rule"})
         for scope in PROBABILITY_SCOPES:
             name = ("question_room" if ":" in scope else "potion_drop") + "." + scope

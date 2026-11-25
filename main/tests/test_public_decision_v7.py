@@ -156,7 +156,7 @@ def test_forecast_version_is_checked_separately_from_legacy_catalog(tmp_path, mo
         config = replace(ModelConfig.tiny(), architecture_version=version)
         vocab = Vocabulary.from_frames([], config)
         save_checkpoint(tmp_path / str(version), PolicyNetwork(config), vocab)
-    monkeypatch.setattr(behavior, "forecast_digest", lambda: "different")
+    monkeypatch.setattr(behavior, "forecast_digest", lambda **kwargs: "different")
     with pytest.raises(ValueError, match="forecast rules"):
         load_model(tmp_path / "7")
     assert load_model(tmp_path / "6")[0].config.architecture_version == 6

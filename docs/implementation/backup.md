@@ -1,21 +1,19 @@
 # 冻结策略备份
 
-备份根为`checkpoints/backups/20261118-pre-rebuild`，位于Git忽略的大文件目录。它包含实际工作区源码而非仅Git HEAD，必要本地资源、五份检查点四文件、Python依赖精确版本及逐文件SHA256清单`backup.json`。`host-runtime.json`补充.NET运行时/SDK、GPU与驱动信息，同样进入摘要清单。
+冻结教师包已抽离至仓库外独立目录 `../Spire-teacher-frozen/`，包含实际旧版源码 `source/`、独立推理服务 `serve.py`、三份教师权重（`all-outside`、`all-fight`、`defect-best`）、参考帧及 SHA256 清单 `backup.json`。`host-runtime.json` 补充 .NET 运行时/SDK、GPU 与驱动信息。
 
 | 模型名 | 来源 |
 |---|---|
 | defect-best | human-aux masked-long |
-| defect-fallback | ppo-def-joint iteration-0078 |
 | all-outside | ppo-all iteration-0074 |
 | all-fight | ppo-all/fights iteration-0079 |
-| all-single | distill-1/eval-round-0020 |
 
-`all-outside`与`all-fight`组成全角色双源策略；`all-single`为独立单网络备份。保留不代表重新验证了历史评估排名。
+`all-outside` 与 `all-fight` 组成五角色全角色双源教师（A9 ~35% 胜率），`defect-best` 为故障机器人专用教师。
 
 ```bash
-python checkpoints/backups/20261118-pre-rebuild/serve.py \
-  --root checkpoints/backups/20261118-pre-rebuild/source \
-  --checkpoint checkpoints/backups/20261118-pre-rebuild/models/defect-best
+python ../Spire-teacher-frozen/serve.py \
+  --root ../Spire-teacher-frozen/source \
+  --checkpoint ../Spire-teacher-frozen/models/defect-best
 ```
 
 进程先输出ready及实际导入路径；随后每行输入`{"id":1,"frames":[公开决策帧]}`，返回按candidate_ref键控的T=1完整log_probs。使用备份清单记录的Python环境；不要用新核心loader载旧权重。独立进程强制冻结导入根，不污染新main命名空间。

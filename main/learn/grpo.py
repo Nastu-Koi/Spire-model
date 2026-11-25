@@ -17,7 +17,7 @@ from main.learn.clipped import CLIP, KL, Clipped, with_advantages
 
 def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, window_shards=8, on_update=None,
                  weight_cap=streams.WEIGHT_CAP, shares=None, accumulate=1, budgets=None, phase_weights="even",
-                 once=False, advantage_scales=None):
+                 once=False, advantage_scales=None, joint_values=False):
     """One pass over a round's waves with the clipped objective (`Clipped`): every logical
     batch draws from each wave's decisions in proportion to `shares` (each wave's share of
     the round's decisions by default, `batches.wave_shares`) at the wave's capped share
@@ -65,16 +65,18 @@ def group_update(learner, waves, reference, *, clip=CLIP, kl=KL, updates=None, w
     feeders = streams.stream_feeders(config, shares)
     # Without a KL a decision whose advantage is 0 has a loss of 0 and no gradient: it stays in
     # its batch, unpacked and never run (`loader.pack`, `trainer.Learner.fit`).
-    skips = {name: (frozenset(key for key, value in table.items() if value == 0) if not coefficients[name] else None)
+    skips = {name: (frozenset(key for key, value in table.items() if value == 0) if not coefficients[name] and not joint_values else None)
              for name, (_, table) in data.items()}
+    from main.learn.advantage import read_targets
     parts = {name: (streams.batches(learner, shards,
                                     streams.buffer_weights(shards.source_counts, weight_cap, phase_weights),
                                     counts[name], window, feeders[name], skips[name], budgets.get(name)),
                     with_advantages(table, name, shares[name] if once else shards.macros / total,
-                                    advantage_scale=adv_scales[name]))
+                                    advantage_scale=adv_scales[name],
+                                    targets=read_targets(waves[name]) if joint_values else None))
              for name, (shards, table) in data.items()}
     joint = streams.Joint(parts, primary, updates, once=once)
-    objective = Clipped(reference.model, clip=clip, kl=kl)
+    objective = Clipped(reference.model, clip=clip, kl=kl, joint=joint_values)
 
     def told(metrics):
         done = joint.last

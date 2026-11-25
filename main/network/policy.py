@@ -76,7 +76,11 @@ class SessionPolicy:
         )[0]
         if with_value and choice.log_prob is not None:
             with torch.no_grad():
-                choice.sampled_value = self.model.value_head(self.encoded.hidden[:1]).item()
+                from main.network.critic import pack_private
+                state = self.encoded.hidden[:1]
+                private = pack_private([frame])
+                phase = torch.tensor([self.encoded.observation.in_combat], device=state.device)
+                choice.sampled_value = self.model.value_from_state(state, phase, private.to(state.device) if private is not None else None).item()
         return choice
 
 
@@ -266,6 +270,7 @@ class Replay(Packed):
     # its legal slots, where every decision kept them (`Choice.log_probs`); else None.
     reference: torch.Tensor | None = None
     teacher_reference: torch.Tensor | None = None
+    privileged: torch.Tensor | None = None
 
 
 def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
@@ -274,6 +279,8 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
     Where every decision kept the distribution it was drawn from, it is packed too."""
     observe = observe or observer(vocabulary)
     owners, observations, masks, labels, first, drawn = [], [], [], [], [], []
+    from main.network.critic import pack_private
+    first_frames = []
     teacher_rows = []
     for macro, steps in enumerate(list_of_steps):
         segment = None
@@ -296,6 +303,7 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
             indices, members = obs.candidate_layout(candidates)
             if len(first) == macro:
                 first.append(len(observations))
+                first_frames.append(frame)
             owners.append(macro)
             observations.append(obs)
             masks.append([bool(group) for group in members])
@@ -332,6 +340,7 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
                 [row + [-math.inf] * (width - len(row)) for row in teacher_rows]
             )
         ),
+        privileged=pack_private(first_frames),
     )
 
 

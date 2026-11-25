@@ -171,7 +171,6 @@ def _merge_cards(entities, effects, edges, action_start, *, protect=False):
     token, and those of the copies score alike, as they already did, the encoding
     having no positions. Returns (entities, effects, edges, moved), `moved` the new
     index of every old one; a merged copy moves onto the first of its group."""
-    rows = [entity_fields(item) for item in entities]
     neighbours = [[] for _ in entities]
     for query, key, role in edges:
         if query < action_start and key < action_start:
@@ -184,8 +183,9 @@ def _merge_cards(entities, effects, edges, action_start, *, protect=False):
                 (entities[index].get("zone") == "hand" or entities[index].get("ref") in protected))):
             continue
         effect = effects[index]
+        row = entity_fields(entities[index])
         key = (
-            tuple((f.name, f.symbol, tuple(f.number)) for f in rows[index]),
+            tuple((f.name, f.symbol, tuple(f.number)) for f in row),
             id(effect),
             tuple(effect.bindings),
             tuple(sorted(map(repr, neighbours[index]))),
@@ -329,7 +329,10 @@ def observation(
     not cleaned again: cleaning changes nothing of it (it is idempotent), and a
     sampling process would clean every frame twice. `merge_cards` merges the cards
     that read alike (`_merge_cards`), as structure version 4 reads frames."""
-    public = _writable(frame["public"]) if cleaned else clean_public(frame["public"])
+    from main.encoding.behavior import ALPHA_GAMES, V113_GAME
+    game = frame.get("contract", {}).get("game_assembly_sha256")
+    alpha = game if game == V113_GAME else game in ALPHA_GAMES
+    public = _writable(frame["public"]) if cleaned else clean_public(frame["public"], alpha=alpha)
     from main.env.public_history import HISTORY_KINDS, unknown_memory
 
     if not any(e.get("entity_type") in HISTORY_KINDS for e in public["memory"]):
@@ -345,10 +348,14 @@ def observation(
     progress = {k: v for k, v in context.items() if k != "selected_refs"}
     entities = [dict(progress, entity_type="global", phase=public["phase"])]
     entities += public["entities"] + public["memory"]
+    if alpha:
+        entities[0]["episode_mode"] = frame.get("episode_mode", "run")
     intent_programs = {}
+    game_hash = frame.get("contract", {}).get("game_assembly_sha256")
+    revision = game if alpha else None
     if single_stack:
         from main.encoding.behavior import horizon_entities
-        entities, intent_programs = horizon_entities(entities)
+        entities, intent_programs = horizon_entities(entities, revision)
     selected = context.get("selected_refs", [])
     order_known = (context.get("known_masks") or {}).get("order_matters", True)
     ordered = bool(context.get("order_matters")) and order_known
@@ -368,12 +375,15 @@ def observation(
             ref = f"bundle-child:{len(entities)}:{i}"
             entities.append(dict(card, ref=ref, owner_ref=item["ref"]))
     bank = public.get("decoder_bank") or [
-        c if cleaned else clean_entity(c, action=True)
+        c if cleaned else clean_entity(c, action=True, alpha=alpha)
         for c in frame["legal"]["candidates"]
     ]
+    if alpha and single_stack and public["phase"] in {"combat", "card_select"}:
+        from main.encoding.turn_preview import compute
+        end_turn, bank = compute(public, bank, revision=revision)
+        entities[0].update(end_turn)
     if single_stack:
         bank = operations.deck_entry_previews(entities, public["relations"], bank)
-    game_hash = frame.get("contract", {}).get("game_assembly_sha256")
     verified = shared_effects >= 3 and game_hash in mechanisms.catalog()["assemblies"]
     entities += [dict(c, entity_type="action") for c in bank]
     text_version = min(shared_effects, 2)
@@ -388,7 +398,7 @@ def observation(
     if combat_piles_only and in_combat:
         entities = _combat_card_view(entities, public["relations"], selected)
     effects = [
-        intent_programs.get(id(x)) or entity_program(x, compact=single_stack, shared_effects=shared_effects if verified and x.get("entity_type") in mechanisms.MODELS else text_version)
+        intent_programs.get(id(x)) or entity_program(x, compact=single_stack, alpha=alpha, shared_effects=shared_effects if verified and x.get("entity_type") in mechanisms.MODELS else text_version)
         for x in entities
     ]
     if single_stack and verified:
@@ -433,6 +443,8 @@ def observation(
                 if ref not in refs:
                     raise ProtocolError(f"Unresolved public {role} reference")
                 edges += [(i, refs[ref], role), (refs[ref], i, "reverse_" + role)]
+    for source, card in mechanisms.card_family_matches(entities):
+        edges.extend(((source, card, "matches_card_family"), (card, source, "reverse_matches_card_family")))
     for edge in relations:
         if edge.get("source") not in refs or edge.get("target") not in refs:
             raise ProtocolError("Unresolved relation")
@@ -467,9 +479,11 @@ def observation(
         effects,
         action_start,
         aliases=refs,
+        revision=revision,
         single_stack=single_stack,
         complex_threshold=complex_threshold,
         complex_summaries=complex_summaries,
+        copy=False,
     )
     for i, item in enumerate(entities):
         if item.get("ref"):

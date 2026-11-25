@@ -23,6 +23,19 @@ public sealed class PublicCombatCounters
     public CardModel? LastAttackThisTurn { get; private set; }
     public CardModel? LastAttackLastPlayerTurn { get; private set; }
     public bool LostHpThisTurn { get; private set; }
+    private int _nonlethalHpLostThisTurn;
+
+    // Both relic callbacks see surviving damage events from the current player turn.
+    public int? RelicAllowance(RelicModel relic)
+    {
+        if (!PublicCardTags.Supported) return null;
+        return relic.Id.Entry switch
+        {
+            "BEATING_REMNANT" => System.Math.Max(0, (int)relic.DynamicVars["MaxHpLoss"].BaseValue - _nonlethalHpLostThisTurn),
+            "DEMON_TONGUE" => _nonlethalHpLostThisTurn == 0 ? 1 : 0,
+            _ => null
+        };
+    }
 
     public Dictionary<string, int> TargetHits(Creature target)
     {
@@ -54,16 +67,23 @@ public sealed class PublicCombatCounters
         int drawn = 0, extraDraws = 0, discarded = 0, exhausted = 0, energy = 0, stars = 0, orbs = 0;
         int finishedCombat = 0, etherealCombat = 0, ostyAttacks = 0, doomApplications = 0;
         int statusDraws = 0, boundCards = 0, blocksFromCards = 0, lightning = 0, generatedCombat = 0;
-        int drawnCombat = 0, exhaustedCombat = 0, hpLossesCombat = 0, unblockedLastTurn = 0;
+        int melodyMask = 0;
+        var blockPlays = new HashSet<CardPlay>();
+        int drawnCombat = 0, exhaustedCombat = 0, hpLossesCombat = 0, unblockedLastTurn = 0, unblockedThisTurn = 0;
         foreach (var entry in CombatManager.Instance.History.Entries)
         {
             bool thisTurn = entry.HappenedThisTurn(combat);
+            // Same boundary as MelodyCmd.PlayedThisTurn, including replays and automatic plays.
+            if (thisTurn && PublicCardTags.UsesV114Rules && entry is CardPlayStartedEntry melodyStart && melodyStart.CardPlay.Player == player)
+                melodyMask |= PublicCardTags.Mask(melodyStart.CardPlay.Card);
+            if (thisTurn && !PublicCardTags.UsesV114Rules && entry is CardPlayFinishedEntry melody && melody.CardPlay.Player == player)
+                melodyMask |= PublicCardTags.Mask(melody.CardPlay.Card);
             if (entry is CardPlayStartedEntry started) counters.Resolving[started.CardPlay.Card] = started.CardPlay;
             else if (entry is CardPlayFinishedEntry ended) counters.Resolving.Remove(ended.CardPlay.Card);
             if (entry is CardGeneratedEntry created && created.Creator == player) generatedCombat++;
             if (entry is CardExhaustedEntry) exhaustedCombat++;
             if (thisTurn && entry is BlockGainedEntry block && block.CardPlay?.Player == player
-                && block.Props.IsCardOrMonsterMove()) blocksFromCards++;
+                && block.Props.IsCardOrMonsterMove() && (!PublicCardTags.UsesV114Rules || blockPlays.Add(block.CardPlay))) blocksFromCards++;
             if (thisTurn && entry is DamageReceivedEntry hit && hit.Dealer is { } dealer
                 && dealer.Side == player.Creature.Side && hit.Result.Props.IsPoweredAttack())
             {
@@ -89,9 +109,14 @@ public sealed class PublicCombatCounters
                 if (damage.Result.UnblockedDamage > 0)
                 {
                     hpLossesCombat++;
-                    if (thisTurn) counters.LostHpThisTurn = true;
+                    if (thisTurn)
+                    {
+                        counters.LostHpThisTurn = true;
+                        if (!damage.Result.WasTargetKilled) counters._nonlethalHpLostThisTurn += damage.Result.UnblockedDamage;
+                    }
                 }
                 if (!damage.Result.WasFullyBlocked && entry.HappenedLastPlayerTurn(player)) unblockedLastTurn++;
+                if (!damage.Result.WasFullyBlocked && thisTurn) unblockedThisTurn++;
             }
             if (entry is CardPlayFinishedEntry resolved)
             {
@@ -161,7 +186,11 @@ public sealed class PublicCombatCounters
             ["cards_generated_this_combat"] = generatedCombat, ["cards_drawn_this_combat"] = drawnCombat,
             ["cards_exhausted_this_combat"] = exhaustedCombat, ["hp_loss_events_this_combat"] = hpLossesCombat,
             ["unblocked_hits_last_player_turn"] = unblockedLastTurn,
+            ["unblocked_hits_this_turn"] = unblockedThisTurn,
+            ["player_turn_number"] = player.PlayerCombatState!.TurnNumber,
         };
+        PublicCardTags.WriteTurn(counters.PlayerCounts, melodyMask);
+        PublicCardTags.WriteArrows(counters.PlayerCounts, player);
         return counters;
     }
 }

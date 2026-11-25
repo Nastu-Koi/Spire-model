@@ -145,7 +145,9 @@ class FrozenTeacher:
 
     def submit(self, frames):
         future = Future()
-        self.requests.put((frames, future, time.monotonic()), timeout=self.timeout)
+        public_frames = [{k: v for k, v in frame.items() if k != "privileged"} if "privileged" in frame else frame
+                         for frame in frames]
+        self.requests.put((public_frames, future, time.monotonic()), timeout=self.timeout)
         return future
 
     def score(self, frames):
@@ -234,6 +236,8 @@ class Teachers:
         self.close()
 
     def source(self, character, fight):
+        if character.upper() == "FOOL":
+            raise ValueError("Fool learns from the shared student and has no frozen teacher")
         return self.sources[
             (
                 "defect-best"
@@ -243,9 +247,9 @@ class Teachers:
         ]
 
     def score(self, character, frame, *, fight):
-        return self.source(character, fight).score([frame])[0]
+        return self.source(character, fight).score([{k: v for k, v in frame.items() if k != "privileged"}])[0]
 
     def defer(self, character, frame, *, fight):
         source = self.source(character, fight)
-        waiting = source.submit([frame])
+        waiting = source.submit([{k: v for k, v in frame.items() if k != "privileged"}])
         return lambda: waiting.result(timeout=source.timeout)[0]

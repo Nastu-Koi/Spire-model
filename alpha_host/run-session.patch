@@ -1,0 +1,65 @@
+--- a/engine/Sts2Headless/Engine/RunSession.cs
++++ b/engine/Sts2Headless/Engine/RunSession.cs
+@@ -22,7 +22,7 @@
+ /// 判断顺序：挂起的选择（选牌、卡牌奖励、卡包、奖励界面）优先，然后是战斗，最后按房间类型。
+ /// 房间里原本由界面节点完成的几步流程（开宝箱、离开商店、奖励界面的“继续”）在这里复刻，对应的界面代码见各方法注释。
+ /// </summary>
+-public sealed class RunSession : IDisposable
++public sealed partial class RunSession : IDisposable
+ {
+     public readonly AgentCardSelector Selector = new();
+     readonly IDisposable _selectorScope;
+@@ -545,29 +545,23 @@
+         int min = Math.Min(pc.Min, max);
+         // 从牌组里选牌升级（休息处锻造、事件等，CardSelectCmd.FromDeckForUpgrade）：只要有能升级的牌，就不许取消、至少选一张
+         // （2026-10-26 用户决定。原版界面可以关掉选牌、回到休息处改选别的，回放里 11 次升级选牌有 4 次这样空走一趟）
+-        bool upgrade = pc.Info?.Method == "FromDeckForUpgrade" && max > 0;
+-        if (upgrade) min = Math.Max(min, 1);
+-        bool cancel = pc.Cancelable && !upgrade && _selected.Count == 0 && !ReferenceEquals(_cancelRoom, State.CurrentRoom);
+-        // 没得选（上限为 0，或必须全选且不能取消）时直接提交，不占一个决策
+-        if (max == 0 || (min == max && max == pc.Options.Count && !cancel))
+-        {
+-            pc.Resolve(Enumerable.Range(0, max).ToList());
+-            return GetDecision();
+-        }
++        bool canFinish = _selected.Count >= min || pc.Options.Count == min;
++        bool canSelect = _selected.Count < max && _selected.Count < pc.Options.Count;
++        bool cancel = pc.Cancelable && (CombatManager.Instance.IsInProgress || (!canSelect && !canFinish));
+         var d = new Decision(DecisionKind.CardSelect) { Context = $"选 {min}..{max} 张，已选 {_selected.Count}", Selected = _selected.Count };
+         // 升级类选牌（牌组里选牌升级、战斗中从手牌选牌升级等）：候选的对象 B 是这张牌升级后的样子（观测格式版本 9，同游戏界面的升级预览）
+         bool upgradeAny = pc.Info?.Method is { } meth && meth.Contains("ForUpgrade");
+         for (int i = 0; i < pc.Options.Count; i++)
+         {
+-            if (_selected.Contains(i)) continue;
++            if (!canSelect || _selected.Contains(i)) continue;
+             int k = i;
+             d.Add(ActionKind.SelectCard, "选 " + pc.Options[i].Id.Entry, () =>
+             {
+                 _selected.Add(k);
+-                if (_selected.Count >= max) pc.Resolve(_selected.ToList());
++
+             }, a: pc.Options[i], b: upgradeAny ? Observation.UpgradedCopy(pc.Options[i]) : null);
+         }
+-        if (_selected.Count >= min) d.Add(ActionKind.ConfirmSelection, "确认", () => pc.Resolve(_selected.ToList()));
++        if (canFinish) d.Add(ActionKind.ConfirmSelection, "确认", () => pc.Resolve(_selected.Count >= min ? _selected.ToList() : Enumerable.Range(0, min).ToList()));
+         // 关闭按钮（如锻造、删牌界面）：返回空集，调用方按“没选”处理
+         if (cancel) d.Add(ActionKind.Leave, "取消", () => { _cancelRoom = State.CurrentRoom; pc.Resolve(Array.Empty<int>()); });
+         return d;
+@@ -958,14 +952,12 @@
+     {
+         if (!_chestOpened)
+         {
+-            _chestOpened = true;
+-            var t = Pump.Instance.Start(async () =>
+-            {
++            return new Decision(DecisionKind.Treasure).Add(ActionKind.None, "OPEN_CHEST", async () =>
++            {
++                _chestOpened = true;
+                 await room.DoNormalRewards();
+                 await room.DoExtraRewardsIfNeeded();
+             });
+-            if (t.IsFaulted) throw t.Exception!;
+-            return GetDecision();   // 开箱可能弹出额外奖励
+         }
+         if (_relicDecided) return null;
+         var sync = RunManager.Instance.TreasureRoomRelicSynchronizer;

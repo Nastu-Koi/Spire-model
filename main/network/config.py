@@ -10,10 +10,10 @@ ARCHITECTURE_VERSIONS = (6, 7)
 @dataclass
 class ModelConfig:
     architecture_version: int = ARCHITECTURE_VERSION
-    hidden_size: int = 288
+    hidden_size: int = 384
     num_heads: int = 6
-    layers: int = 16
-    ffn_size: int = 768
+    layers: int = 8
+    ffn_size: int = 1024
     local_size: int = 192
     local_heads: int = 4
     local_layers: int = 2
@@ -27,7 +27,16 @@ class ModelConfig:
     reader_layers: int = 2
     complex_summaries: int = 4
     complex_threshold: int = 32
-    split_phase_heads: bool = False
+    split_phase_heads: bool = True
+    asymmetric_value: bool = True
+    outside_win_probability: bool = True
+
+    @property
+    def reward_version(self):
+        from main.env.rewards import GAE_REWARD_VERSION, PROGRESS_REWARD_VERSION, REWARD_VERSION
+        if not self.asymmetric_value:
+            return REWARD_VERSION
+        return GAE_REWARD_VERSION if self.outside_win_probability else PROGRESS_REWARD_VERSION
 
     @property
     def monster_behavior(self):
@@ -75,7 +84,9 @@ class ModelConfig:
                 f"Checkpoint has architecture version {values.get('architecture_version')!r}; this "
                 f"network is version {' or '.join(map(str, ARCHITECTURE_VERSIONS))}. Start a new one with init"
             )
-        return cls(**values)
+        legacy_defaults = dict(hidden_size=288, layers=16, ffn_size=768, split_phase_heads=False,
+                               asymmetric_value=False, outside_win_probability=False)
+        return cls(**(legacy_defaults | values))
 
     @classmethod
     def tiny(cls):
@@ -105,6 +116,7 @@ CAPACITY_SETTINGS = (
     "microbatch_size",
     "loader_workers",
     "loader_feeders",
+    "compile_model",
 )
 # The settings a learning-rate file sets (`TrainConfig.with_rates`): a run given one does
 # not take them from its profile.
@@ -114,38 +126,42 @@ RATE_SETTINGS = (
     "embedding_lr",
     "embedding_lr_final",
     "head_lr",
+    "critic_lr",
 )
 
 
 @dataclass(frozen=True)
 class LearningRates:
     """The peak rate of each optimizer group a run trains at: the Muon matrices, the
-    rest of the backbone, the lookup tables and the head. `embedding` is the tables'
-    rate once their decay is over (`TrainConfig.embedding_lr_final`), the rate a run
-    that goes on from a checkpoint trains them at. A run takes them from a file of its
-    own (`load`), apart from the checkpoint's training settings; without one it keeps
-    the checkpoint's (`of`)."""
+    rest of the backbone, the lookup tables, the policy head and the value head.
+    `embedding` is the tables' rate once their decay is over (`TrainConfig.embedding_lr_final`),
+    the rate a run that goes on from a checkpoint trains them at. `critic` defaults to
+    `muon` when omitted so four-key rate files continue to work."""
 
     muon: float
     backbone: float
     embedding: float
     head: float
+    critic: float | None = None
 
     def __post_init__(self):
+        if self.critic is None:
+            object.__setattr__(self, "critic", self.muon)
         if not all(
-            isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0
+            type(rate) in (int, float) and math.isfinite(rate) and rate > 0
             for rate in astuple(self)
         ):
             raise ValueError("Every learning rate is a positive number")
 
     @classmethod
     def load(cls, path):
-        """The rates a JSON file names, all four of them and nothing else."""
+        """The rates a JSON file names (`critic` is optional and defaults to `muon`)."""
         values = json.loads(Path(path).read_text())
-        names = {item.name for item in fields(cls)}
-        if not isinstance(values, dict) or set(values) != names:
+        required = {"muon", "backbone", "embedding", "head"}
+        allowed = required | {"critic"}
+        if not isinstance(values, dict) or not required <= set(values) <= allowed:
             raise ValueError(
-                f"A learning-rate file names exactly {', '.join(sorted(names))}"
+                f"A learning-rate file names {', '.join(sorted(required))} (and optionally critic)"
             )
         return cls(**values)
 
@@ -161,6 +177,7 @@ class LearningRates:
                 else training.embedding_lr_final
             ),
             head=training.head_lr,
+            critic=training.critic_lr,
         )
 
 
@@ -170,13 +187,14 @@ class TrainConfig:
     muon_lr: float = 1e-4
     muon_momentum: float = 0.95
     muon_ns_steps: int = 5
-    backbone_lr: float = 1e-6
+    backbone_lr: float = 1e-5
     embedding_lr: float = 1e-4
     # The lookup tables fall geometrically to `embedding_lr_final` over the first
     # `embedding_decay_updates` BC updates (none: constant), then hold.
     embedding_lr_final: float | None = None
     embedding_decay_updates: int = 0
-    head_lr: float = 3e-6
+    head_lr: float = 3e-5
+    critic_lr: float = 1e-4
     bootstrap_warmup_updates: int = 0
     update_stats_every: int = 100
     weight_decay: float = 0.01
@@ -189,8 +207,14 @@ class TrainConfig:
     # The temperatures are part of what the policy is, and travel with its runs and its
     # checkpoint. The most likely action, which evaluation takes, is the same at every
     # temperature; demonstrations are learned at 1.
-    combat_temperature: float = 0.3
-    other_temperature: float = 0.7
+    combat_temperature: float = 1.0
+    other_temperature: float = 1.0
+    combat_entropy: float = 0.01
+    outside_entropy: float = 0.05
+    ppo_batch_size: int = 32768
+    ppo_step_size: int = 4096
+    ppo_epochs: int = 2
+    ema_decay: float = 0.99
     precision: str = "bf16"
     token_buckets: list[int] = field(
         default_factory=lambda: [64, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096]
@@ -204,9 +228,11 @@ class TrainConfig:
     # Feeder processes that decode shards in turn, each with `loader_workers` packers;
     # together they hold one window.
     loader_feeders: int = 4
+    # Lazily torch.compile hot CUDA encoder/transformer stacks on first CUDA pass.
+    compile_model: bool = False
     # Difficulty of the runs the policy plays itself: rollouts and evaluation.
     # Demonstrations keep their own; the player entity carries it into the model.
-    ascension: int = 9
+    ascension: int = 10
 
     @classmethod
     def from_profile(cls, path):
@@ -235,6 +261,7 @@ class TrainConfig:
             muon_lr=rates.muon,
             backbone_lr=rates.backbone,
             head_lr=rates.head,
+            critic_lr=rates.critic,
             **tables,
         )
 
@@ -266,6 +293,12 @@ class TrainConfig:
         )
 
     def __post_init__(self):
+        if self.ppo_epochs not in (1, 2) or self.ppo_batch_size <= 0 or type(self.ppo_step_size) is not int or self.ppo_step_size <= 0:
+            raise ValueError("PPO requires positive batch and step sizes and one or two epochs")
+        if type(self.ema_decay) not in (int, float) or not math.isfinite(self.ema_decay) or not 0 < self.ema_decay < 1:
+            raise ValueError("EMA decay must lie strictly in (0, 1)")
+        if not all(math.isfinite(x) and x >= 0 for x in (self.combat_entropy, self.outside_entropy)):
+            raise ValueError("Phase entropy coefficients must be finite and nonnegative")
         if self.optimizer not in {"muon_adamw", "adamw"}:
             raise ValueError("Use muon_adamw or adamw")
         if (
@@ -317,6 +350,7 @@ class TrainConfig:
                 self.backbone_lr,
                 self.embedding_lr,
                 self.head_lr,
+                self.critic_lr,
                 self.max_grad_norm,
                 self.token_budget,
                 self.pair_budget,

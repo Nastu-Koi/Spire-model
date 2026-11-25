@@ -411,7 +411,7 @@ internal static class LiveBridge
             case "select_map_node":
                 manager.ActionQueueSynchronizer.RequestEnqueue(new MoveToMapCoordAction(player,
                     new MapCoord(args.GetProperty("col").GetInt32(), args.GetProperty("row").GetInt32()))); break;
-            case "purchase": Track(((MerchantEntry)Object("entry_instance_id")).OnTryPurchaseWrapper(((MerchantRoom)_run.CurrentRoom!).GetLocalInventory())); break;
+            case "purchase": Track(MerchantActions.Purchase((MerchantRoom)_run.CurrentRoom!, (MerchantEntry)Object("entry_instance_id"))); break;
             case "select_reward_option": CompleteSelection<int?>(Index(args)); break;
             case "select_bundle":
                 CompleteSelection<IEnumerable<IReadOnlyList<CardModel>>>(new[] { SelectionCapture.Active!.Offer!.Bundles![Index(args)!.Value] }); break;

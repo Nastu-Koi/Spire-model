@@ -19,9 +19,12 @@ def _fight_continuation_cost(row, no_potion_fee, *, actual_hp=False):
     return costs.cost(row, no_potion_fee, actual_hp=actual_hp).total
 
 
-def continuation_cost(run, previous, *, actual_hp=False):
+def continuation_cost(run, previous, *, actual_hp=False, branch=None):
     if run.get("status") != "complete":
-        raise ValueError("Unfinished potion continuation")
+        raise ValueError(
+            f"Unfinished potion continuation {branch or run.get('run_id')} "
+            f"({run.get('status')}): {run.get('error', 'no engine diagnostic')}"
+        )
     no_potion_fee = costs.Prices(tiers=(0.0, 0.0, 0.0), final=(0.0, 0.0, 0.0))
     total = sum(
         _fight_continuation_cost(row, no_potion_fee, actual_hp=actual_hp)
@@ -146,7 +149,9 @@ def collect(
         def arrived(index, run):
             point, slot, potion, variant = job_meta[index]
             outputs = outputs_by_point[point["id"]]
-            outputs[variant] = continuation_cost(run, previous, actual_hp=actual_hp)
+            outputs[variant] = continuation_cost(
+                run, previous, actual_hp=actual_hp, branch=f"{point['id']}:{variant}"
+            )
             if len(outputs) == 2:
                 write_label(point, slot, potion, outputs)
 
@@ -177,7 +182,9 @@ def collect(
                         fight_entries=True,
                         entry_saves=False,
                     )
-                outputs[variant] = continuation_cost(run, previous, actual_hp=actual_hp)
+                outputs[variant] = continuation_cost(
+                    run, previous, actual_hp=actual_hp, branch=f"{point['id']}:{variant}"
+                )
             write_label(point, slot, potion, outputs)
     results = [by_id[point["id"]] for point, _, _ in chosen]
     (directory / "collection.json").write_text(

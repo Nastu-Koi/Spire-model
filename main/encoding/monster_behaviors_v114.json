@@ -1,0 +1,1949 @@
+{
+  "format": "monster-behavior-delta-v1",
+  "base": "14b57dbaee1b58cb919625a662831054fd714b3b75b13b7449eac0e95b98a3e4",
+  "game_sha256": "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d",
+  "removed": [],
+  "monsters": {
+    "MONSTER.AEONGLASS": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "EBB_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Defend"
+          ],
+          "rules": [
+            "new SingleAttackIntent(EbbDamage)",
+            "new DefendIntent()",
+            "DamageCmd.Attack(EbbDamage)",
+            "CreatureCmd.GainBlock(base.Creature, EbbBlock, ValueProp.Move, null)"
+          ]
+        },
+        {
+          "id": "EYE_LASERS_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(EyeLasersDamage, EyeLasersRepeat)",
+            "DamageCmd.Attack(EyeLasersDamage)"
+          ]
+        },
+        {
+          "id": "INCREASING_INTENSITY_MOVE",
+          "kind": "move",
+          "intents": [
+            "Status",
+            "Buff"
+          ],
+          "rules": [
+            "new StatusIntent(WitherAmount)",
+            "new BuffIntent()",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, IncreasingIntensityTotalStrength, base.Creature, null)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "EBB_MOVE",
+          "target": "EYE_LASERS_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "EYE_LASERS_MOVE",
+          "target": "INCREASING_INTENSITY_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "INCREASING_INTENSITY_MOVE",
+          "target": "EBB_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "EBB_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 535, 512)",
+        "MaxInitialHp": "MinInitialHp",
+        "EbbDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 26, 22)",
+        "EbbBlock": "33",
+        "EyeLasersDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 12, 11)",
+        "EyeLasersRepeat": "2",
+        "IncreasingIntensityBaseStrength": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 4, 3)",
+        "WitherAmount": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 2, 1) + (AscensionHelper.IsDread() ? 1 : 0)",
+        "IncreasingIntensityTotalStrength": "IncreasingIntensityBaseStrength + AdditionalStrength"
+      }
+    },
+    "MONSTER.AXEBOT": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "BOOT_UP_MOVE",
+          "kind": "move",
+          "intents": [
+            "Defend",
+            "Buff"
+          ],
+          "rules": [
+            "new DefendIntent()",
+            "new BuffIntent()",
+            "CreatureCmd.GainBlock(base.Creature, BootUpBlock, ValueProp.Move, null)",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, BootUpStrGain * RespawnCount, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "ONE_TWO_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(OneTwoDamage, 2)",
+            "DamageCmd.Attack(OneTwoDamage)"
+          ]
+        },
+        {
+          "id": "HAMMER_UPPERCUT_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Debuff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(HammerUppercutDamage)",
+            "new DebuffIntent()",
+            "DamageCmd.Attack(HammerUppercutDamage)",
+            "PowerCmd.Apply<WeakPower>(new ThrowingPlayerChoiceContext(), targets, 2m, base.Creature, null)",
+            "PowerCmd.Apply<FrailPower>(new ThrowingPlayerChoiceContext(), targets, 2m, base.Creature, null)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "BOOT_UP_MOVE",
+          "target": "HAMMER_UPPERCUT_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "HAMMER_UPPERCUT_MOVE",
+          "target": "ONE_TWO_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "ONE_TWO_MOVE",
+          "target": "HAMMER_UPPERCUT_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "BOOT_UP_MOVE",
+        "HAMMER_UPPERCUT_MOVE"
+      ],
+      "formulas": {
+        "BootUpBlock": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 15, 10)",
+        "OneTwoDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 11, 10)",
+        "BootUpStrGain": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 4, 3)",
+        "HammerUppercutDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 18, 14)",
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 80, 70) + RespawnMaxHpBonus",
+        "MaxInitialHp": "MinInitialHp",
+        "RespawnMaxHpBonus": "RespawnCount * 10",
+        "RespawnCount": "2 - StockAmount"
+      }
+    },
+    "MONSTER.BYRDINE_MONSTER": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "NOTHING_MOVE",
+          "kind": "move",
+          "intents": [],
+          "rules": []
+        }
+      ],
+      "edges": [
+        {
+          "source": "NOTHING_MOVE",
+          "target": "NOTHING_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "NOTHING_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "9999",
+        "MaxInitialHp": "9999",
+        "IsInteractable": "false"
+      }
+    },
+    "MONSTER.BYRDPIP": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "NOTHING_MOVE",
+          "kind": "move",
+          "intents": [],
+          "rules": []
+        }
+      ],
+      "edges": [
+        {
+          "source": "NOTHING_MOVE",
+          "target": "NOTHING_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "NOTHING_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "9999",
+        "MaxInitialHp": "9999",
+        "IsInteractable": "false"
+      }
+    },
+    "MONSTER.CEREMONIAL_BEAST": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "STAMP_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "PowerCmd.Apply<PlowPower>(new ThrowingPlayerChoiceContext(), base.Creature, PlowAmount, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "PLOW_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Buff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(PlowDamage)",
+            "new BuffIntent()",
+            "DamageCmd.Attack(PlowDamage)",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, PlowStrength, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "STUN_MOVE",
+          "kind": "move",
+          "intents": [
+            "Stun"
+          ],
+          "rules": [
+            "new StunIntent()"
+          ]
+        },
+        {
+          "id": "BEAST_CRY_MOVE",
+          "kind": "move",
+          "intents": [
+            "Debuff"
+          ],
+          "rules": [
+            "new DebuffIntent()",
+            "PowerCmd.Apply<RingingPower>(new ThrowingPlayerChoiceContext(), targets, 1m, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "STOMP_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(StompDamage)",
+            "DamageCmd.Attack(StompDamage)"
+          ]
+        },
+        {
+          "id": "CRUSH_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Buff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(CrushDamage)",
+            "new BuffIntent()",
+            "DamageCmd.Attack(CrushDamage)",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, CrushStrength, base.Creature, null)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "STAMP_MOVE",
+          "target": "PLOW_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "PLOW_MOVE",
+          "target": "PLOW_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "STUN_MOVE",
+          "target": "BEAST_CRY_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "BEAST_CRY_MOVE",
+          "target": "STOMP_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "STOMP_MOVE",
+          "target": "CRUSH_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "CRUSH_MOVE",
+          "target": "BEAST_CRY_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "STAMP_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 262, 252) + (AscensionHelper.IsDread() ? 30 : 0)",
+        "MaxInitialHp": "MinInitialHp",
+        "PlowAmount": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 160, 150)",
+        "PlowDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 20, 18)",
+        "StompDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 17, 15)",
+        "CrushDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 19, 17)",
+        "CrushStrength": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 4, 3)",
+        "ShouldDisappearFromDoom": "false",
+        "ShouldFadeAfterDeath": "false"
+      }
+    },
+    "MONSTER.DEVOTED_SCULPTOR": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "FORBIDDEN_INCANTATION_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "PowerCmd.Apply<RitualPower>(new ThrowingPlayerChoiceContext(), base.Creature, 9m, null, null)"
+          ]
+        },
+        {
+          "id": "SAVAGE_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(SavageDamage)",
+            "DamageCmd.Attack(SavageDamage)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "FORBIDDEN_INCANTATION_MOVE",
+          "target": "SAVAGE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "SAVAGE_MOVE",
+          "target": "SAVAGE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "FORBIDDEN_INCANTATION_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 172, 162)",
+        "MaxInitialHp": "MinInitialHp",
+        "SavageDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 15, 12)"
+      }
+    },
+    "MONSTER.INFESTED_PRISM": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "JAB_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(JabDamage)",
+            "DamageCmd.Attack(JabDamage)"
+          ]
+        },
+        {
+          "id": "JAB_MOVE_2",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(JabDamage)",
+            "DamageCmd.Attack(JabDamage)"
+          ]
+        },
+        {
+          "id": "WHIRLWIND_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(WhirlwindDamage, WhirlwindRepeat)",
+            "DamageCmd.Attack(WhirlwindDamage)"
+          ]
+        },
+        {
+          "id": "PULSATE_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Debuff",
+            "Buff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(PulsateDamage)",
+            "new DebuffIntent()",
+            "new BuffIntent()",
+            "DamageCmd.Attack(PulsateDamage)",
+            "PowerCmd.Apply<VulnerablePower>(new ThrowingPlayerChoiceContext(), targets, 1m, base.Creature, null)",
+            "PowerCmd.Apply<VitalSparkPower>(new ThrowingPlayerChoiceContext(), base.Creature, VitalSparkAmount, base.Creature, null)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "JAB_MOVE",
+          "target": "JAB_MOVE_2",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "JAB_MOVE_2",
+          "target": "WHIRLWIND_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "WHIRLWIND_MOVE",
+          "target": "PULSATE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "PULSATE_MOVE",
+          "target": "JAB_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "JAB_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 171, 161)",
+        "MaxInitialHp": "MinInitialHp",
+        "JabDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 17, 15)",
+        "VitalSparkAmount": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 3, 2)",
+        "PulsateDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 10, 8)",
+        "WhirlwindDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 6, 5)",
+        "WhirlwindRepeat": "3"
+      }
+    },
+    "MONSTER.KIN_FOLLOWER": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "QUICK_SLASH_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(QuickSlashDamage)",
+            "DamageCmd.Attack(QuickSlashDamage)"
+          ]
+        },
+        {
+          "id": "BOOMERANG_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(BoomerangDamage, 2)",
+            "DamageCmd.Attack(BoomerangDamage)"
+          ]
+        },
+        {
+          "id": "POWER_DANCE_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, DanceStrength, base.Creature, null)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "QUICK_SLASH_MOVE",
+          "target": "BOOMERANG_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "BOOMERANG_MOVE",
+          "target": "POWER_DANCE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "POWER_DANCE_MOVE",
+          "target": "QUICK_SLASH_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "BOOMERANG_MOVE",
+        "QUICK_SLASH_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 62, 58)",
+        "MaxInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 63, 59)",
+        "QuickSlashDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 5, 5)",
+        "BoomerangDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 2, 2)",
+        "DanceStrength": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 3, 2)"
+      }
+    },
+    "MONSTER.LAGAVULIN_MATRIARCH": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "SLEEP_MOVE",
+          "kind": "move",
+          "intents": [
+            "Sleep"
+          ],
+          "rules": [
+            "new SleepIntent()"
+          ]
+        },
+        {
+          "id": "SLASH_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(SlashDamage)",
+            "DamageCmd.Attack(SlashDamage)"
+          ]
+        },
+        {
+          "id": "SLASH2_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Defend"
+          ],
+          "rules": [
+            "new SingleAttackIntent(Slash2Damage)",
+            "new DefendIntent()",
+            "DamageCmd.Attack(Slash2Damage)",
+            "CreatureCmd.GainBlock(base.Creature, Slash2Block, ValueProp.Move, null)"
+          ]
+        },
+        {
+          "id": "DISEMBOWEL_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(DisembowelDamage, DisembowelRepeat)",
+            "DamageCmd.Attack(DisembowelDamage)"
+          ]
+        },
+        {
+          "id": "SOUL_SIPHON_MOVE",
+          "kind": "move",
+          "intents": [
+            "Debuff",
+            "Buff"
+          ],
+          "rules": [
+            "new DebuffIntent()",
+            "new BuffIntent()",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), targets, DebuffAmount, base.Creature, null)",
+            "PowerCmd.Apply<DexterityPower>(new ThrowingPlayerChoiceContext(), targets, DebuffAmount, base.Creature, null)",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, 2m, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "SLEEP_BRANCH",
+          "kind": "conditional",
+          "intents": [],
+          "rules": []
+        }
+      ],
+      "edges": [
+        {
+          "source": "SLEEP_MOVE",
+          "target": "SLEEP_BRANCH",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "SLASH_MOVE",
+          "target": "DISEMBOWEL_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "DISEMBOWEL_MOVE",
+          "target": "SLASH2_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "SLASH2_MOVE",
+          "target": "SOUL_SIPHON_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "SOUL_SIPHON_MOVE",
+          "target": "SLASH_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "SLEEP_BRANCH",
+          "target": "SLEEP_MOVE",
+          "kind": "conditional",
+          "rule": "() => base.Creature.HasPower<AsleepPower>()",
+          "order": 5
+        },
+        {
+          "source": "SLEEP_BRANCH",
+          "target": "SLASH_MOVE",
+          "kind": "conditional",
+          "rule": "() => !base.Creature.HasPower<AsleepPower>()",
+          "order": 6
+        }
+      ],
+      "initial": [
+        "SLEEP_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 233, 222) + (AscensionHelper.IsDread() ? 22 : 0)",
+        "MaxInitialHp": "MinInitialHp",
+        "SlashDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 21, 19)",
+        "Slash2Damage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 14, 12) + (AscensionHelper.IsDread() ? 2 : 0)",
+        "Slash2Block": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 14, 12) + (AscensionHelper.IsDread() ? 2 : 0)",
+        "DisembowelDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 10, 9)",
+        "DisembowelRepeat": "2"
+      }
+    },
+    "MONSTER.OSTY": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "NOTHING_MOVE",
+          "kind": "move",
+          "intents": [],
+          "rules": []
+        }
+      ],
+      "edges": [
+        {
+          "source": "NOTHING_MOVE",
+          "target": "NOTHING_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "NOTHING_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "1",
+        "MaxInitialHp": "1",
+        "HasDeathSfx": "true"
+      }
+    },
+    "MONSTER.PAELS_LEGION": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "NOTHING_MOVE",
+          "kind": "move",
+          "intents": [],
+          "rules": []
+        }
+      ],
+      "edges": [
+        {
+          "source": "NOTHING_MOVE",
+          "target": "NOTHING_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "NOTHING_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "9999",
+        "MaxInitialHp": "9999",
+        "IsInteractable": "false"
+      }
+    },
+    "MONSTER.QUEEN": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "PUPPET_STRINGS_MOVE",
+          "kind": "move",
+          "intents": [
+            "CardDebuff"
+          ],
+          "rules": [
+            "new CardDebuffIntent()",
+            "PowerCmd.Apply<ChainsOfBindingPower>(new ThrowingPlayerChoiceContext(), targets, ChainsOfBindingAmount, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "YOU_ARE_MINE_MOVE",
+          "kind": "move",
+          "intents": [
+            "Debuff"
+          ],
+          "rules": [
+            "new DebuffIntent()",
+            "PowerCmd.Apply<FrailPower>(new ThrowingPlayerChoiceContext(), targets, 99m, base.Creature, null)",
+            "PowerCmd.Apply<WeakPower>(new ThrowingPlayerChoiceContext(), targets, 99m, base.Creature, null)",
+            "PowerCmd.Apply<VulnerablePower>(new ThrowingPlayerChoiceContext(), targets, 99m, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "DREAD_INITIAL_MOVE",
+          "kind": "move",
+          "intents": [
+            "CardDebuff",
+            "Debuff"
+          ],
+          "rules": [
+            "new CardDebuffIntent()",
+            "new DebuffIntent()",
+            "PowerCmd.Apply<ChainsOfBindingPower>(new ThrowingPlayerChoiceContext(), targets, ChainsOfBindingAmount, base.Creature, null)",
+            "PowerCmd.Apply<FrailPower>(new ThrowingPlayerChoiceContext(), targets, 99m, base.Creature, null)",
+            "PowerCmd.Apply<WeakPower>(new ThrowingPlayerChoiceContext(), targets, 99m, base.Creature, null)",
+            "PowerCmd.Apply<VulnerablePower>(new ThrowingPlayerChoiceContext(), targets, 99m, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "YOURE_MINE_NOW_BRANCH",
+          "kind": "conditional",
+          "intents": [],
+          "rules": []
+        },
+        {
+          "id": "BURN_BRIGHT_FOR_ME_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff",
+            "Defend"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "new DefendIntent()",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), item, strengthAmount, base.Creature, null)",
+            "CreatureCmd.GainBlock(base.Creature, 20m, ValueProp.Move, null)"
+          ]
+        },
+        {
+          "id": "BURN_BRIGHT_FOR_ME_BRANCH",
+          "kind": "conditional",
+          "intents": [],
+          "rules": []
+        },
+        {
+          "id": "OFF_WITH_YOUR_HEAD_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(OffWithYourHeadDamage, 5)",
+            "DamageCmd.Attack(OffWithYourHeadDamage)"
+          ]
+        },
+        {
+          "id": "EXECUTION_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(ExecutionDamage)",
+            "DamageCmd.Attack(ExecutionDamage)"
+          ]
+        },
+        {
+          "id": "ENRAGE_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, 2m, base.Creature, null)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "PUPPET_STRINGS_MOVE",
+          "target": "YOU_ARE_MINE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "YOU_ARE_MINE_MOVE",
+          "target": "YOURE_MINE_NOW_BRANCH",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "DREAD_INITIAL_MOVE",
+          "target": "YOURE_MINE_NOW_BRANCH",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "BURN_BRIGHT_FOR_ME_MOVE",
+          "target": "BURN_BRIGHT_FOR_ME_BRANCH",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "OFF_WITH_YOUR_HEAD_MOVE",
+          "target": "EXECUTION_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "EXECUTION_MOVE",
+          "target": "ENRAGE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "ENRAGE_MOVE",
+          "target": "OFF_WITH_YOUR_HEAD_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "YOURE_MINE_NOW_BRANCH",
+          "target": "BURN_BRIGHT_FOR_ME_MOVE",
+          "kind": "conditional",
+          "rule": "() => !HasAmalgamDied",
+          "order": 7
+        },
+        {
+          "source": "YOURE_MINE_NOW_BRANCH",
+          "target": "OFF_WITH_YOUR_HEAD_MOVE",
+          "kind": "conditional",
+          "rule": "() => HasAmalgamDied",
+          "order": 8
+        },
+        {
+          "source": "BURN_BRIGHT_FOR_ME_BRANCH",
+          "target": "BURN_BRIGHT_FOR_ME_MOVE",
+          "kind": "conditional",
+          "rule": "() => !HasAmalgamDied",
+          "order": 9
+        },
+        {
+          "source": "BURN_BRIGHT_FOR_ME_BRANCH",
+          "target": "OFF_WITH_YOUR_HEAD_MOVE",
+          "kind": "conditional",
+          "rule": "() => HasAmalgamDied",
+          "order": 10
+        }
+      ],
+      "initial": [
+        "DREAD_INITIAL_MOVE",
+        "PUPPET_STRINGS_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 419, 400)",
+        "MaxInitialHp": "MinInitialHp",
+        "OffWithYourHeadDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 4, 3)",
+        "ExecutionDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 18, 15)",
+        "ChainsOfBindingAmount": "3"
+      }
+    },
+    "MONSTER.ROCKET": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "CALCULATING_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(CalculatingDamage)",
+            "DamageCmd.Attack(CalculatingDamage)"
+          ]
+        },
+        {
+          "id": "PRECISE_SMASH_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(PreciseSmashDamage)",
+            "DamageCmd.Attack(PreciseSmashDamage)"
+          ]
+        },
+        {
+          "id": "PRECISE_SMASH_MOVE_2",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(PreciseSmashDamage)",
+            "DamageCmd.Attack(PreciseSmashDamage)"
+          ]
+        },
+        {
+          "id": "CHARGE_UP_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, ChargeUpStrengthGain, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "ROCKET_CLAW_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(RocketClawDamage)",
+            "DamageCmd.Attack(RocketClawDamage)"
+          ]
+        },
+        {
+          "id": "RECHARGE_MOVE",
+          "kind": "move",
+          "intents": [
+            "Sleep"
+          ],
+          "rules": [
+            "new SleepIntent()"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "CALCULATING_MOVE",
+          "target": "PRECISE_SMASH_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "PRECISE_SMASH_MOVE",
+          "target": "CHARGE_UP_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "CHARGE_UP_MOVE",
+          "target": "ROCKET_CLAW_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "ROCKET_CLAW_MOVE",
+          "target": "RECHARGE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "RECHARGE_MOVE",
+          "target": "CALCULATING_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "CALCULATING_MOVE"
+      ],
+      "formulas": {
+        "ShouldFadeAfterDeath": "false",
+        "ShouldDisappearFromDoom": "false",
+        "DeathAnimLengthOverride": "2.5f",
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 209, 199)",
+        "MaxInitialHp": "MinInitialHp",
+        "CalculatingDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 4, 3)",
+        "PreciseSmashDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 20, 18)",
+        "RocketClawDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 35, 31) + (AscensionHelper.IsDread() ? 5 : 0)",
+        "ChargeUpStrengthGain": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 3, 2)"
+      }
+    },
+    "MONSTER.SOUL_FYSH": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "BECKON_MOVE",
+          "kind": "move",
+          "intents": [
+            "Status"
+          ],
+          "rules": [
+            "new StatusIntent(BeckonMoveAmount)",
+            "CardPileCmd.AddGeneratedCardToCombat(card, PileType.Draw, null, CardPilePosition.Random)",
+            "CardPileCmd.AddGeneratedCardToCombat(card2, PileType.Hand, null)",
+            "CardPileCmd.AddGeneratedCardToCombat(card3, PileType.Discard, null)"
+          ]
+        },
+        {
+          "id": "DE_GAS_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(DeGasDamage)",
+            "DamageCmd.Attack(DeGasDamage)"
+          ]
+        },
+        {
+          "id": "GAZE_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Status"
+          ],
+          "rules": [
+            "new SingleAttackIntent(GazeDamage)",
+            "new StatusIntent(GazeMoveAmount)",
+            "DamageCmd.Attack(GazeDamage)",
+            "CardPileCmd.AddGeneratedCardToCombat(card, PileType.Discard, null)"
+          ]
+        },
+        {
+          "id": "FADE_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "PowerCmd.Apply<IntangiblePower>(new ThrowingPlayerChoiceContext(), base.Creature, 2m, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "SCREAM_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Debuff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(ScreamDamage)",
+            "new DebuffIntent()",
+            "DamageCmd.Attack(ScreamDamage)",
+            "PowerCmd.Apply<VulnerablePower>(new ThrowingPlayerChoiceContext(), targets, ScreamMoveAmount, base.Creature, null)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "BECKON_MOVE",
+          "target": "DE_GAS_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "DE_GAS_MOVE",
+          "target": "GAZE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "GAZE_MOVE",
+          "target": "FADE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "FADE_MOVE",
+          "target": "SCREAM_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "SCREAM_MOVE",
+          "target": "BECKON_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "BECKON_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 221, 211)",
+        "MaxInitialHp": "MinInitialHp",
+        "DeGasDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 18, 16)",
+        "ScreamDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 15, 13)",
+        "GazeDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 8, 7)",
+        "GazeMoveAmount": "1",
+        "ScreamMoveAmount": "3"
+      }
+    },
+    "MONSTER.TEST_SUBJECT": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "RESPAWN_MOVE",
+          "kind": "move",
+          "intents": [
+            "Heal",
+            "Buff"
+          ],
+          "rules": [
+            "new HealIntent()",
+            "new BuffIntent()",
+            "PowerCmd.Apply<PainfulStabsPower>(new ThrowingPlayerChoiceContext(), base.Creature, 1m, base.Creature, null)",
+            "PowerCmd.Apply<NemesisPower>(new ThrowingPlayerChoiceContext(), base.Creature, 1m, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "BITE_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(BiteDamage)",
+            "DamageCmd.Attack(BiteDamage)"
+          ]
+        },
+        {
+          "id": "SKULL_BASH_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Debuff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(SkullBashDamage)",
+            "new DebuffIntent()",
+            "DamageCmd.Attack(SkullBashDamage)",
+            "PowerCmd.Apply<VulnerablePower>(new ThrowingPlayerChoiceContext(), targets, 1m, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "MULTI_CLAW_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(MultiClawDamage, () => MultiClawTotalCount)",
+            "DamageCmd.Attack(MultiClawDamage)"
+          ]
+        },
+        {
+          "id": "PHASE3_LACERATE_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(Phase3LacerateDamage, 3)",
+            "DamageCmd.Attack(Phase3LacerateDamage)"
+          ]
+        },
+        {
+          "id": "BIG_POUNCE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(BigPounceDamage)",
+            "DamageCmd.Attack(BigPounceDamage)"
+          ]
+        },
+        {
+          "id": "BURNING_GROWL_MOVE",
+          "kind": "move",
+          "intents": [
+            "Status",
+            "Buff"
+          ],
+          "rules": [
+            "new StatusIntent(BurningGrowlBurnCount)",
+            "new BuffIntent()",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, BurningGrowlStrengthGain, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "REVIVE_BRANCH",
+          "kind": "conditional",
+          "intents": [],
+          "rules": []
+        }
+      ],
+      "edges": [
+        {
+          "source": "BITE_MOVE",
+          "target": "SKULL_BASH_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "SKULL_BASH_MOVE",
+          "target": "BITE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "MULTI_CLAW_MOVE",
+          "target": "MULTI_CLAW_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "PHASE3_LACERATE_MOVE",
+          "target": "BIG_POUNCE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "BIG_POUNCE",
+          "target": "BURNING_GROWL_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "BURNING_GROWL_MOVE",
+          "target": "PHASE3_LACERATE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "RESPAWN_MOVE",
+          "target": "REVIVE_BRANCH",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "REVIVE_BRANCH",
+          "target": "MULTI_CLAW_MOVE",
+          "kind": "conditional",
+          "rule": "() => Respawns < 2",
+          "order": 7
+        },
+        {
+          "source": "REVIVE_BRANCH",
+          "target": "PHASE3_LACERATE_MOVE",
+          "kind": "conditional",
+          "rule": "() => Respawns >= 2",
+          "order": 8
+        }
+      ],
+      "initial": [
+        "BITE_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "FirstFormHp",
+        "MaxInitialHp": "MinInitialHp",
+        "FirstFormHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 111, 100)",
+        "SecondFormHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 212, 200)",
+        "ThirdFormHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 313, 300)",
+        "EnrageAmount": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 3, 2) + (AscensionHelper.IsDread() ? 1 : 0)",
+        "BiteDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 22, 20)",
+        "SkullBashDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 16, 14)",
+        "MultiClawDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 11, 10)",
+        "Phase3LacerateDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 11, 10)",
+        "BigPounceDamage": "45",
+        "BurningGrowlBurnCount": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 5, 3)",
+        "BurningGrowlStrengthGain": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 3, 2) + (AscensionHelper.IsDread() ? 3 : 0)",
+        "MultiClawTotalCount": "BaseMultiClawCount + ExtraMultiClawCount",
+        "ShouldDisappearFromDoom": "Respawns >= 2"
+      }
+    },
+    "MONSTER.THE_INSATIABLE": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "LIQUIFY_GROUND_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff",
+            "Status"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "new StatusIntent(6)",
+            "CardPileCmd.AddGeneratedCardToCombat(card, newPileType, null, CardPilePosition.Random)"
+          ]
+        },
+        {
+          "id": "THRASH_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(ThrashDamage, 2)",
+            "DamageCmd.Attack(ThrashDamage)"
+          ]
+        },
+        {
+          "id": "THRASH_MOVE_2",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(ThrashDamage, 2)",
+            "DamageCmd.Attack(ThrashDamage)"
+          ]
+        },
+        {
+          "id": "LUNGING_BITE_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(BiteDamage)",
+            "DamageCmd.Attack(BiteDamage)"
+          ]
+        },
+        {
+          "id": "SALIVATE_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, SalivateStrength, base.Creature, null)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "LIQUIFY_GROUND_MOVE",
+          "target": "THRASH_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "THRASH_MOVE",
+          "target": "LUNGING_BITE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "LUNGING_BITE_MOVE",
+          "target": "SALIVATE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "SALIVATE_MOVE",
+          "target": "THRASH_MOVE_2",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "THRASH_MOVE_2",
+          "target": "THRASH_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "LIQUIFY_GROUND_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 341, 321) + (AscensionHelper.IsDread() ? 20 : 0)",
+        "MaxInitialHp": "MinInitialHp",
+        "ThrashDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 9, 8)",
+        "BiteDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 31, 28)",
+        "SalivateStrength": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 3, 2)"
+      }
+    },
+    "MONSTER.TORCH_HEAD_AMALGAM": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "STRONG_TACKLE_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(StrongTackleDamage)",
+            "DamageCmd.Attack(StrongTackleDamage)"
+          ]
+        },
+        {
+          "id": "TACKLE_2_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(TackleDamage)",
+            "DamageCmd.Attack(TackleDamage)"
+          ]
+        },
+        {
+          "id": "BEAM_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(SoulBeamDamage, 3)",
+            "DamageCmd.Attack(SoulBeamDamage)"
+          ]
+        },
+        {
+          "id": "TACKLE_3_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(WeakTackleDamage)",
+            "DamageCmd.Attack(WeakTackleDamage)"
+          ]
+        },
+        {
+          "id": "TACKLE_4_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(WeakTackleDamage)",
+            "DamageCmd.Attack(WeakTackleDamage)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "STRONG_TACKLE_MOVE",
+          "target": "TACKLE_2_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "TACKLE_2_MOVE",
+          "target": "BEAM_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "BEAM_MOVE",
+          "target": "TACKLE_3_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "TACKLE_3_MOVE",
+          "target": "TACKLE_4_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "TACKLE_4_MOVE",
+          "target": "BEAM_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "STRONG_TACKLE_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 211, 199)",
+        "MaxInitialHp": "MinInitialHp",
+        "StrongTackleDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 32, 26) + (AscensionHelper.IsDread() ? 5 : 0)",
+        "TackleDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 22, 18)",
+        "WeakTackleDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 16, 14)",
+        "SoulBeamDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 8, 8)"
+      }
+    },
+    "MONSTER.TUNNELER": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "BITE_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(BiteDamage)",
+            "DamageCmd.Attack(BiteDamage)"
+          ]
+        },
+        {
+          "id": "BURROW_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff",
+            "Defend"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "new DefendIntent()",
+            "PowerCmd.Apply<BurrowedPower>(new ThrowingPlayerChoiceContext(), base.Creature, 1m, base.Creature, null)",
+            "CreatureCmd.GainBlock(base.Creature, BlockGain, ValueProp.Move, null)"
+          ]
+        },
+        {
+          "id": "FROM_BELOW_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(FromBelowDamage)",
+            "DamageCmd.Attack(FromBelowDamage)"
+          ]
+        },
+        {
+          "id": "DIZZY_MOVE",
+          "kind": "move",
+          "intents": [
+            "Stun"
+          ],
+          "rules": [
+            "new StunIntent()"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "BITE_MOVE",
+          "target": "BURROW_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "BURROW_MOVE",
+          "target": "FROM_BELOW_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "FROM_BELOW_MOVE",
+          "target": "FROM_BELOW_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "DIZZY_MOVE",
+          "target": "BITE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "BITE_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 92, 87)",
+        "MaxInitialHp": "MinInitialHp",
+        "BiteDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 15, 13)",
+        "BlockGain": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 37, 32)",
+        "FromBelowDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 28, 24)"
+      }
+    },
+    "MONSTER.TWIG_SLIME_S": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "TACKLE_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(TackleDamage)",
+            "DamageCmd.Attack(TackleDamage)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "TACKLE_MOVE",
+          "target": "TACKLE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "TACKLE_MOVE"
+      ],
+      "formulas": {
+        "HasPhobiaSpineSkin": "true",
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 8, 7)",
+        "MaxInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 12, 11)",
+        "TackleDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 5, 4)"
+      }
+    },
+    "MONSTER.VANTOM": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "INK_BLOT_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack"
+          ],
+          "rules": [
+            "new SingleAttackIntent(InkBlotDamage)",
+            "DamageCmd.Attack(InkBlotDamage)"
+          ]
+        },
+        {
+          "id": "INKY_LANCE_MOVE",
+          "kind": "move",
+          "intents": [
+            "MultiAttack"
+          ],
+          "rules": [
+            "new MultiAttackIntent(InkyLanceDamage, 2)",
+            "DamageCmd.Attack(InkyLanceDamage)"
+          ]
+        },
+        {
+          "id": "DISMEMBER_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Status"
+          ],
+          "rules": [
+            "new SingleAttackIntent(DismemberDamage)",
+            "new StatusIntent(3)",
+            "DamageCmd.Attack(DismemberDamage)"
+          ]
+        },
+        {
+          "id": "PREPARE_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "PowerCmd.Apply<StrengthPower>(new ThrowingPlayerChoiceContext(), base.Creature, PrepareStrength, base.Creature, null)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "INK_BLOT_MOVE",
+          "target": "INKY_LANCE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "INKY_LANCE_MOVE",
+          "target": "DISMEMBER_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "DISMEMBER_MOVE",
+          "target": "PREPARE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "PREPARE_MOVE",
+          "target": "INK_BLOT_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "INK_BLOT_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 183, 173)",
+        "SlipperyAmt": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 9, 8) + (AscensionHelper.IsDread() ? 2 : 0)",
+        "MaxInitialHp": "MinInitialHp",
+        "InkBlotDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 8, 7)",
+        "InkyLanceDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 7, 6)",
+        "DismemberDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 30, 26)",
+        "ShouldDisappearFromDoom": "false"
+      }
+    },
+    "MONSTER.WATERFALL_GIANT": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "PRESSURIZE_MOVE",
+          "kind": "move",
+          "intents": [
+            "Buff"
+          ],
+          "rules": [
+            "new BuffIntent()",
+            "PowerCmd.Apply<SteamEruptionPower>(new ThrowingPlayerChoiceContext(), base.Creature, PressurizeAmount, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "STOMP_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Debuff",
+            "Buff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(StompDamage)",
+            "new DebuffIntent()",
+            "new BuffIntent()",
+            "DamageCmd.Attack(StompDamage)",
+            "PowerCmd.Apply<WeakPower>(new ThrowingPlayerChoiceContext(), targets, 1m, base.Creature, null)",
+            "PowerCmd.Apply<SteamEruptionPower>(new ThrowingPlayerChoiceContext(), base.Creature, SteamBoostAmount, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "RAM_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Buff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(RamDamage)",
+            "new BuffIntent()",
+            "DamageCmd.Attack(RamDamage)",
+            "PowerCmd.Apply<SteamEruptionPower>(new ThrowingPlayerChoiceContext(), base.Creature, SteamBoostAmount, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "SIPHON_MOVE",
+          "kind": "move",
+          "intents": [
+            "Heal",
+            "Buff"
+          ],
+          "rules": [
+            "new HealIntent()",
+            "new BuffIntent()",
+            "CreatureCmd.Heal(base.Creature, SiphonHeal * base.CombatState.Players.Count)",
+            "PowerCmd.Apply<SteamEruptionPower>(new ThrowingPlayerChoiceContext(), base.Creature, SteamBoostAmount, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "PRESSURE_GUN_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Buff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(() => CurrentPressureGunDamage), new BuffIntent()",
+            "DamageCmd.Attack(CurrentPressureGunDamage)",
+            "PowerCmd.Apply<SteamEruptionPower>(new ThrowingPlayerChoiceContext(), base.Creature, SteamBoostAmount, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "PRESSURE_UP_MOVE",
+          "kind": "move",
+          "intents": [
+            "SingleAttack",
+            "Buff"
+          ],
+          "rules": [
+            "new SingleAttackIntent(PressureUpDamage)",
+            "new BuffIntent()",
+            "DamageCmd.Attack(PressureUpDamage)",
+            "PowerCmd.Apply<SteamEruptionPower>(new ThrowingPlayerChoiceContext(), base.Creature, SteamBoostAmount, base.Creature, null)"
+          ]
+        },
+        {
+          "id": "ABOUT_TO_BLOW_MOVE",
+          "kind": "move",
+          "intents": [
+            "Stun"
+          ],
+          "rules": [
+            "new StunIntent()"
+          ]
+        },
+        {
+          "id": "EXPLODE_MOVE",
+          "kind": "move",
+          "intents": [
+            "DeathBlow"
+          ],
+          "rules": [
+            "new DeathBlowIntent(() => SteamEruptionDamage)",
+            "DamageCmd.Attack(SteamEruptionDamage)"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "PRESSURIZE_MOVE",
+          "target": "STOMP_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "STOMP_MOVE",
+          "target": "RAM_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "RAM_MOVE",
+          "target": "SIPHON_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "SIPHON_MOVE",
+          "target": "PRESSURE_GUN_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "PRESSURE_GUN_MOVE",
+          "target": "PRESSURE_UP_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "PRESSURE_UP_MOVE",
+          "target": "STOMP_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "ABOUT_TO_BLOW_MOVE",
+          "target": "EXPLODE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        },
+        {
+          "source": "EXPLODE_MOVE",
+          "target": "EXPLODE_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "PRESSURIZE_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 250, 240)",
+        "MaxInitialHp": "MinInitialHp",
+        "SiphonHeal": "AscensionHelper.GetValueIfAscension(AscensionLevel.ToughEnemies, 15, 10)",
+        "PressurizeAmount": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 20, 15)",
+        "StompDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 16, 15)",
+        "RamDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 11, 10)",
+        "PressureUpDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 14, 13)",
+        "BasePressureGunDamage": "AscensionHelper.GetValueIfAscension(AscensionLevel.DeadlyEnemies, 23, 20)",
+        "ShouldDisappearFromDoom": "!base.Creature.HasPower<SteamEruptionPower>()",
+        "PressureGunIncrease": "5",
+        "HasDeathSfx": "false",
+        "ShouldFadeAfterDeath": "PressureBuildupIdx == 0"
+      }
+    },
+    "MONSTER.WUPPY": {
+      "coverage": "partial",
+      "states": [
+        {
+          "id": "NOTHING_MOVE",
+          "kind": "move",
+          "intents": [],
+          "rules": []
+        }
+      ],
+      "edges": [
+        {
+          "source": "NOTHING_MOVE",
+          "target": "NOTHING_MOVE",
+          "kind": "fixed",
+          "rule": ""
+        }
+      ],
+      "initial": [
+        "NOTHING_MOVE"
+      ],
+      "formulas": {
+        "MinInitialHp": "50",
+        "MaxInitialHp": "50",
+        "IsInteractable": "true"
+      }
+    }
+  }
+}

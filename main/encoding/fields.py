@@ -19,23 +19,29 @@ class Field:
     number: tuple[float, float, float, float]
 
 
+_SKIP_FIELDS = frozenset(
+    REFERENCE_FIELDS
+    | {
+        "decoder_slot_ref",
+        "candidate_ref",
+        "semantic_program",
+        "program",
+        "cards",
+        "known_masks",
+        "applicable_masks",
+        # Names an option displays, bound for its rule text; the variable itself is the token.
+        "named",
+    }
+)
+
+
 def fields_of(value, prefix=""):
     fields = []
     known = value.get("known_masks", {}) if isinstance(value, dict) else {}
     applicable = value.get("applicable_masks", {}) if isinstance(value, dict) else {}
     if isinstance(value, dict):
         for key in sorted(value):
-            if key in REFERENCE_FIELDS | {
-                "decoder_slot_ref",
-                "candidate_ref",
-                "semantic_program",
-                "program",
-                "cards",
-                "known_masks",
-                "applicable_masks",
-                # Names an option displays, bound for its rule text; the variable itself is the token.
-                "named",
-            }:
+            if key in _SKIP_FIELDS:
                 continue
             item = value[key]
             name = f"{prefix}.{key}" if prefix else key

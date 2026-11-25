@@ -304,7 +304,7 @@ def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=Fal
         len(items),
         _long(token_programs),
         _long(relations, 4),
-        _long(actions, width),
+        _long(actions),
         sorted(set(vocabulary.unregistered()) - before),
         rule_items=items if keep_rule_items or not tensors else None,
         token_index=token_index,

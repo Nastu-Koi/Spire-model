@@ -93,3 +93,21 @@ def clause_label(node, accepted):
         return
     if tag in accepted:
         node["mechanism"] = tag
+
+
+def card_family_matches(entities):
+    """Public eligibility of cards for a visible relic, ability or offer."""
+    rules = {"RELIC.STRIKE_DUMMY": ("Strike",), "POWER.FASTEN_POWER": ("Defend",),
+             "CARD.FASTEN": ("Defend",), "RELIC.GHOST_SEED": ("Strike", "Defend")}
+    sources = [(i, content) for i, e in enumerate(entities)
+               if (content := visible_id(e)) in rules and e.get("entity_type") in MODELS]
+    if not sources:
+        return
+    for j, card in enumerate(entities):
+        if card.get("entity_type") != "card" or not card.get("card_family") or not visible_id(card):
+            continue
+        for i, content in sources:
+            if content == "RELIC.GHOST_SEED" and card.get("rarity") != "Basic":
+                continue
+            if any(tag in card["card_family"] for tag in rules[content]):
+                yield i, j

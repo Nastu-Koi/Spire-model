@@ -39,9 +39,15 @@ internal sealed record SelectionMetadata(
 
     internal static SelectionMetadata Derive(string method, CardSelectorPrefs? prefs = null,
         PileType? pile = null, SelectionMetadata? previous = null)
+        => FromPrompt(method, prefs?.Prompt?.LocEntryKey, pile, previous);
+
+    internal static SelectionMetadata FromPrompt(string method, string? prompt, PileType? pile = null,
+        SelectionMetadata? previous = null)
     {
         previous ??= new();
-        var operation = prefs?.Prompt?.LocEntryKey switch
+        if (prompt == "HOLOGRAM.selectionScreenPrompt")
+            return new("move", "discard_pile", "hand");
+        var operation = prompt switch
         {
             "TO_TRANSFORM" => "transform",
             "TO_EXHAUST" => "exhaust",

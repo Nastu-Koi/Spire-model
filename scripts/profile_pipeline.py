@@ -115,7 +115,7 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--frames", default="checkpoints/backups/20261118-pre-rebuild/frames.json"
+        "--frames", default="../Spire-teacher-frozen/frames.json"
     )
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--repeat", type=int, default=7)

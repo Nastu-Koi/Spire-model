@@ -306,10 +306,19 @@ def _muon_parameter_ids(model):
 def _adamw_groups(named_parameters, config):
     grouped = defaultdict(list)
     for name, parameter in named_parameters:
+        critic = name.startswith("value_head.")
         head = name.startswith(("query", "key", "outside_query", "outside_key"))
-        family = "embedding" if is_table(name) else "head" if head else "backbone"
+        family = (
+            "embedding"
+            if is_table(name)
+            else "critic"
+            if critic
+            else "head"
+            if head
+            else "backbone"
+        )
         decay = parameter.ndim >= 2 and not any(
-            label in name for label in ("norm", "symbol", "field", "relation", "floor")
+            label in name for label in ("norm", "symbol", "field", "relation", "floor", "kind")
         )
         grouped[family, decay].append(parameter)
     return [
@@ -318,6 +327,7 @@ def _adamw_groups(named_parameters, config):
             "name": family + ("_decay" if decay else "_no_decay"),
             "lr": {
                 "embedding": config.embedding_lr,
+                "critic": config.critic_lr,
                 "head": config.head_lr,
                 "backbone": config.backbone_lr,
             }[family],
@@ -333,7 +343,7 @@ def build_optimizer(model, config):
     named = [
         (name, p)
         for name, p in model.named_parameters()
-        if not name.startswith("value_head.")
+        if model.config.asymmetric_value or not name.startswith("value_head.")
     ]
     fused = model.device.type == "cuda"
     if config.optimizer == "adamw":

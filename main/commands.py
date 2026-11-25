@@ -6,7 +6,7 @@ import json
 import time
 from pathlib import Path
 
-from main.env.engine import CliEngine
+from main.env.engine import AlphaEngine, CliEngine
 from main.env.protocol import CHARACTERS
 from main.env.seeds import validate_evaluation_seeds
 from main.learn.trainer import Learner
@@ -22,64 +22,45 @@ def emit(value):
 
 def run_iterate(args, runtime):
     """The rounds of the training (`main/iterate.py`)."""
-    from main.iterate import Driver, Settings, distill_start
+    from main.network.checkpoint import distill_start
 
     identity = Path(args.output) / "iterate.json"
     saved = json.loads(identity.read_text())["settings"] if identity.is_file() else {}
     ranked = saved.get("ranked_combat", not identity.is_file())
     characters = args.characters or saved.get("characters", list(CHARACTERS))
+    ascension = args.ascension if args.ascension is not None else (saved.get("ascensions") or [10])[0]
     distill = str(Path(args.distill_run).resolve()) if args.distill_run else None
     checkpoint = args.checkpoint
     if distill:
         checkpoint = (saved["checkpoint"] if saved.get("distill_run") == distill
-                      else str(distill_start(distill, characters, args.ascension)))
+                      else str(distill_start(distill, characters, ascension)))
 
-    settings = Settings(
-        checkpoint=checkpoint,
-        distill_run=distill,
-        ranked_combat=ranked,
-        config=args.config,
-        runs_per_character=(args.runs_per_character if args.runs_per_character is not None
-                            else saved.get("runs_per_character", 320)),
-        characters=characters,
-        seed_root=args.seed_root,
-        exclude_seeds=args.exclude_seeds,
-        workers=args.workers,
-        processes=args.processes,
-        max_steps=args.max_steps,
-        engine_root=args.engine_root,
-        ascensions=[args.ascension, args.ascension],
-        batch=args.batch,
-        window_shards=args.window_shards,
-        learning_rates=args.learning_rates,
-        clip=args.clip,
-        kl=args.kl,
-        fight_groups=args.fight_groups if args.fight_groups is not None else saved.get("fight_groups", 64),
-        fight_macro_ratio=(args.fight_macro_ratio if args.fight_macro_ratio is not None
-                           else saved.get("fight_macro_ratio", 0.5)),
-        outside_pg_scale=(args.outside_pg_scale if args.outside_pg_scale is not None
-                          else saved.get("outside_pg_scale", 2.0)),
-        archive_every=args.archive_every,
-        price_every=args.price_every,
-        price_pairs=(args.price_pairs if args.price_pairs is not None
-                     else saved.get("price_pairs", 1024)),
-        split_phase_heads=(False if args.no_split_phase_heads
-                           else saved.get("split_phase_heads", ranked)),
-        dev_seeds=args.dev_seeds
-        or (
-            "runs/bootstrap-20261008/eval-a0/seeds-dev-defect-500.json"
-            if characters == ["Defect"]
-            else "runs/bootstrap-20261008/eval-a0/seeds-dev.json"
-        ),
-        eval_every=args.eval_every,
-    )
-    state = Driver(
-        args.output,
-        settings,
-        args.device,
-        runtime=runtime,
-        checkpoints=checkpoints_for(args.output, args.checkpoints),
-    ).run(args.iterations)
+    checkpoints = checkpoints_for(args.output, args.checkpoints)
+    manifest = Path(checkpoint) / "manifest.json" if checkpoint else None
+    asymmetric = manifest and manifest.is_file() and json.loads(manifest.read_text())["model"].get("asymmetric_value")
+    dev = args.dev_seeds or saved.get("dev_seeds") or ("configs/dev-a10-six.json" if "Fool" in characters else
+        "configs/seeds/seeds-dev-defect-500.json" if characters == ["Defect"] else
+        "configs/seeds/seeds-dev.json")
+    common = dict(checkpoint=checkpoint, distill_run=distill, config=args.config,
+                  runs_per_character=(args.runs_per_character if args.runs_per_character is not None else saved.get("runs_per_character", 320)),
+                  characters=characters, seed_root=args.seed_root, exclude_seeds=args.exclude_seeds, workers=args.workers,
+                  processes=args.processes, max_steps=args.max_steps, engine_root=args.engine_root, ascensions=[ascension, ascension],
+                  window_shards=args.window_shards, learning_rates=args.learning_rates, clip=args.clip, dev_seeds=dev,
+                  fight_groups=args.fight_groups if args.fight_groups is not None else saved.get("fight_groups", 64))
+    if asymmetric:
+        from main import ppo
+        state = ppo.run(args.output, ppo.Settings(**common), args.device, checkpoints, args.iterations, denoise=args.denoise)
+    else:
+        from main.iterate import Driver, Settings
+        settings = Settings(**common, ranked_combat=ranked, batch=args.batch, kl=args.kl, archive_every=args.archive_every,
+                            fight_macro_ratio=(args.fight_macro_ratio if args.fight_macro_ratio is not None else saved.get("fight_macro_ratio", .5)),
+                            outside_pg_scale=(args.outside_pg_scale if args.outside_pg_scale is not None else saved.get("outside_pg_scale", 2.)),
+                            price_every=(args.price_every if args.price_every is not None else saved.get("price_every", 1)),
+                            price_pairs=(args.price_pairs if args.price_pairs is not None else saved.get("price_pairs", 1024)),
+                            split_phase_heads=(False if args.no_split_phase_heads else saved.get("split_phase_heads", ranked)),
+                            eval_every=args.eval_every)
+        state = Driver(args.output, settings, args.device, runtime=runtime, checkpoints=checkpoints,
+                       allow_low_value_ev=args.allow_low_value_ev).run(args.iterations)
     emit(
         {
             "output": str(args.output),
@@ -102,7 +83,7 @@ def run_evaluate(args, runtime):
     report (`report.json`) go to the output."""
     if args.workers < 1 or (args.processes is not None and args.processes < 1):
         raise ValueError("Sampling needs positive numbers of engines and processes")
-    learner, manifest = Learner.load(args.checkpoint, args.device, inference=True)
+    learner, manifest = Learner.load(args.checkpoint, args.device, inference=True, weights=args.weights)
     seeds = json.loads(Path(args.seeds).read_text())
     if args.limit:
         seeds = {character: listed[: args.limit] for character, listed in seeds.items()}
@@ -112,7 +93,7 @@ def run_evaluate(args, runtime):
     runner = RolloutRunner(
         learner.model,
         learner.vocabulary,
-        precision=args.precision or learner.config.precision,
+        precision=args.precision or "no",
         version=learner.policy_version,
         max_steps=args.max_steps,
         ascension=(
@@ -123,7 +104,7 @@ def run_evaluate(args, runtime):
     )
     began = time.monotonic()
     with Samplers(
-        lambda: CliEngine(root=args.engine_root),
+        lambda: AlphaEngine(root=args.engine_root),
         learner.model,
         learner.vocabulary,
         engines=args.workers,
@@ -139,6 +120,7 @@ def run_evaluate(args, runtime):
         policy_version=learner.policy_version,
         ascension=runner.ascension,
         precision=runner.precision,
+        weights=args.weights,
         seconds=round(time.monotonic() - began, 1),
     )
     (directory / "report.json").write_text(json.dumps(report, indent=1) + "\n")

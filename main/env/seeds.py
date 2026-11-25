@@ -27,14 +27,14 @@ def seed_group(run):
 
 
 def validate_evaluation_seeds(seeds, progress):
-    """The seeds of an evaluation: the characters it names (all five, or only the
+    """The seeds of an evaluation: the characters it names (all six, or only the
     characters a run is about: `iterate --characters`), each with a nonempty list of
     seeds, unique across characters and apart from the checkpoint's training seeds."""
     if not isinstance(seeds, dict) or not seeds or not set(seeds) <= set(CHARACTERS) or any(
         not isinstance(listed, list) or not listed for listed in seeds.values()
     ):
         raise ValueError("Evaluation requires a nonempty seed list for each character it names, "
-                         "all five or some of them")
+                         "all six or some of them")
     values = [str(seed) for c in CHARACTERS if c in seeds for seed in seeds[c]]
     groups = set(map(split_group, values))
     if len(values) != len(groups):

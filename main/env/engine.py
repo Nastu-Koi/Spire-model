@@ -2,6 +2,7 @@
 
 import os
 import queue
+import struct
 import subprocess
 import tempfile
 import threading
@@ -11,12 +12,13 @@ import orjson
 
 from main.env.clock import timed
 from main.env.dotnet_runtime import runtime_command
-from main.env.protocol import ProtocolError
+from main.env.protocol import ALPHA_GAME, ProtocolError
 from main.env.saves import fight_resume_command, resume_fields
 
 
 # An engine process grows by a few megabytes with every run it plays.
 RUNS_PER_PROCESS = 16
+VALUE_MAPS_PER_PROCESS = 256
 # The .NET runtime's own work beside the game's, which every engine of a round pays
 # for on a machine whose cores the round fills: profile-guided recompilation and the
 # background collector. Without them an engine takes about a fifth less CPU a step and
@@ -30,9 +32,11 @@ class CliEngine:
     that has unlocked and seen them all); with `act_selection` None, every act's first
     version, as the runs recorded before 2026-11-04 were dealt."""
 
+    binary_frames = False
+
     def __init__(self, command=None, *, root=None, timeout=30.0, act_selection="game"):
         self.root = Path(
-            root or Path(__file__).resolve().parents[2] / "sts2-cli"
+            root or Path(__file__).resolve().parents[3] / "Spire-teacher-frozen/sts2-cli"
         ).resolve()
         if timeout <= 0:
             raise ValueError("timeout must be positive")
@@ -55,22 +59,33 @@ class CliEngine:
         self.proc = proc = subprocess.Popen(
             self.command,
             cwd=self.root,
-            env=dict(RUNTIME_SETTINGS, **os.environ, STS2_GAME_DIR=str(self.root / "lib")),
+            env=dict(RUNTIME_SETTINGS, **os.environ, STS2_GAME_DIR=str(self.root / ("build/alpha-game" if self.binary_frames else "lib"))),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self.stderr,
-            text=True,
-            bufsize=1,
+            text=not self.binary_frames,
+            bufsize=-1 if self.binary_frames else 1,
         )
         self.responses = responses = queue.Queue(maxsize=32)
         self.closed = False
         self.runs = 0
+        self.value_reads = 0
 
         def reader():
             try:
-                for line in proc.stdout:
-                    if line.lstrip().startswith("{"):
-                        responses.put(line)
+                if self.binary_frames:
+                    while (header := proc.stdout.read(4)) and len(header) == 4:
+                        length, = struct.unpack("<I", header)
+                        if not 0 < length <= 64 * 1024 * 1024:
+                            break
+                        payload = proc.stdout.read(length)
+                        if len(payload) != length:
+                            break
+                        responses.put(payload)
+                else:
+                    for line in proc.stdout:
+                        if line.lstrip().startswith("{"):
+                            responses.put(line)
             finally:
                 responses.put(None)
 
@@ -92,7 +107,7 @@ class CliEngine:
             self.close()  # A timed-out stream cannot safely associate the next response.
             raise TimeoutError("Engine response timeout; connection closed") from None
         if line is None:
-            raise ProtocolError(f"Engine exited ({self.proc.poll()})")
+            raise ProtocolError(f"Engine exited ({self.proc.poll()}): {self.stderr_tail()[-2000:]}")
         try:
             with timed("engine_parse"):
                 # Frames are tens of kilobytes; the engine's numbers fit 64 bits and are never NaN.
@@ -104,7 +119,8 @@ class CliEngine:
         with self.lock:
             if self.closed:
                 raise ProtocolError("Engine connection is closed")
-            self.proc.stdin.write(orjson.dumps(command).decode() + "\n")
+            data = orjson.dumps(command) + b"\n"
+            self.proc.stdin.write(data if self.binary_frames else data.decode())
             self.proc.stdin.flush()
             return self._read()
 
@@ -221,3 +237,51 @@ class CliEngine:
 
     def __exit__(self, *_):
         self.close()
+
+class AlphaEngine(CliEngine):
+    """Pinned AlphaDefect native game process with length-prefixed public frames."""
+    binary_frames = True
+
+    def __init__(self, command=None, *, root=None, timeout=30.0, act_selection="game", privileged=False):
+        self.privileged = privileged
+        root = Path(root or Path(__file__).resolve().parents[2]).resolve()
+        if act_selection != "game":
+            raise ValueError("Alpha uses the native game's act selection")
+        if command is None:
+            dll = root / "alpha_host/bin/Release/net9.0/AlphaHost.dll"
+            if not dll.is_file():
+                raise FileNotFoundError("Build the v0.114.0 adapter with scripts/build_alpha_host.py")
+            command = runtime_command(dll)
+        super().__init__(command, root=root, timeout=timeout, act_selection=act_selection)
+
+    def send(self, command):
+        if command["cmd"] == "enable_value_boundaries":
+            self.record_value_boundaries = True
+        if command["cmd"] in {"start_run", "resume_save", "resume_fight"} and getattr(self, "record_value_boundaries", False):
+            command = dict(command, value_boundaries=True)
+        if self.privileged and command["cmd"] in {"start_run", "resume_save", "resume_fight"}:
+            command = dict(command, privileged=True)
+        reply = super().send(command)
+        if "contract" in reply:
+            game = reply["contract"].get("game_assembly_sha256")
+            if game != ALPHA_GAME:
+                raise ProtocolError(f"Expected v0.114.0 game {ALPHA_GAME}, received {game}")
+        return reply
+
+    def checkpoint(self):
+        reply = self.send({"cmd": "checkpoint"})
+        if reply.get("type") != "map_checkpoint":
+            raise ProtocolError("Alpha checkpoint: " + str(reply))
+        return reply["save"]
+
+    def value_map(self, save):
+        if (
+            self.closed
+            or self.proc.poll() is not None
+            or self.runs >= RUNS_PER_PROCESS
+            or self.value_reads >= VALUE_MAPS_PER_PROCESS
+        ):
+            self.close()
+            self._start()
+        self.value_reads += 1
+        return self.send(dict(cmd="read_value_map", privileged=True, **resume_fields(save)))

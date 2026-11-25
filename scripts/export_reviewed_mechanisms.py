@@ -30,7 +30,7 @@ def compile_catalog(source, cards):
     if review["schema"] != "autospire-reviewed-mechanism-tags-v1" or review["game_build"] != "24724944":
         raise ValueError("Unsupported mechanism review or game build")
     for name, expected in ASSEMBLIES.items():
-        if hashlib.sha256((ROOT / "sts2-cli/lib" / name).read_bytes()).hexdigest() != expected:
+        if hashlib.sha256((ROOT.parent / "Spire-teacher-frozen/sts2-cli/lib" / name).read_bytes()).hexdigest() != expected:
             raise ValueError(f"Wrong game assembly for this review: {name}")
     labels = review["vocabulary"]["labels"]
     definitions = {x["code"]: x["definition"] for x in labels}
@@ -87,7 +87,7 @@ def main():
     parser.add_argument("--ilspycmd", default="ilspycmd", help="Path to ILSpy's command-line tool")
     parser.add_argument("--output", type=Path, default=ENCODING / "reviewed_mechanisms.json")
     args = parser.parse_args()
-    game = ROOT / "sts2-cli/lib/sts2.dll"
+    game = ROOT.parent / "Spire-teacher-frozen/sts2-cli/lib/sts2.dll"
     with tempfile.TemporaryDirectory() as directory:
         subprocess.run([args.ilspycmd, "--disable-updatecheck", "-p", "--nested-directories", "-r",
                         str(game.parent), "-o", directory, str(game)], check=True)

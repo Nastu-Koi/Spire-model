@@ -5,8 +5,28 @@ import json
 import math
 from pathlib import Path
 
-from main.env.protocol import CHARACTERS
+from main.env.protocol import CHARACTERS, FROZEN_CHARACTERS
 from main.play.rollout import climbed, stand
+
+
+def _progress_metrics(tally):
+    if not tally["chain_records"]:
+        return {}
+    attempts = tally["attempts"]
+    reached = tally["act_arrivals"]
+    first, second, wins = tally["chain"]
+    return dict(act_arrivals=reached, act_arrival_rates=[n / attempts for n in reached] if attempts else None,
+                third_act_double_boss=dict(first_entries=first, second_entries=second, wins=wins,
+                                           win_rate=wins / first if first else None,
+                                           second_win_rate=wins / second if second else None))
+
+
+def _combined_progress(tallies):
+    rows = list(tallies)
+    return _progress_metrics(dict(attempts=sum(t["attempts"] for t in rows),
+                                  chain_records=sum(t["chain_records"] for t in rows),
+                                  act_arrivals=[sum(t["act_arrivals"][i] for t in rows) for i in range(3)],
+                                  chain=[sum(t["chain"][i] for t in rows) for i in range(3)]))
 
 
 def wilson_interval(wins, n, z=1.96):
@@ -54,7 +74,8 @@ class RunTally:
     def __init__(self):
         self.tallies = {
             character: {"attempts": 0, "complete": 0, "wins": 0, "passed": [0, 0, 0],
-                        "scores": [], "floors": [], "deaths": {}}
+                        "scores": [], "floors": [], "deaths": {}, "act_arrivals": [0, 0, 0], "chain": [0, 0, 0],
+                        "chain_records": 0}
             for character in CHARACTERS
         }
         self.act_floors, self.ascensions = {}, set()
@@ -80,6 +101,14 @@ class RunTally:
         if "components" in ledger:
             tally["scores"].append(sum(ledger["components"].values()))
         reached, lengths = climb(run)
+        for act in reached:
+            tally["act_arrivals"][act - 1] += 1
+        if "third_act_boss_results" in run:
+            tally["chain_records"] += 1
+            results = run["third_act_boss_results"]
+            tally["chain"][0] += len(results) >= 1
+            tally["chain"][1] += len(results) >= 2
+            tally["chain"][2] += len(results) == 2 and all(result == "win" for result in results)
         for act, length in lengths.items():
             self.act_floors[act] = max(self.act_floors.get(act, 0), length)
         if reached:
@@ -111,6 +140,7 @@ class RunTally:
                 "mean_floor": sum(floors) / len(floors) if floors else None,
                 # [floor, runs] for the finished runs that were lost, floors counted across acts.
                 "death_floors": [[floor, deaths[floor]] for floor in sorted(deaths)],
+                **_progress_metrics(tally),
             }
 
         def mean(key):
@@ -123,7 +153,13 @@ class RunTally:
         attempts = sum(x["attempts"] for x in report.values())
         wins = sum(x["wins"] for x in report.values())
         passed = [sum(acts) for acts in zip(*(x["acts_passed"] for x in report.values()))]
+        original = [report[c] for c in FROZEN_CHARACTERS if c in report]
+        original_attempts = sum(r["attempts"] for r in original)
+        original_wins = sum(r["wins"] for r in original)
         return {
+            "original_five": {"attempts": original_attempts, "wins": original_wins,
+                              **_combined_progress(self.tallies[c] for c in FROZEN_CHARACTERS),
+                              "win_rate": original_wins / original_attempts if original_attempts else None},
             "characters": report,
             "ascensions": sorted(self.ascensions),
             "comparable": bool(self.attempts) and not self.unfinished,
@@ -141,6 +177,7 @@ class RunTally:
             # their rates. With equal attempts per character, as a round assigns them, the
             # pooled rates are the equal-character rates.
             "pooled": {
+                **_combined_progress(self.tallies.values()),
                 "attempts": attempts,
                 "wins": wins,
                 "win_rate": wins / attempts if attempts else None,
@@ -264,4 +301,79 @@ def compare_evaluations(directories, head=60):
             seeds_per_character=head,
             **paired_comparison({key: value for key, value in first.items() if value["index"] < head},
                                 {key: value for key, value in second.items() if value["index"] < head}))
+    return report
+
+
+def compare_a10_checkpoints(directory, student, trained, device, settings):
+    """Run the three public, paired evaluations on the fixed six-character development set."""
+    import time
+    import torch
+    from main.env.engine import AlphaEngine
+    from main.env.seeds import validate_evaluation_seeds
+    from main.network.checkpoint import load_model
+    from main.play.rollout import RolloutRunner, SUMMARY_RUNS, write_run
+    from main.play.sampling import Samplers
+
+    directory = Path(directory)
+    seeds = json.loads(Path(settings.dev_seeds).read_text())
+    if set(seeds) != set(CHARACTERS) or any(len(v) != 100 for v in seeds.values()):
+        raise ValueError("Formal A10 comparison requires 100 fixed seeds per character")
+    summaries, outcomes = {}, {}
+    old_precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        for name, checkpoint, weights in (("distilled", student, "raw"), ("raw", trained, "raw"), ("ema", trained, "ema")):
+            model, vocabulary, manifest = load_model(checkpoint, device, weights=weights)
+            validate_evaluation_seeds(seeds, manifest["progress"])
+            validate_evaluation_seeds(seeds, {"training_seeds": manifest["progress"].get("validation_seeds", [])})
+            runner = RolloutRunner(model, vocabulary, precision="no", version=manifest["progress"]["policy_version"],
+                                   ascension=10, max_steps=settings.max_steps)
+            path = directory / name
+            identity = dict(policy_digest=runner.digest, vocabulary=vocabulary.digest, weights=weights,
+                            max_steps=settings.max_steps, ascension=10, seeds=seeds)
+            metadata = path / "metadata/contract.json"
+            if metadata.exists() and json.loads(metadata.read_text()) != identity:
+                raise ValueError(f"Formal evaluation input changed in {path}")
+            write_run(metadata, identity)
+            write_run(path / "metadata/seeds.json", seeds)
+            todo = []
+            for character, listed in seeds.items():
+                for index, seed in enumerate(listed):
+                    target = path / f"{character}-{index}.json"
+                    if target.is_file():
+                        saved = json.loads(target.read_text())
+                        if (saved["policy_digest"], saved["character"], saved["seed"]) != (runner.digest, character, str(seed)):
+                            raise ValueError(f"Formal evaluation trajectory identity changed in {target}")
+                        if saved["status"] == "complete":
+                            continue
+                    todo.append((character, seed, target))
+            timing = path / "metadata/timing.json"
+            elapsed = json.loads(timing.read_text()) if timing.exists() else dict(seconds=0., decisions=0)
+            if todo:
+                start = time.monotonic()
+                with Samplers(lambda: AlphaEngine(root=settings.engine_root), model, vocabulary,
+                              engines=settings.workers, processes=settings.processes) as pool:
+                    pool.collect(runner, todo, sample=False, layout=SUMMARY_RUNS)
+                elapsed["seconds"] += time.monotonic() - start
+                elapsed["decisions"] += sum(json.loads(job[2].read_text())["policy_macros"] for job in todo)
+                write_run(timing, elapsed)
+            summary, played = summarize_evaluation(path)
+            report = summary["report"]
+            if not report["comparable"] or report["pooled"]["attempts"] != 600:
+                raise ValueError(f"Incomplete native games in {path}; resume to retry the affected seeds")
+            report.update(weights=weights, policy_digest=runner.digest,
+                          decisions_per_second=elapsed["decisions"] / elapsed["seconds"] if elapsed["seconds"] else None)
+            summaries[name], outcomes[name] = report, played
+            write_run(path / "report.json", report)
+            del runner, model
+    finally:
+        torch.set_float32_matmul_precision(old_precision)
+    pairs = {}
+    for a, b in (("distilled", "raw"), ("distilled", "ema"), ("raw", "ema")):
+        pair = paired_comparison(outcomes[a], outcomes[b])
+        pair["original_five"] = paired_comparison(*({key: v for key, v in outcomes[name].items()
+                                                     if key[0] in FROZEN_CHARACTERS} for name in (a, b)))
+        pairs[f"{a}_vs_{b}"] = pair
+    report = dict(precision="fp32", sampling="argmax", evaluations=summaries, paired=pairs)
+    write_run(directory / "report.json", report)
     return report

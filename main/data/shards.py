@@ -12,7 +12,7 @@ from pathlib import Path
 import orjson
 
 from main.env.protocol import CHARACTERS, SCHEMA, ProtocolError, segment_key, validate_frame
-from main.env.rewards import require_reward_version
+from main.env.rewards import GAE_REWARD_VERSION, require_reward_version
 from main.env.control import CONTROL_VERSION, controller_for, is_policy_frame, policy_macros
 from main.data.index import INDEX, read_index, row_source, sample_source
 
@@ -20,7 +20,7 @@ from main.data.index import INDEX, read_index, row_source, sample_source
 SOURCES = {"demonstration", "recorder_bc", "independent", "rollout", "evaluation"}
 
 
-def _finite(macro):
+def _finite(macro, version):
     """What a sampled run records of each macro-action: the log-probability it was
     played with and the reward paid after it."""
     for key in ("old_log_prob", "reward"):
@@ -28,7 +28,12 @@ def _finite(macro):
             raise ProtocolError(f"Missing or non-finite sampled {key}")
     if "sampled_value" in macro:
         value = macro["sampled_value"]
-        if macro.get("fight") is not None or type(value) not in (int, float) or not -1 <= value <= 1:
+        if version == GAE_REWARD_VERSION:
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ProtocolError("A sampled phase value must be finite")
+            if macro.get("fight") is None and not -1 <= value <= 1:
+                raise ProtocolError("A sampled outside win value must be in [-1, 1]")
+        elif macro.get("fight") is not None or type(value) not in (int, float) or not -1 <= value <= 1:
             raise ProtocolError("A sampled value must be an outside baseline in [-1, 1]")
 
 
@@ -75,7 +80,9 @@ def validate_run(run, *, on_policy=False):
     elif run.get("status") != "complete" or (
         type(run.get("victory")) is not bool
         # A segment of a run that stopped at an act (`main/play/groups.py`) has no outcome yet.
-        and not (run.get("victory") is None and run.get("outcome") == "reached" and "segment" in run)
+        and not (run.get("victory") is None and "segment" in run and (
+            run.get("outcome") == "reached" or run["segment"].get("until_fight_end") and
+            run.get("reward_version") == GAE_REWARD_VERSION and run.get("outcome") in ("practice_win", "practice_loss")))
     ):
         raise ProtocolError("Incomplete, erroneous or unresolved run")
     if run.get("character") not in CHARACTERS or not run.get("run_id"):
@@ -103,7 +110,7 @@ def validate_run(run, *, on_policy=False):
             branches, decisions = macro.get("branches"), macro.get("decisions")
             if type(branches) is not int or type(decisions) is not int or not 1 <= branches <= decisions:
                 raise ProtocolError("A macro-action without frames needs its decision counts")
-            _finite(macro)
+            _finite(macro, run.get("reward_version"))
             continue
         steps = macro["steps"]
         if not steps:
@@ -140,15 +147,17 @@ def validate_run(run, *, on_policy=False):
         if not branches:
             raise ProtocolError("Forced-only macro must not be a training sample")
         if sampled:
-            _finite(macro)
+            _finite(macro, run.get("reward_version"))
     if sampled:
         from main.env.public_history import require_history_version
 
         require_history_version(run.get("contract", {}).get("public_history_version"))
         if run.get("control_version") != CONTROL_VERSION:
             raise ProtocolError("Sampled runs require the current policy control version; collect new rollouts")
-        require_reward_version(run.get("reward_version"))
-        require_reward_version(run.get("ledger", {}).get("version"))
+        version = run.get("reward_version")
+        require_reward_version(version)
+        if run.get("ledger", {}).get("version") != version:
+            raise ProtocolError("Reward version mismatch between the trajectory and its ledger")
     return run
 
 
@@ -270,12 +279,12 @@ class RunShards:
             random.shuffle(names)
         return [names[start : start + shards] for start in range(0, len(names), shards)]
 
-    def read(self, names):
+    def read(self, names, *, run_ids=None):
         """The validated runs of these shards that belong to this part of the data.
         Lines of other runs are skipped unparsed: a held-out part is a tenth of a shard."""
-        return list(self.runs(names))
+        return list(self.runs(names, run_ids=run_ids))
 
-    def runs(self, names):
+    def runs(self, names, *, run_ids=None):
         """`read` a run at a time: a reader that keeps only what it takes of each run
         holds one decoded run, not a shard of them."""
         names = [self._key(name) for name in names]
@@ -286,12 +295,12 @@ class RunShards:
         wanted = defaultdict(dict)
         for row in self.rows:
             root = row.get("root", 0)
-            if row["shard"] in selected[root]:
+            if row["shard"] in selected[root] and (run_ids is None or row["run_id"] in run_ids):
                 wanted[root, row["shard"]][row["line"]] = row
         for key in names:
             found = 0
             root, name = key
-            with gzip.open(self.directories[root] / name, "rt", encoding="utf-8") as stream:
+            with gzip.open(self.directories[root] / name, "rb") as stream:
                 for number, line in enumerate(stream):
                     if number in wanted[key]:
                         # A run is megabytes of frames: the loader's feeders decode every one.
@@ -346,6 +355,7 @@ class Sample:
     temperature: float | None = None
     advantage: float | None = None
     fight: bool = False
+    value_target: float | None = None
     _lengths: tuple[tuple[int, int], ...] | None = field(
         default=None, repr=False, compare=False
     )
@@ -432,6 +442,7 @@ def microbatches(logical, config):
             len(batch) + 1 > config.microbatch_size
             or count * candidate_n > config.token_budget
             or count * candidate_n**2 > config.pair_budget
+            or (n > max_n and len(batch) >= 64)
         ):
             result.append(batch)
             batch, max_n, rows = [], 0, 0

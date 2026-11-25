@@ -127,3 +127,11 @@ def test_first_only_stream_filters_skipped_items_before_batching(monkeypatch):
     )
     assert len(batches) == 1
     assert [(item.run_id, item.index) for item in batches[0][0][0]] == [("r", 4), ("r", 5)]
+
+
+def test_value_phase_filter_preserves_original_macro_indices(monkeypatch):
+    rows = [SimpleNamespace(run_id="run", index=i, fight=f) for i,f in enumerate([False, True, False, True])]
+    monkeypatch.setattr(loader, "samples", lambda *args, **kwargs: rows)
+    shards = SimpleNamespace(read=lambda names: ["run"])
+    assert loader._window_samples(shards, ["file"], {}, None, None, combat=False) == rows[::2]
+    assert loader._window_samples(shards, ["file"], {}, {("run", 3)}, None, combat=True) == [rows[-1]]

@@ -1,22 +1,18 @@
-"""Versioned, restorable reward accounting from confirmed engine events only.
-
-A run pays once, when it ends: +1 for a victory, -1 for a defeat. Nothing on the way
-pays. A victory is paid on the events that confirm it; a defeat on its event or, where
-the engine sends none, on the terminal state. The acts whose boss fell are still
-recorded: reports say how far a run got.
-"""
+"""Versioned rewards for full runs and isolated combat practice."""
 
 from dataclasses import asdict, dataclass, field
 
 from main.env.protocol import ProtocolError
 
 REWARD_VERSION = "outcome-v1"
+GAE_REWARD_VERSION = "a10-terminal-outcome-v3"
+PROGRESS_REWARD_VERSION = "a10-two-chain-v2"
 
 
 def require_reward_version(version):
-    if version != REWARD_VERSION:
+    if version not in (REWARD_VERSION, GAE_REWARD_VERSION):
         raise ProtocolError(
-            f"Reward version mismatch: expected {REWARD_VERSION}, got {version!r}. "
+            f"Reward version mismatch: expected {REWARD_VERSION} or {GAE_REWARD_VERSION}, got {version!r}. "
             "Collect fresh runs under this reward contract; old runs are not training data."
         )
 
@@ -99,7 +95,10 @@ class MilestoneLedger:
                     continue
                 self.bosses.add(act)
                 # The last act's boss falling is the victory, whichever event says so first.
-                reward = self._victory() if act == 3 else 0.0
+                if act == 3:
+                    reward = self._victory()
+                else:
+                    reward = 0.0
             elif encounter_kind in {"normal", "event", "elite"}:
                 reward = 0.0
             else:
@@ -117,6 +116,25 @@ class MilestoneLedger:
     def restore(cls, data):
         data = dict(data)
         require_reward_version(data.get("version"))
+        # Older outcome-v1 snapshots shared their schema with the progress ledger.
+        data.pop("last_position", None)
+        data.pop("third_act_first_boss_paid", None)
         data["encounters"] = set(data["encounters"])
         data["bosses"] = set(data["bosses"])
         return cls(**data)
+
+
+def practice_reward(records, won):
+    if not records:
+        raise ValueError("Practice completed without a combat record")
+    first, last = records[0], records[-1]
+    hp = last["exit_hp"]
+    if hp is None or not first["entry_max_hp"]:
+        raise ValueError("Practice combat is missing its confirmed exit HP")
+    reward = (1. if won else -1.) + (hp - first["entry_hp"]) / first["entry_max_hp"]
+    if first["kind"] == "boss":
+        if won:
+            reward += .5
+        elif last["enemy_peak"]:
+            reward += .5 * (1. - min(1., last["enemy_hp"] / last["enemy_peak"]))
+    return reward

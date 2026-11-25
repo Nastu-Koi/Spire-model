@@ -6,7 +6,7 @@ rewards stay out."""
 import json
 
 from main.encoding.frames import (
-    CARD_PLAY_COUNTERS, COMBAT_COUNTERS, MISSING_PLAY_TYPES, RELIC_FLASH_COUNTERS,
+    CARD_PLAY_COUNTERS, PUBLIC_COMBAT_COUNTERS, MISSING_PLAY_TYPES, RELIC_FLASH_COUNTERS,
     TARGET_HIT_COUNTERS, mask_hidden_health,
 )
 from main.env.public_history import draw_relations, recorded_memory
@@ -73,6 +73,7 @@ def card_fields(raw):
     }
     for src, dst in {
         "current_cost": "cost",
+        "card_family": "card_family",
         "enchantment_status": "enchantment_status",
         "modifiers": "modifiers",
         "growth_scope": "growth_scope",
@@ -96,6 +97,18 @@ def card_fields(raw):
         if src in raw:
             result["star_cost"] = raw[src]
             break
+    if raw.get("turn_end_in_hand") is not None:
+        result["turn_end_in_hand"] = raw["turn_end_in_hand"]
+    if raw.get("displayed_block") is not None:
+        result["displayed_block"] = raw["displayed_block"]
+    if raw.get("enchantment_block") is not None:
+        result["enchantment_block"] = raw["enchantment_block"]
+    if raw.get("resolving_post_play") is not None:
+        result["resolving_post_play"] = raw["resolving_post_play"]
+    if raw.get("remaining_auto_plays") is not None:
+        result["remaining_auto_plays"] = raw["remaining_auto_plays"]
+    if raw.get("melodies") is not None:
+        result["melodies"] = raw["melodies"]
     if "keywords" in raw:
         result["keywords"] = sorted(raw["keywords"] or [])
     result["stats"] = base_values(raw)
@@ -156,7 +169,7 @@ class PublicSnapshot:
                 "free_travel": run.get("free_travel"),
                 **({"unlimited_travel": run["unlimited_travel"]} if "unlimited_travel" in run else {}),
                 "lost_hp_this_turn": fighting.get("lost_hp_this_turn"),
-                **{k: v for k, v in (fighting.get("public_counters") or {}).items() if k in COMBAT_COUNTERS},
+                **{k: v for k, v in (fighting.get("public_counters") or {}).items() if k in PUBLIC_COMBAT_COUNTERS},
             },
         )
         self.powers(player["creature"], "player")
@@ -178,6 +191,15 @@ class PublicSnapshot:
                 self.creature(creature, "enemy", f"creature:{i + 1}", position=i)
             if player.get("osty"):
                 self.creature(player["osty"], "summon", "osty")
+            for i, pet in enumerate(player.get("other_pets") or []):
+                self.creature(pet, "summon", f"pet:{i}")
+            card_rows = {e["ref"]: e for e in self.entities if e["entity_type"] == "card"}
+            for zone in ("hand", "draw", "discard"):
+                for card in pcs.get(zone, []):
+                    if card.get("hand_attack_previews") is not None:
+                        row = card_rows[self.refs[card["instance_id"]]]
+                        row["public_previews"] = [dict(p["value"], target_refs=[self.refs[p["target"]]])
+                                                  for p in card["hand_attack_previews"] if p.get("value") is not None]
             for card in played:
                 target_ref = self.refs.get(card.get("resolving_target"))
                 if target_ref is not None:
@@ -214,6 +236,8 @@ class PublicSnapshot:
                 entity["counter_visible"] = relic["show_counter"]
             if relic.get("show_counter"):
                 entity["counter"] = relic.get("counter")
+            if relic.get("relic_allowance") is not None:
+                entity["remaining"] = relic["relic_allowance"]
             flashes = relic.get("public_flashes") or {}
             entity.update({k: flashes[k] for k in RELIC_FLASH_COUNTERS if k in flashes})
             needed = relic.get("missing_play_types") or {}

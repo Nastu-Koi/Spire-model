@@ -378,14 +378,14 @@ def test_a_round_sampled_in_processes_replays_as_it_was_stored(tmp_path):
     assert all(timing["collecting"][name]["count"] == timing["passes"] for name in (
         "network_encoder", "network_layout", "network_layers", "network_heads", "readback"))
     sampling = timing["sampling"]
-    assert sampling["playing"]["count"] == sampling["handing_over"]["count"] == 20
+    assert sampling["playing"]["count"] == sampling["handing_over"]["count"] == 4 * len(CHARACTERS)
     assert all(sampling[name]["count"] == timing["decisions"]
                for name in ("observation", "preparing", "wire_packing", "choice_wait"))
     assert sampling["cleaning"]["count"] >= timing["decisions"]
     assert sampling["collector_wait"]["count"] >= timing["passes"]
     assert sampling["playing"]["ms_per_decision"] == pytest.approx(
         1000 * sampling["playing"]["seconds"] / timing["decisions"], abs=1e-2)
-    assert [run["status"] for run in runs] == ["complete"] * 20
+    assert [run["status"] for run in runs] == ["complete"] * (4 * len(CHARACTERS))
     # Every job is announced once as it ends, by its index, with the run's summary.
     assert sorted(done) == [(index, run["character"], "complete") for index, run in enumerate(runs)]
     # Every run beside its journal; the assignment before any of them.
@@ -415,7 +415,7 @@ def test_greedy_runs_in_processes_take_the_steps_the_runner_takes_alone(tmp_path
         apart = read(collect_round(pool, runner, seeds, tmp_path / "apart", sample=False))
     assert [steps(run) for run in apart] == [steps(run) for run in alone]
     assert [run["victory"] for run in apart] == [run["victory"] for run in alone]
-    assert [run["temperature"] for run in apart] == [None] * 20
+    assert [run["temperature"] for run in apart] == [None] * (4 * len(CHARACTERS))
 
 
 def test_sampling_processes_stay_for_the_rounds_of_later_policies(tmp_path, monkeypatch):
@@ -515,7 +515,7 @@ def test_a_run_that_did_not_finish_blocks_what_follows_and_is_written_for_inspec
     broken = json.loads((tmp_path / "round/Silent-0.json").read_text())
     assert broken["status"] == "error" and "broke off" in broken["error"]
     # The rest of the round was played and written all the same.
-    assert len(list((tmp_path / "round").glob("*-?.json"))) == 20
+    assert len(list((tmp_path / "round").glob("*-?.json"))) == 4 * len(CHARACTERS)
 
 
 def test_sampling_processes_serve_one_model(tmp_path):
@@ -800,7 +800,7 @@ def test_sampled_value_uses_first_policy_frame_of_outside_selection(tmp_path, pr
     model, vocabulary = learner.model, learner.vocabulary
     runner = RolloutRunner(model, vocabulary, precision=precision, record_outside_values=True)
     with torch.no_grad():
-        model.value_head.output.weight.normal_(std=0.1)
+        model.value_head.outside.output.weight.normal_(std=0.1)
     direct = runner.run(OutsideSelection(), "Ironclad", "direct")
     with samplers(runner, OutsideSelection, engines=2, processes=1) as pool:
         paths = collect_round(pool, runner, {"Ironclad": ["one", "two"]}, tmp_path)

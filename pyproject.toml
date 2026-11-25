@@ -19,6 +19,9 @@ spire-codex-data = "spire_codex_data.__main__:main"
 [tool.setuptools.packages.find]
 include = ["main*", "combat_solver_cli*", "spire_codex_data*"]
 
+[tool.setuptools.package-data]
+"main.encoding" = ["*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["main/tests", "combat_solver_cli/tests", "spire_codex_data/tests"]
 markers = ["engine: requires local headless engine and game assemblies", "cuda: requires a CUDA GPU"]

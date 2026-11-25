@@ -369,3 +369,31 @@ def test_infinite_health_and_enemy_power_progress_survive_steam_conversion():
     giant.update(hp_display="InfiniteWithNumbers", hp=4, max_hp=100)
     enemy = entities()["enemy"]
     assert (enemy["hp_display"], enemy["hp"], enemy["max_hp"]) == ("InfiniteWithNumbers", 4, 100)
+
+
+def test_unplayable_steam_hand_attack_keeps_one_bound_estimate_per_target():
+    from main.encoding.behavior import ALPHA_GAME
+    from main.encoding.representation import observation
+
+    screen = message("combat_play", [dict(command="end_turn", args={})], {})
+    attack = card("SWORD_BOOMERANG", "hand-card")
+    attack["hand_attack_previews"] = [dict(target=key, value=dict(damage=d, hit_scope="if_hit", hits=3))
+                                      for key, d in (("a", 4), ("b", 6))]
+    screen["state"]["players"][0]["combat"] = dict(hand=[attack])
+    screen["state"]["combat"] = dict(in_progress=True, enemies=[
+        dict(id="SHRINKER_BEETLE", instance_id=key) for key in ("a", "b")])
+    frame, _ = live_frame(screen)
+    frame["contract"]["game_assembly_sha256"] = ALPHA_GAME
+    obs = observation(frame, single_stack=True)
+    hand = next(row for row in frame["public"]["entities"] if row.get("zone")=="hand" and row["entity_type"]=="card")
+    previews = hand["public_previews"]
+    assert len(previews) == 2
+    damage = {}
+    for src, dst, role in obs.edges:
+        if role != "owner" or dst != obs.refs[hand["ref"]]:
+            continue
+        nums = [f.number[0] for f in obs.tokens[src] if f.name=="damage"]
+        if nums:
+            target, = [j for i,j,role in obs.edges if i==src and role=="target"]
+            damage[target] = nums[0]
+    assert damage == {obs.refs[p["target_refs"][0]]:p["damage"] for p in previews}

@@ -13,7 +13,7 @@ import time
 import torch
 from main.data.shards import RunShards
 from main.data.index import INDEX, read_index
-from main.env.protocol import CHARACTERS, ProtocolError
+from main.env.protocol import ALPHA_GAME, CHARACTERS, FROZEN_CHARACTERS, ProtocolError
 from main.env.seeds import round_seeds, excluded_seeds, split_group
 from main.encoding.vocabulary import Vocabulary
 from main.network.config import LearningRates, ModelConfig, TrainConfig
@@ -21,14 +21,16 @@ from main.network.model import PolicyNetwork
 from main.network.checkpoint import archive_checkpoint
 from main.learn.trainer import Learner
 from main.learn.loader import start_replay_server, stream
-from main.learn.value import Values, decisions, check
+from main.learn.value import Values, decisions, explained
+from main.learn.combat_targets import warmup_targets
+from main.env.value_boundaries import VALUE_TARGET_VERSION
 from main.learn.segments import RETURNS
 from main.learn.teachers import Teachers, FrozenTeacher, adapter_hash
 from main.learn.distillation import LabeledPolicy, StudentBatches
 from main.play.rollout import RolloutRunner, precision_context, policy_digest, _pack
 from main.play.groups import WaveWriter, start_jobs, write_summary
 from main.play.sampling import _handed
-from main.env.engine import CliEngine
+from main.env.engine import AlphaEngine
 
 WAVE = "run"
 
@@ -120,12 +122,16 @@ def sample_round(
     engine_factory=None,
     overlap_teacher=False,
     parallel_rollouts=False,
+    private_value=False,
+    unlabelled_student=False,
+    student_greedy=False,
 ):
     """Bounded engine threads feed independent teacher and student batches."""
-    engine_factory = engine_factory or CliEngine
+    if engine_factory is None:
+        engine_factory = lambda: AlphaEngine(privileged=private_value)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    value_only = student_only and greedy_fights
+    value_only = student_only and (greedy_fights or unlabelled_student)
     if source_only and student_only:
         raise ValueError("Invalid source/student assignment for distillation wave")
     identity = dict(
@@ -138,11 +144,24 @@ def sample_round(
         student_digest=policy_digest(learner.model),
         teachers=teachers.identity,
     )
+    if private_value or student_greedy or unlabelled_student:
+        identity.update(private_value=private_value, student_greedy=student_greedy, unlabelled_student=unlabelled_student)
+    if private_value:
+        identity["game_assembly_sha256"] = ALPHA_GAME
+        identity["value_target_version"] = VALUE_TARGET_VERSION
     if source_only:
         identity["source_only"] = True
     if greedy_teacher:
         identity["greedy_teacher"] = True
     saved = directory / "summary.json"
+    marker = directory / "sampling-identity.json"
+    # A crash after an optimizer step can leave student-only trajectories from a
+    # recomputed step. Preserve that wave; only the exact current student qualifies.
+    if student_only and (saved.is_file() or marker.is_file()):
+        previous = json.loads(saved.read_text())["identity"] if saved.is_file() else json.loads(marker.read_text())
+        if previous != identity and previous == dict(identity, student_digest=previous.get("student_digest")):
+            directory.rename(directory.with_name(f"{directory.name}-superseded-{time.time_ns()}"))
+            directory.mkdir()
     if saved.is_file():
         found = json.loads(saved.read_text())
         if found["identity"] != identity:
@@ -158,7 +177,6 @@ def sample_round(
     ]
     wave = directory / WAVE
     student_wave = directory / "student-value"
-    marker = directory / "sampling-identity.json"
     legacy = directory / "source-wave.json"
     if not marker.exists() and legacy.is_file():
         marker = legacy
@@ -189,7 +207,7 @@ def sample_round(
             or row["policy_digest"] != identity["student_digest"]
             or row["iteration"] != number
             or row["ascension"] != learner.config.ascension
-            or (row.get("sampling") == "argmax") != (greedy_teacher and not expected[row["run_id"]][2])
+            or (row.get("sampling") == "argmax") != ((student_greedy if expected[row["run_id"]][2] else greedy_teacher))
             or (not value_only and row.get("sampling") != "argmax" and not row["distributions"])
             for row in rows
         ):
@@ -287,6 +305,7 @@ def sample_round(
             ascension=learner.config.ascension,
             temperatures=learner.config.temperatures,
             greedy_fights=greedy_fights,
+            value_boundaries=private_value,
             iteration=number,
         )
         runner._digest = identity["student_digest"]
@@ -329,9 +348,9 @@ def sample_round(
                 seed,
                 run_id=run_id,
                 group=f"{character}:{seed}",
-                sample=student or not greedy_teacher,
+                sample=not (student_greedy if student else greedy_teacher),
                 packed=True,
-                combat_frames=not value_only,
+                combat_frames=private_value or not value_only,
                 until_act=4,
                 _policy=policy,
             )
@@ -382,7 +401,7 @@ def sample_round(
                 # The process runner assigns odd slots to the student.
                 jobs = [(character, seed, index * 2) for character, seed, index in jobs]
             collect(learner, teachers, jobs, number, identity["student_digest"], workers, write_run,
-                    greedy_teacher=greedy_teacher)
+                    greedy_teacher=greedy_teacher, private_value=private_value)
         elif jobs:
             with (
                 StudentBatches(
@@ -500,16 +519,42 @@ def win_target(output, first_round, target):
 def evaluate_student(learner, values, teachers, output, number, seeds, workers):
     held = output / f"value-held-{number:04d}"
     began = time.monotonic()
+    asymmetric = learner.model.config.asymmetric_value
     summary = sample_round(learner, teachers, seeds, held, number, workers=workers,
-                           student_only=True, greedy_fights=True)
+                           student_only=True, greedy_fights=True, private_value=asymmetric, student_greedy=asymmetric)
     rollout_seconds = time.monotonic() - began
     began = time.monotonic()
-    reading = check(values, decisions([held], "student-value"), learner.vocabulary)
-    ev = reading["explained"]
-    gate = dict(explained=ev if math.isfinite(ev) else None,
-                passed=math.isfinite(ev) and ev >= 0.1,
+    shards = RunShards(held / "student-value")
+    predictions = values.read(shards, learner.vocabulary)
+
+    def phase_ev(combat):
+        samples = decisions([held], "student-value", combat=combat)
+        return explained(samples.returns, [predictions[key] for key in samples.keys])
+
+    details = {}
+    if asymmetric:
+        outside, _ = warmup_targets(shards, learner.model, learner.vocabulary, combat=False)
+        combat, groups = warmup_targets(shards, learner.model, learner.vocabulary, combat=True)
+        if predictions.keys() != outside.keys() | combat.keys():
+            raise ValueError("Held value predictions and decision targets differ")
+        def metric(keys, table):
+            ev = explained([table[k] for k in keys], [predictions[k] for k in keys])
+            return dict(decisions=len(keys), ev=ev if math.isfinite(ev) else None)
+        details["outside"] = metric(outside, outside)
+        for kind in ["resource_difference", "final_boss"]:
+            details[kind] = metric([k for k in groups if groups[k] == kind], combat)
+        ev = details["outside"]["ev"]
+        combat_ev = metric(combat, combat)["ev"]
+    else:
+        ev = phase_ev(False)
+    gate = dict(explained=ev if ev is not None and math.isfinite(ev) else None,
+                passed=ev is not None and math.isfinite(ev) and ev >= 0.1,
                 policy_digest=policy_digest(learner.model), student=True,
                 ascension=learner.config.ascension, seeds=seeds)
+    if asymmetric:
+        gate.update(ev_by_phase={"combat": combat_ev, "outside": ev}, by_target=details,
+                    value_target_version=VALUE_TARGET_VERSION)
+        gate["passed"] &= combat_ev is not None and combat_ev >= .1
     completed = summary["student_value"]
     wins = completed["outcomes"].get("win", 0)
     attempted = sum(map(len, seeds.values()))
@@ -528,6 +573,8 @@ def run(args):
     checkpoints.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(args.profile).read_text())
     config = ModelConfig(**profile["model"])
+    if config.asymmetric_value and not config.outside_win_probability:
+        raise ValueError("New A10 distillation requires the signed win-probability outside critic")
     training = replace(TrainConfig(**profile["training"]), ascension=args.ascension)
     rate_path = getattr(args, "learning_rates", None)
     rates = LearningRates.load(rate_path) if rate_path else None
@@ -548,6 +595,9 @@ def run(args):
         ascension=args.ascension,
         held_runs=args.held_runs,
     )
+    if config.asymmetric_value:
+        identity["game_assembly_sha256"] = ALPHA_GAME
+        identity["value_target_version"] = VALUE_TARGET_VERSION
     identity_path = output / "distill.json"
     if identity_path.is_file():
         existing = json.loads(identity_path.read_text())
@@ -564,6 +614,8 @@ def run(args):
     saved = sorted(checkpoints.glob("round-*"))
     if saved:
         learner, _ = Learner.load(saved[-1], args.device, rates=rates)
+        if config.asymmetric_value and not (learner.model.config.asymmetric_value and learner.model.config.outside_win_probability):
+            raise ValueError("Distillation checkpoint lacks the signed win-probability critic")
         done = int(saved[-1].name.split("-")[-1])
     else:
         torch.manual_seed(args.seed)
@@ -642,7 +694,7 @@ def run(args):
                         )
                     services.callback(source.close)
                     teachers.sources[name] = source
-            return sample_round(learner, teachers, seeds, directory, number, **options)
+            return sample_round(learner, teachers, seeds, directory, number, private_value=config.asymmetric_value, **options)
 
     excluded = excluded_seeds(
         args.exclude_seeds, learner.checkpoint_metadata.get("training_seeds", [])
@@ -660,6 +712,19 @@ def run(args):
         held_seeds = json.loads(held_path.read_text())["identity"]["seeds"]
     held_flat = {s for rows in held_seeds.values() for s in rows}
     excluded |= held_flat
+    paired_six = config.asymmetric_value and set(args.characters) == set(FROZEN_CHARACTERS)
+    paired_seeds = {}
+    if paired_six:
+        seed_file = output / "paired-calibration-seeds.json"
+        if seed_file.is_file():
+            paired_seeds = json.loads(seed_file.read_text())
+        else:
+            paired_seeds = round_seeds(args.seed_root + ":paired-calibration", 0, args.held_runs,
+                                       excluded, characters=CHARACTERS)
+            temp = seed_file.with_suffix(".tmp")
+            temp.write_text(json.dumps(paired_seeds, indent=2))
+            temp.replace(seed_file)
+        excluded.update(seed for listed in paired_seeds.values() for seed in listed)
     # Source-only held states remain fixed for comparable KD selection.
     held_dir = output / "held-kd"
     if not (held_dir / "summary.json").exists():
@@ -705,8 +770,23 @@ def run(args):
         seconds["policy_update"] = time.monotonic() - stage_started
         stage_started = time.monotonic()
         value_data = train if source_only or number == 1 else RunShards(directory / "student-value")
-        returns = {r["run_id"]: RETURNS[r["outcome"]] for r in value_data.rows}
-        fitted = values.fit(value_data, learner.vocabulary, returns)
+        fool_seeds = {}
+        if config.asymmetric_value and set(args.characters) == set(FROZEN_CHARACTERS):
+            fool_seeds = round_seeds(args.seed_root + ":fool-value", number, args.runs,
+                                     excluded | train.seeds, characters=["Fool"])
+            fool_directory = output / f"fool-value-{number:04d}"
+            sample_round(learner, teachers, fool_seeds, fool_directory, number, workers=args.workers,
+                         student_only=True, unlabelled_student=True, private_value=True)
+            value_data = RunShards([*value_data.directories, fool_directory / "student-value"])
+        if config.asymmetric_value:
+            outside, _ = warmup_targets(value_data, learner.model, learner.vocabulary, combat=False)
+            outside_fit = values.fit(value_data, learner.vocabulary, outside, phase="outside")
+            combat, _ = warmup_targets(value_data, learner.model, learner.vocabulary, combat=True)
+            combat_fit = values.fit(value_data, learner.vocabulary, combat, phase="combat")
+            fitted = dict(outside=outside_fit, combat=combat_fit, value_target_version=VALUE_TARGET_VERSION)
+        else:
+            returns = {r["run_id"]: RETURNS[r["outcome"]] for r in value_data.rows}
+            fitted = values.fit(value_data, learner.vocabulary, returns)
         values.save()
         seconds["value_fit"] = time.monotonic() - stage_started
         stage_started = time.monotonic()
@@ -721,7 +801,7 @@ def run(args):
         gate = student_evaluation = None
         if schedule is None or (number >= schedule["first_round"]
                                 and (number - schedule["first_round"]) % schedule["interval"] == 0):
-            held_value_seeds = round_seeds(
+            held_value_seeds = paired_seeds or round_seeds(
                 args.seed_root + ":held-value", number, args.held_runs,
                 excluded | {s for rows in seeds.values() for s in rows}, characters=args.characters,
             )
@@ -729,14 +809,35 @@ def run(args):
                 learner, values, teachers, output, number, held_value_seeds, args.workers
             )
             seconds.update(elapsed)
+            if paired_six:
+                teacher_seeds = {c: paired_seeds[c] for c in FROZEN_CHARACTERS}
+                baseline_dir = output / "paired-calibration-teachers"
+                if not (baseline_dir / "summary.json").is_file():
+                    sample_teacher_round(learner, teachers, teacher_seeds, baseline_dir, number, workers=args.workers,
+                                         source_only=True, greedy_teacher=True, parallel_rollouts=transport == "parallel")
+                baseline = json.loads((baseline_dir / "summary.json").read_text())
+                if baseline["identity"]["seeds"] != teacher_seeds or baseline["identity"]["teachers"] != teachers.identity:
+                    raise ValueError("Paired calibration teacher or seeds changed")
+                teacher = baseline["run"]
+                rows = read_index(output / f"value-held-{number:04d}" / "student-value")
+                n = sum(map(len, teacher_seeds.values()))
+                original = [r for r in rows if r["character"] in teacher_seeds]
+                wins = sum(r["outcome"] == "win" for r in original)
+                ref_wins = teacher["outcomes"].get("win", 0)
+                parity = len(original) == teacher["written"] == n and wins >= ref_wins
+                gate.update(paired_teacher=dict(wins=ref_wins, attempts=n), paired_student=dict(wins=wins, attempts=n),
+                            fool=dict(wins=sum(r["outcome"] == "win" for r in rows if r["character"] == "Fool"),
+                                      attempts=len(paired_seeds["Fool"])), parity=parity)
+                gate["passed"] = gate["passed"] and parity and len(rows) == n + len(paired_seeds["Fool"])
             if schedule:
                 state["student_win_gate"] = dict(
                     student_evaluation, round=number, target=schedule["target"],
                     passed=student_evaluation["win_rate"] >= schedule["target"],
                 )
-        if state["best"] is None or kd["kl"] < state["best"]:
+        eligible = not paired_six or (gate is not None and gate["passed"])
+        if eligible and (state["best"] is None or kd["kl"] < state["best"]):
             state.update(best=kd["kl"], best_round=number)
-        all_seeds = sorted(train.seeds)
+        all_seeds = sorted(train.seeds | {seed for listed in fool_seeds.values() for seed in listed})
         learner.save(
             checkpoints / f"round-{number:04d}",
             extra=dict(

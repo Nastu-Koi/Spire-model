@@ -257,8 +257,27 @@ class PriceVersions:
             return dict(accepted=False, reason="insufficient independent seeds")
         if any(r["policy_digest"] != policy_digest for r in rows):
             raise ValueError("Potion labels came from another policy")
-        if isinstance(self.accepted, MLPPrices) and self.accepted.model.residual:
+        # Validation controls the prices used by PPO. Training advances from
+        # the preceding fit even when its prices were held back.
+        parent = None
+        parent_round = None
+        if self.opportunity:
+            earlier = [int(p.stem.split("-")[-1]) for p in self.directory.glob("fit-state-*.pt")]
+            parent_round = max((n for n in earlier if n < round_number), default=None)
+            if parent_round is not None:
+                parent = torch.load(
+                    self.directory / f"fit-state-{parent_round:04d}.pt",
+                    weights_only=True, map_location="cpu",
+                )
+        if parent is not None:
+            with torch.random.fork_rng():
+                model = PotionMLP(parent["potions"], signed=True)
+            model.load_state_dict(parent["weights"])
+            version = self.version + 1
+            continued = True
+        elif isinstance(self.accepted, MLPPrices) and self.accepted.model.residual:
             model = copy.deepcopy(self.accepted.model).requires_grad_(True)
+            parent_round = self.accepted.info.get("round")
             version = self.accepted.version + 1
             continued = True
         else:
@@ -282,11 +301,13 @@ class PriceVersions:
             ]
         )
         previous = self.directory / f"version-{self.version:04d}" / "runtime.pt"
-        if continued and previous.exists():
+        if parent is not None:
+            optimizer.load_state_dict(parent["optimizer"])
+        elif continued and (self.opportunity or previous.exists()):
             state = torch.load(previous, weights_only=True, map_location="cpu")
             if state["version"] != self.accepted.version:
                 raise ValueError("Potion runtime/version mismatch")
-            if len(state["optimizer"].get("param_groups", ())) == len(optimizer.param_groups):
+            if self.opportunity or len(state["optimizer"].get("param_groups", ())) == len(optimizer.param_groups):
                 optimizer.load_state_dict(state["optimizer"])
         counts = {p: sum(r["potion"] == p for r in taught) for p in model.potions}
         x, p, t, target = model.encode(taught, counts=counts)
@@ -349,6 +370,14 @@ class PriceVersions:
             held_seed_groups=sorted(held_groups),
             pairs=len(rows),
         )
+        if self.opportunity:
+            report["continued_from_round"] = parent_round
+            report["optimizer_steps"] = int(optimizer.state[model.layers[-1].bias].get("step", 0))
+            fit_path = self.directory / f"fit-state-{round_number:04d}.pt"
+            temp = fit_path.with_suffix(".tmp")
+            torch.save(dict(potions=list(model.potions), weights=model.state_dict(),
+                            optimizer=optimizer.state_dict()), temp)
+            temp.replace(fit_path)
         report_path = self.directory / f"fit-{round_number:04d}.json"
         if report["accepted"]:
             accepted.info = report

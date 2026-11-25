@@ -120,13 +120,13 @@ def _effect_tree_cached(encoded):
     return effect
 
 
-def entity_program(entity, *, shared_effects=operations.VERSION, compact=False):
+def entity_program(entity, *, shared_effects=operations.VERSION, compact=False, alpha=False):
     """The engine's program, or the public rule text where the engine has none."""
     from main.encoding import rules
 
     program = entity.get("semantic_program") or entity.get("program")
     if not program or program.get("op") == "OPAQUE_RULE":
-        text = rules.program(entity, shared_effects=shared_effects, compact=compact)
+        text = rules.program(entity, shared_effects=shared_effects, compact=compact, alpha=alpha)
         if text is not None:
             return text
     return effect_tree(program)

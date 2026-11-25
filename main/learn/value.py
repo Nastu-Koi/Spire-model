@@ -11,6 +11,7 @@ import torch
 from main.data.shards import RunShards
 from main.learn.loader import stream
 from main.learn.segments import RETURNS, read_waves
+from main.network import ema
 from main.network.model import PolicyNetwork
 from main.play.rollout import precision_context
 
@@ -53,6 +54,10 @@ class Values:
             config,
             device,
         )
+        self.asymmetric = model.config.asymmetric_value
+        self.format = "detached-value-v6"
+        if self.asymmetric:
+            self.format = "phase-win-value-v2" if model.config.outside_win_probability else "phase-private-value-v1"
         self.net = model.value_head
         self.head = getattr(model, "value_optimizer", None) or torch.optim.AdamW(
             self.net.parameters(), lr=RATE, weight_decay=0.01
@@ -60,7 +65,7 @@ class Values:
         self.steps = getattr(model, "value_steps", 0)
         if restore and self.path.is_file():
             saved = torch.load(self.path, map_location=device, weights_only=True)
-            if saved.get("format") != "detached-value-v6":
+            if saved.get("format") != self.format:
                 raise ValueError("Incompatible value state")
             self.net.load_state_dict(saved["head"])
             self.head.load_state_dict(saved["optimizer"])
@@ -71,7 +76,7 @@ class Values:
         stage = self.path.with_suffix(".tmp")
         torch.save(
             dict(
-                format="detached-value-v6",
+                format=self.format,
                 head=self.net.state_dict(),
                 optimizer=self.head.state_dict(),
                 steps=self.steps,
@@ -96,7 +101,7 @@ class Values:
                 part,
                 window_shards=8,
                 shuffle=False,
-                skip=fight_keys(shards).union(skip),
+                skip=set(skip) if self.asymmetric else fight_keys(shards).union(skip),
                 first_only=True,
             ):
                 for micro, prepared in logical:
@@ -104,23 +109,24 @@ class Values:
                         continue
                     with precision_context(self.model, self.config.precision):
                         values = (
-                            self.model.values(prepared.to(self.device))
+                            self.model.values(prepared.to(self.device), warmup=True)
                             .float()
                             .cpu()
                             .tolist()
                         )
                     for item, value in zip(micro, values, strict=True):
-                        if not item.fight:
+                        if self.asymmetric or not item.fight:
                             table[item.run_id, item.index] = value
         finally:
             self.model.train(training)
         return table
 
-    def fit(self, shards, vocabulary, returns, *, max_epochs=FIT_MAX_EPOCHS):
+    def fit(self, shards, vocabulary, returns, *, max_epochs=FIT_MAX_EPOCHS, phase=None):
         part = replace(self.config, logical_batch_size=FIT_BATCH)
         training = self.model.training
         self.model.eval()
         state_chunks, target_list, run_ids = [], [], []
+        private_rows, phases = [], []
         # Extract present-policy hidden states once; never cached across policy updates.
         try:
             with torch.no_grad():
@@ -130,13 +136,15 @@ class Values:
                     part,
                     window_shards=FIT_WINDOW,
                     shuffle=False,
-                    skip=fight_keys(shards),
+                    skip=() if self.asymmetric else fight_keys(shards),
                     first_only=True,
+                    combat=(phase == "combat") if phase is not None else None,
                 ):
                     for micro, prepared in logical:
                         if prepared is None:
                             continue
-                        keep = [i for i, item in enumerate(micro) if not item.fight]
+                        keep = [i for i, item in enumerate(micro) if (self.asymmetric or not item.fight)
+                                and (phase is None or bool(item.fight) == (phase == "combat"))]
                         if not keep:
                             continue
                         with precision_context(self.model, self.config.precision):
@@ -148,16 +156,34 @@ class Values:
                         state_chunks.append(states)
                         for i in keep:
                             item = micro[i]
-                            target_list.append(returns[item.run_id])
+                            if self.asymmetric:
+                                phases.append(item.fight)
+                                private = prepared.privileged
+                                private_rows.append(private[i][private[i, :, 0] != 0].detach().cpu() if private is not None
+                                                    else torch.empty((0, 4), dtype=torch.long))
+                            target_list.append(returns[item.run_id] if phase is None else returns[item.run_id, item.index])
                             run_ids.append(item.run_id)
         finally:
             self.model.train(training)
 
         count = len(target_list)
+        by_phase = {}
+        if self.asymmetric:
+            combat_count = sum(bool(fight) for fight in phases)
+            by_phase["decisions_by_phase"] = dict(combat=combat_count, outside=count - combat_count)
         if not count:
-            return dict(mse=0.0, steps=0, decisions=0, epochs=0)
+            return dict(mse=0.0, steps=0, decisions=0, epochs=0, **by_phase)
 
         all_states = torch.cat(state_chunks, dim=0)
+        phase_tensor = torch.tensor(phases, dtype=torch.bool, device=self.device)
+        def predict(indices):
+            states = all_states.index_select(0, indices)
+            if not self.asymmetric:
+                return self.net(states)
+            rows = indices.tolist()
+            z = torch.nn.utils.rnn.pad_sequence([private_rows[i] for i in rows], batch_first=True).to(states.device)
+            flags = phase_tensor.index_select(0, indices)
+            return self.model.value_from_state(states, flags, z if z.shape[1] else None)
         all_targets = torch.tensor(target_list, dtype=torch.float32, device=self.device)
         del state_chunks
 
@@ -201,12 +227,20 @@ class Values:
                 for start in range(0, len(order), FIT_BATCH):
                     batch_idx = order[start : start + FIT_BATCH]
                     self.head.zero_grad(set_to_none=True)
-                    predicted = self.net(all_states.index_select(0, batch_idx))
+                    predicted = predict(batch_idx)
                     target = all_targets.index_select(0, batch_idx)
                     loss = (predicted - target).square().mean()
                     loss.backward()
-                    torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+                    if phase is not None:
+                        # AdamW also updates parameters with zero gradients. In the combat
+                        # stage the shared private embedding and outside teacher must stay fixed.
+                        for name, parameter in self.net.named_parameters():
+                            if (phase == "combat" and not name.startswith("combat.")
+                                    or phase == "outside" and name.startswith("combat.")):
+                                parameter.grad = None
+                    torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0, error_if_nonfinite=True)
                     self.head.step()
+                    ema.update(self.model)
                     epoch_loss += loss.detach() * len(batch_idx)
                     steps += 1
                 epochs_run = epoch + 1
@@ -214,7 +248,7 @@ class Values:
                 if val_idx is not None:
                     self.net.eval()
                     with torch.no_grad():
-                        val_pred = self.net(all_states.index_select(0, val_idx))
+                        val_pred = predict(val_idx)
                         val_mse = float(
                             (val_pred - all_targets.index_select(0, val_idx))
                             .square()
@@ -227,6 +261,7 @@ class Values:
                         best_snapshot = (
                             copy.deepcopy(self.net.state_dict()),
                             copy.deepcopy(self.head.state_dict()),
+                            copy.deepcopy(getattr(self.model, "ema", None)),
                             steps,
                             last_train_mse,
                             epochs_run,
@@ -237,9 +272,11 @@ class Values:
             self.net.train(training)
 
         if best_snapshot is not None:
-            head_state, opt_state, steps, last_train_mse, epochs_run = best_snapshot
+            head_state, opt_state, shadow, steps, last_train_mse, epochs_run = best_snapshot
             self.net.load_state_dict(head_state)
             self.head.load_state_dict(opt_state)
+            if shadow is not None:
+                self.model.ema = shadow
 
         self.head.zero_grad(set_to_none=True)
         self.steps += steps
@@ -249,6 +286,7 @@ class Values:
             steps=steps,
             decisions=count,
             epochs=epochs_run,
+            **by_phase,
         )
         if best_snapshot is not None:
             report["val_mse"] = round(best_val, 5)
@@ -300,13 +338,13 @@ class Decisions:
     characters: np.ndarray
 
 
-def decisions(directories, wave):
+def decisions(directories, wave, *, combat=False):
     keys, rows, returns, characters = [], [], [], []
     for directory in directories:
         for segment in read_waves(directory, [wave])[wave]:
             outcome = RETURNS[segment.outcome]
             for decision in segment.decisions:
-                if decision.fight:
+                if bool(decision.fight) != combat:
                     continue
                 keys.append((segment.run_id, decision.index))
                 rows.append(decision.state)
@@ -359,6 +397,8 @@ def character_only(taught, held):
 
 
 def by_act(found, returns, rows):
+    if not len(rows):
+        return {}
     return {
         str(int(act)): round(
             explained(returns[rows[:, 0] == act], found[rows[:, 0] == act]), 4

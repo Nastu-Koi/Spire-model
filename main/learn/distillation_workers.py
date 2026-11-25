@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import orjson
 import torch
 
-from main.env.engine import CliEngine
+from main.env.engine import AlphaEngine
 from main.env.protocol import ProtocolError
 from main.learn.distillation import LabeledPolicy, StudentBatches
 from main.network.policy import Choice
@@ -32,7 +32,7 @@ class RemotePolicy(LabeledPolicy):
     def request(self, kind, frame, sample=True, temperature=1.0):
         episode = frame["routing"]["episode_id"]
         refs = [candidate["candidate_ref"] for candidate in frame["legal"]["candidates"]]
-        self.pipe.send((kind, (self.fight, sample, temperature, orjson.dumps(frame), episode, refs)))
+        self.pipe.send((kind, (self.fight, sample, temperature, orjson.dumps({k: v for k, v in frame.items() if k != "privileged"}), episode, refs)))
         ok, result = receive(self.pipe)
         if not ok:
             raise ProtocolError(result)
@@ -54,6 +54,8 @@ class RemotePolicy(LabeledPolicy):
 def rollout_lane(pipe, settings, digest, vocabulary_hash, backend):
     model = SimpleNamespace(eval=lambda: None, device=torch.device(backend["device"]),
                             config=SimpleNamespace(backend=backend["attention"], encoder_precision=backend.get("encoder_precision", "inherit")))
+    settings = dict(settings)
+    private_value = settings.pop("private_value", False)
     runner = RolloutRunner(model, SimpleNamespace(digest=vocabulary_hash), **settings)
     runner._digest = digest
     engine = None
@@ -64,7 +66,7 @@ def rollout_lane(pipe, settings, digest, vocabulary_hash, backend):
             run_id = f"{group}:run"
             if engine is None:
                 try:
-                    engine = CliEngine()
+                    engine = AlphaEngine(privileged=private_value)
                 except (OSError, ProtocolError) as exc:
                     run = dict(run_id=run_id, group=group, character=character, seed=seed,
                                iteration=runner.iteration, ascension=runner.ascension,
@@ -155,7 +157,7 @@ def stop_process(process):
         process.join()
 
 
-def collect(learner, teachers, jobs, number, digest, workers, on_run, *, greedy_teacher=False):
+def collect(learner, teachers, jobs, number, digest, workers, on_run, *, greedy_teacher=False, private_value=False):
     """Collect the unsampled jobs while the parent owns the durable shard writers."""
     jobs = iter(jobs)
     job_lock, write_lock = threading.Lock(), threading.Lock()
@@ -174,7 +176,7 @@ def collect(learner, teachers, jobs, number, digest, workers, on_run, *, greedy_
             on_run(run, run["behavior"] == "student")
 
     settings = dict(
-        precision="fp32", version=learner.policy_version,
+        private_value=private_value, value_boundaries=private_value, precision="fp32", version=learner.policy_version,
         ascension=learner.config.ascension, temperatures=learner.config.temperatures,
         iteration=number,
     )

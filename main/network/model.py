@@ -120,8 +120,9 @@ class ResidualMLP(nn.Module):
 
 
 class ValueHead(nn.Module):
-    def __init__(self, width):
+    def __init__(self, width, *, legacy=True):
         super().__init__()
+        self.legacy = legacy
         self.blocks = nn.Sequential(ResidualMLP(width), ResidualMLP(width))
         self.norm = nn.LayerNorm(width)
         self.output = nn.Linear(width, 1)
@@ -130,11 +131,9 @@ class ValueHead(nn.Module):
 
     def forward(self, state):
         with torch.autocast(device_type=state.device.type, enabled=False):
-            return (
-                self.output(self.norm(self.blocks(state.detach().float())))
-                .squeeze(-1)
-                .tanh()
-            )
+            x = state.detach() if self.legacy else state
+            score = self.output(self.norm(self.blocks(x.float()))).squeeze(-1)
+            return score.tanh() if self.legacy else score
 
 
 class SharedEncoder(nn.Module):
@@ -177,6 +176,21 @@ class SharedEncoder(nn.Module):
             self.route_queries = nn.Parameter(torch.randn(config.complex_summaries, d) / math.sqrt(d))
         else:
             self.rule_projection = nn.Linear(d, config.hidden_size, bias=False)
+        self._compile_enabled = False
+        self._compiled_fields = None
+        self._compiled_local_stack = None
+
+    def _local_stack(self, x, valid, bias):
+        for block in self.local_blocks:
+            x = block(x, valid, bias)
+        return x
+
+    def _call_fields(self, packed):
+        if self._compile_enabled and self.training and torch.is_grad_enabled() and packed.ids.is_cuda:
+            if self._compiled_fields is None:
+                self._compiled_fields = torch.compile(self.fields, dynamic=True)
+            return self._compiled_fields(packed)
+        return self.fields(packed)
 
     def fields(self, packed):
         identity = self.symbol(packed.ids) + self.field(packed.kinds)
@@ -227,8 +241,12 @@ class SharedEncoder(nn.Module):
         if self.single_stack and length == 1:
             return x, valid
         bias = relation_bias(self.program_relation, group.edges, valid)
-        for block in self.local_blocks:
-            x = block(x, valid, bias)
+        if self._compile_enabled and self.training and torch.is_grad_enabled() and x.is_cuda:
+            if self._compiled_local_stack is None:
+                self._compiled_local_stack = torch.compile(self._local_stack, dynamic=True)
+            x = self._compiled_local_stack(x, valid, bias)
+        else:
+            x = self._local_stack(x, valid, bias)
         return x, valid
 
     def _referenced(self, base, batch):
@@ -256,18 +274,37 @@ class SharedEncoder(nn.Module):
         The inference tables cache only static program values. Route reads
         use the current frame and are recomputed on every decision."""
         cached = isinstance(batch, TableBatch)
+        has_token_fields = (not cached) or bool(len(batch.new_token_rows))
+        if has_token_fields and batch.programs:
+            from main.encoding.batch import Fields
+            parts = [batch.tokens, *(group.fields for group in batch.programs)]
+            sizes = [batch.tokens.mask.shape[0], *(len(group.nodes) for group in batch.programs)]
+            all_vecs = self._call_fields(Fields.cat(parts)).split(sizes, dim=0)
+            token_vecs, program_field_vecs = all_vecs[0], all_vecs[1:]
+        else:
+            token_vecs = self._call_fields(batch.tokens) if has_token_fields else None
+            if batch.programs:
+                if len(batch.programs) == 1:
+                    program_field_vecs = (self._call_fields(batch.programs[0].fields),)
+                else:
+                    from main.encoding.batch import Fields
+                    all_fields = self._call_fields(Fields.cat([group.fields for group in batch.programs]))
+                    program_field_vecs = all_fields.split([len(group.nodes) for group in batch.programs], dim=0)
+            else:
+                program_field_vecs = ()
+
         if cached:
             if torch.is_grad_enabled():
                 raise ValueError("Encoder tables are inference-only")
             table = batch.tables
-            if len(batch.new_token_rows):
-                table.tokens.index_copy_(0, batch.new_token_rows, self.fields(batch.tokens))
+            if token_vecs is not None:
+                table.tokens.index_copy_(0, batch.new_token_rows, token_vecs)
             entity_table = table.tokens
             base = entity_table[batch.token_rows]
             vectors = table.program_vectors
             route_nodes = table.nodes
         else:
-            entity_table = self.fields(batch.tokens)
+            entity_table = token_vecs
             if batch.token_index is not None:
                 entity_table = entity_table[batch.token_index]
             base = entity_table
@@ -276,8 +313,8 @@ class SharedEncoder(nn.Module):
 
         slots, program_ids = batch.host_rules
         route_rows = np.flatnonzero(slots)
-        for group in batch.programs:
-            nodes, mask = self.program_nodes(group, self.fields(group.fields), entity_table)
+        for group, node_vecs in zip(batch.programs, program_field_vecs):
+            nodes, mask = self.program_nodes(group, node_vecs, entity_table)
             # Complete alternative moves carry their own probability. Ordinary rules
             # and unknown mixtures have zero total weight and use the masked mean.
             node_weights = group.fields.numbers[..., 7].amax(-1)
@@ -301,11 +338,12 @@ class SharedEncoder(nn.Module):
             for program, rows in rows_by_program.items():
                 memory, mask = route_nodes[program]
                 groups.setdefault((len(rows), len(memory)), []).append((rows, memory, mask))
+            from main.encoding.batch import on_device
             for group in groups.values():
                 rows, memories, masks = zip(*group)
-                host_indices = np.asarray(rows)
-                indices = torch.as_tensor(host_indices, device=base.device)
-                slots_in_group = torch.as_tensor(slots[host_indices] - 1, device=base.device)
+                host_indices = np.asarray(rows, dtype=np.int64)
+                indices = on_device(host_indices, base.device)
+                slots_in_group = on_device(np.asarray(slots[host_indices] - 1, dtype=np.int64), base.device)
                 q = self.route_queries[slots_in_group] + inputs[indices]
                 memory = torch.stack(memories)
                 logits = torch.bmm(q, memory.transpose(1, 2)) / math.sqrt(base.shape[-1])
@@ -426,7 +464,7 @@ class DecisionOutput:
 class SamplingGraphs:
     """Replay the complete v7 global stack for recurring, bounded inference shapes."""
 
-    MAX_ROWS = 16
+    MAX_ROWS = 128
 
     def __init__(self):
         self.entries = {}
@@ -439,17 +477,17 @@ class SamplingGraphs:
                 torch.get_autocast_dtype("cuda"))
 
     def shape(self, tensor, rows, length):
-        if rows > self.MAX_ROWS or length > 192:
+        if rows > self.MAX_ROWS or length > 256:
             return None
         batch = 1 << (rows - 1).bit_length()
-        width = (length + 15) // 16 * 16
-        if batch * width * width > 131072:
+        width = (length + 31) // 32 * 32
+        if batch * width * width > 4_194_304:
             return None
         shape = batch, width
         key = self.key(tensor, shape)
         if key not in self.entries:
             self.seen[key] = self.seen.get(key, 0) + 1
-            if self.seen[key] < 3 or len(self.entries) >= 12:
+            if self.seen[key] < 2 or len(self.entries) >= 32:
                 return None
         return shape
 
@@ -523,10 +561,15 @@ class PolicyNetwork(nn.Module):
             self.outside_key = None
             self.outside_query_norm = None
             self.outside_key_norm = None
-        self.value_head = ValueHead(d)
+        from main.network.critic import PhaseCritic
+        self.value_head = (PhaseCritic(d, lambda n: ValueHead(n, legacy=False),
+                                      outside_win_probability=config.outside_win_probability)
+                           if config.asymmetric_value else ValueHead(d))
         self.encoder_calls = 0
         self.decoder_calls = 0
         self._graphs = None
+        self._compile_enabled = False
+        self._compiled_global_layers = None
 
     def enable_phase_heads(self):
         """Hot-clone separate outside query/key heads from the shared action head with 0 drift."""
@@ -544,6 +587,9 @@ class PolicyNetwork(nn.Module):
             self.outside_key.weight.copy_(self.key.weight)
             self.outside_query_norm.weight.copy_(self.query_norm.weight)
             self.outside_key_norm.weight.copy_(self.key_norm.weight)
+        if hasattr(self, "ema"):
+            from main.network import ema
+            ema.reset(self)
         self._graphs = None
         return self
 
@@ -559,7 +605,21 @@ class PolicyNetwork(nn.Module):
     def _apply(self, fn, recurse=True):
         # A captured graph retains pointers to parameters on its original device.
         self._graphs = None
+        self._compiled_global_layers = None
+        if hasattr(self, "encoder"):
+            self.encoder._compiled_fields = None
+            self.encoder._compiled_local_stack = None
         return super()._apply(fn, recurse=recurse)
+
+    def enable_compile(self, enabled=True):
+        """Lazily torch.compile hot CUDA stacks without altering state_dict keys."""
+        self._compile_enabled = bool(enabled)
+        self.encoder._compile_enabled = bool(enabled)
+        if not enabled:
+            self._compiled_global_layers = None
+            self.encoder._compiled_fields = None
+            self.encoder._compiled_local_stack = None
+        return self
 
     def graphed(self, enabled=True):
         if enabled and self.encoder.single_stack:
@@ -620,6 +680,10 @@ class PolicyNetwork(nn.Module):
             biases = relation_biases(self.relation, batch.relations, valid, sdpa_dtype=sdpa_dtype)
             if graph_shape:
                 out = self._graphs.run(self._global_layers, h, valid, biases)[:actual_rows, :actual_pad]
+            elif self._compile_enabled and self.training and torch.is_grad_enabled() and h.is_cuda:
+                if self._compiled_global_layers is None:
+                    self._compiled_global_layers = torch.compile(self._global_layers, dynamic=True)
+                out = self._compiled_global_layers(h, valid, biases)
             else:
                 out = self._global_layers(h, valid, biases)
             laps("network_layers")
@@ -723,11 +787,19 @@ class PolicyNetwork(nn.Module):
             return checkpoint(block, h, valid, bias, use_reentrant=False)
         return block(h, valid, bias)
 
-    def values(self, prepared):
-        # Only the value head belongs to this backward graph.
-        with torch.no_grad():
-            states = self.hidden(prepared.batch)[prepared.first, 0].detach()
-        return self.value_head(states)
+    def value_from_state(self, state, in_combat, private=None):
+        if self.config.asymmetric_value:
+            return self.value_head(state, in_combat, private)
+        return self.value_head(state)
+
+    def values(self, prepared, *, warmup=False):
+        if warmup or not self.config.asymmetric_value:
+            with torch.no_grad():
+                states = self.hidden(prepared.batch)[prepared.first, 0]
+        else:
+            states = self.hidden(prepared.batch)[prepared.first, 0]
+        phases = prepared.batch.in_combat[prepared.first]
+        return self.value_from_state(states, phases, prepared.privileged)
 
     def encode(self, observations, vocabulary, *, pad_to=None):
         if not observations:
@@ -829,7 +901,7 @@ class PolicyNetwork(nn.Module):
             for index, encoded in enumerate(encoded_list)
         ]
 
-    def _replay_scores(self, prepared):
+    def _replay_scores(self, prepared, *, with_values=False):
         batch = prepared.batch
         hidden = self.hidden(batch)
         self.decoder_calls += len(batch.lengths)
@@ -837,7 +909,10 @@ class PolicyNetwork(nn.Module):
         in_combat = getattr(batch, "in_combat", None)
         phase_mode = getattr(batch, "phase_mode", None)
         keys = self._keys(self._actions(hidden, batch), in_combat, phase_mode)
-        return self._score(self._query(state, in_combat, phase_mode), keys, prepared.masks)
+        logits = self._score(self._query(state, in_combat, phase_mode), keys, prepared.masks)
+        if with_values:
+            return logits, self.value_from_state(state[prepared.first], in_combat[prepared.first], prepared.privileged)
+        return logits
 
     @staticmethod
     def _tempered(logits, prepared, temperatures):
@@ -855,7 +930,7 @@ class PolicyNetwork(nn.Module):
         return self._tempered(self._replay_scores(prepared), prepared, temperatures)
 
     def replay(
-        self, prepared, *, with_accuracy=False, temperatures=None, reference=None
+        self, prepared, *, with_accuracy=False, temperatures=None, reference=None, with_values=False
     ):
         """Differentiable macro-action statistics of a prepared replay batch.
 
@@ -870,7 +945,11 @@ class PolicyNetwork(nn.Module):
         `decision_log_probs` of the same batch, at the same temperatures) the summed
         KL(this ‖ reference) of every macro-action's decisions comes last.
         """
-        logits = self._replay_scores(prepared)
+        scores = self._replay_scores(prepared, with_values=with_values)
+        if with_values:
+            logits, values = scores
+        else:
+            logits = scores
         log_probs = logits.log_softmax(-1)
         drawn = (
             log_probs
@@ -899,9 +978,11 @@ class PolicyNetwork(nn.Module):
                 drawn.exp() * (drawn - reference).masked_fill(~prepared.masks, 0)
             ).sum(-1)
             result.append(kl.new_zeros(macros).index_add(0, prepared.owners, kl))
+        if with_values:
+            result.append(values)
         return tuple(result)
 
-    def choose(self, decisions, *, sample=True, temperature=1.0, distributions=False, value_rows=None):
+    def choose(self, decisions, *, sample=True, temperature=1.0, distributions=False, value_rows=None, value_private=None):
         """One action for every decision of a packed batch, in a single pass.
 
         Returns the chosen slot, its log-probability and its log-probability at
@@ -920,24 +1001,30 @@ class PolicyNetwork(nn.Module):
         phase_mode = getattr(batch, "phase_mode", None)
         keys = self._keys(self._actions(hidden, batch), in_combat, phase_mode)
         scores = self._score(self._query(state, in_combat, phase_mode), keys, decisions.masks)
-        temperature = torch.as_tensor(
-            temperature, dtype=scores.dtype, device=scores.device
-        )
-        log_probs = (scores / temperature.view(-1, 1)).log_softmax(-1)
+        unit_temperature = isinstance(temperature, (int, float)) and temperature == 1.0
+        if unit_temperature:
+            base_log_probs = log_probs = scores.log_softmax(-1)
+        else:
+            temperature = torch.as_tensor(
+                temperature, dtype=scores.dtype, device=scores.device
+            )
+            log_probs = (scores / temperature.view(-1, 1)).log_softmax(-1)
+            base_log_probs = scores.log_softmax(-1)
         if sample:
             slots = torch.multinomial(log_probs.exp(), 1).squeeze(1)
         else:
             slots = log_probs.argmax(-1)
         at = slots.unsqueeze(1)
+        chosen_lp = log_probs.gather(1, at).squeeze(1)
         chosen = (
             slots,
-            log_probs.gather(1, at).squeeze(1),
-            scores.log_softmax(-1).gather(1, at).squeeze(1),
+            chosen_lp,
+            chosen_lp if unit_temperature else base_log_probs.gather(1, at).squeeze(1),
         )
         if distributions:
             chosen += (log_probs,)
         if value_rows is not None:
-            chosen += (self.value_head(state.index_select(0, value_rows)),)
+            chosen += (self.value_from_state(state.index_select(0, value_rows), batch.in_combat.index_select(0, value_rows), value_private),)
         laps("network_heads")
         return chosen
 

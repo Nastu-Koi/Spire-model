@@ -1,0 +1,41 @@
+--- a/engine/Sts2Headless/Engine/Obs/Characters/Fool.cs
++++ b/engine/Sts2Headless/Engine/Obs/Characters/Fool.cs
+@@ -35,7 +35,7 @@
+             _f[1] = arrows.Count;
+             _f[2] = arrows.Count(a => a.Status == ArrowStatus.Retrieved);
+             _f[3] = arrows.Count(a => a.Status == ArrowStatus.Away);
+-            _f[4] = arrows.Count(a => a.Status == ArrowStatus.Destroyed);
++            _f[4] = 0; // No destroyed arrow slots in v0.114.
+             foreach (var e in CombatManager.Instance.History.Entries)
+             {
+                 switch (e)
+@@ -52,7 +52,9 @@
+             _f[8] = PlayedCho(me) ? 1 : 0;
+             _f[9] = PlayedKi(me) ? 1 : 0;
+             _f[10] = MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodiesThisTurn(me);
+-            _f[11] = MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodyCardsPlayedThisTurn(me);
++            _f[11] = CombatManager.Instance.History.CardPlaysStarted.Count(e => e.HappenedThisTurn(cs)
++                && e.CardPlay.Player == me && (e.CardPlay.Card.Tags.Contains(CardTag.Wah)
++                || e.CardPlay.Card.Tags.Contains(CardTag.Cho) || e.CardPlay.Card.Tags.Contains(CardTag.Ki)));
+             Emit(null, TokenKind.CombatStat, 0, Zone.Ally, playerTok, 0);
+         }
+         catch { }
+--- a/engine/Sts2Headless/Engine/Obs/Gains26.cs
++++ b/engine/Sts2Headless/Engine/Obs/Gains26.cs
+@@ -88,7 +88,7 @@
+     static float CardBlockTotal(CardModel c, float pb, int plays) =>
+         plays <= 1 ? pb * plays * BlockGains(c) : BlockGains(c) * (pb + (plays - 1) * PbNoStretch(c, pb));
+ 
+-    static bool IsFreePower(AbstractModel l) => l is FreeCardPower or FreeAttackPower or FreeSkillPower or FreePowerPower;
++    static bool IsFreePower(AbstractModel l) => l is FreeAttackPower or FreeSkillPower or FreePowerPower;
+ 
+     /// <summary>不算“免费出牌”时这张牌的费用（照 CardEnergyCost.GetWithModifiers：Local 之后过 TryModifyEnergyCostInCombat、再过 Late，Late 跳过 Free*Power）。X 费为 −1。</summary>
+     static int CostNoFree(CardModel c)
+@@ -113,7 +113,6 @@
+         foreach (var pw in me.Creature.Powers)
+             n += pw switch
+             {
+-                FreeCardPower => pw.Amount,
+                 FreeAttackPower when c.Type == CardType.Attack => pw.Amount,
+                 FreeSkillPower when c.Type == CardType.Skill => pw.Amount,
+                 FreePowerPower when c.Type == CardType.Power => pw.Amount,

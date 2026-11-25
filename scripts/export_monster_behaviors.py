@@ -5,10 +5,10 @@ symbolic rules; their truth values and the live AI state are never exported.
 Usage: python scripts/export_monster_behaviors.py DECOMPILED_ROOT GAME_DLL OUTPUT
 """
 
+import argparse
 import hashlib
 import json
 import re
-import sys
 from pathlib import Path
 
 
@@ -180,7 +180,13 @@ def extract(source):
 
 
 def main():
-    root, dll, out = map(Path, sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("assembly", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--base", type=Path, help="Emit a version delta against this full catalog")
+    args = parser.parse_args()
+    root, dll, out = args.source, args.assembly, args.output
     monsters = {}
     sources = {
         p.stem: p.read_text()
@@ -205,6 +211,13 @@ def main():
         game_sha256=hashlib.sha256(dll.read_bytes()).hexdigest(),
         monsters=monsters,
     )
+    if args.base:
+        base = json.loads(args.base.read_bytes())
+        if base["format"] != "monster-behavior-rules-v1":
+            raise ValueError("A delta requires a full base catalog")
+        result = dict(format="monster-behavior-delta-v1", base=base["game_sha256"], game_sha256=result["game_sha256"],
+                      removed=sorted(base["monsters"].keys() - monsters.keys()),
+                      monsters={k:v for k,v in monsters.items() if v != base["monsters"].get(k)})
     out.write_text(json.dumps(result, indent=2) + "\n")
     print(
         json.dumps(

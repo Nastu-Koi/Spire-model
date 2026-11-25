@@ -131,7 +131,7 @@ def test_default_rollout_is_a0_and_old_rewards_are_not_sampled_data():
 
 
 def test_checkpoint_keeps_explicit_difficulty_and_rejects_implicit_migration(tmp_path):
-    assert TrainConfig().ascension == 9
+    assert TrainConfig().ascension == 10
     assert parser().parse_args(["evaluate", "--checkpoint", "c", "--seeds", "s", "--output", "o"]).ascension is None
     model, vocabulary = tiny_policy()
     path = tmp_path / "old"
@@ -178,3 +178,32 @@ def test_a_rollout_pays_its_outcome_once_at_its_end():
         outcomes.add(outcome)
     assert outcomes == {1.0, -1.0}
 
+
+
+@pytest.mark.parametrize("won", [True, False])
+def test_a10_only_pays_the_terminal_result_after_three_boss_milestones(won):
+    from main.env.rewards import GAE_REWARD_VERSION
+
+    ledger = MilestoneLedger(version=GAE_REWARD_VERSION)
+    first = dict(encounter(3), encounter_id="first-boss", final_in_act=False)
+    assert ledger.apply([encounter(1), encounter(1), encounter(2), first, first]) == 0
+    assert ledger.bosses == {1, 2}
+    restored = MilestoneLedger.restore(json.loads(json.dumps(ledger.state_dict())))
+    assert restored.apply([dict(first, encounter_id="other-notification")]) == 0
+    assert restored.apply([WIN, encounter(3), WIN] if won else [LOSS, LOSS]) == (1 if won else -1)
+    assert restored.finish(won) == 0
+    assert restored.components == {"victory": float(won), "defeat": float(won) - 1}
+    for stale in ("a10-two-chain-v1", "a10-two-chain-v2"):
+        with pytest.raises(ProtocolError, match="Reward version mismatch"):
+            MilestoneLedger.restore(dict(ledger.state_dict(), version=stale))
+
+
+@pytest.mark.parametrize("kind", ["normal", "elite", "boss"])
+@pytest.mark.parametrize("won", [True, False])
+def test_practice_rewards_the_result_independently_of_potions_spent(kind, won):
+    from main.env.rewards import practice_reward
+
+    fight = dict(kind=kind, act=1, entry_hp=35, entry_max_hp=70, exit_hp=19 if won else 0,
+                 enemy_peak=80, enemy_hp=10, potions_used=[])
+    score = practice_reward([fight], won)
+    assert practice_reward([dict(fight, potions_used=["POTION.BLOCK_POTION", "POTION.FIRE_POTION"])], won) == score

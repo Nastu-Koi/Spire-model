@@ -17,7 +17,8 @@ from main.encoding import mechanisms, operations
 from main.encoding.fields import fields_of
 from main.encoding.programs import Effect
 
-LOCALIZATION = Path(__file__).resolve().parents[2] / "sts2-cli" / "localization_eng"
+ROOT = Path(__file__).resolve().parents[2]
+LOCALIZATION = ROOT.parent / "Spire-teacher-frozen" / "sts2-cli" / "localization_eng"
 # Longest descriptions are far shorter; the limit only bounds a malformed entry.
 TOKEN_LIMIT = 128
 
@@ -49,17 +50,20 @@ VARIABLE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)")
 
 
 @lru_cache(maxsize=None)
-def _tables():
-    if not LOCALIZATION.is_dir():
-        raise FileNotFoundError(f"Rule text needs the localization tables in {LOCALIZATION}")
-    return {name: json.loads((LOCALIZATION / f"{name}.json").read_text()) for name in TABLES}
+def _tables(alpha=False):
+    from main.encoding.behavior import V113_GAME
+    build = "alpha-game-v113" if alpha == V113_GAME else "alpha-game"
+    directory = ROOT / "build" / build / "res/localization/eng" if alpha else LOCALIZATION
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Rule text needs the localization tables in {directory}")
+    return {name: json.loads((directory / f"{name}.json").read_text()) for name in TABLES}
 
 
 @lru_cache(maxsize=None)
-def digest():
+def digest(alpha=False):
     """Identity of the rule text a checkpoint was trained with."""
     return hashlib.sha256(
-        json.dumps(_tables(), sort_keys=True, ensure_ascii=False).encode()
+        json.dumps(_tables(alpha), sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
 
 
@@ -70,21 +74,21 @@ def reward_alternatives():
 
 
 @lru_cache(maxsize=None)
-def canonical_content_id(content_id):
+def canonical_content_id(content_id, alpha=False):
     """Dynamic relic event options use the relic's title key, not a new content."""
     if content_id.endswith(".title"):
         entry = content_id[:-6]
-        matches = [name for name, table in _tables().items() if content_id in table]
-        if matches == ["relics"] and f"{entry}.description" in _tables()["relics"]:
+        matches = [name for name, table in _tables(alpha).items() if content_id in table]
+        if matches == ["relics"] and f"{entry}.description" in _tables(alpha)["relics"]:
             return "RELIC." + entry
     return content_id
 
 
 @lru_cache(maxsize=None)
-def template(content_id):
+def template(content_id, alpha=False):
     """Description template of a content id, or None when the game states none."""
-    tables = _tables()
-    content_id = canonical_content_id(content_id)
+    tables = _tables(alpha)
+    content_id = canonical_content_id(content_id, alpha)
     category, _, entry = content_id.partition(".")
     if category in CATEGORIES:
         table, keys = CATEGORIES[category]
@@ -102,9 +106,9 @@ def template(content_id):
 
 
 @lru_cache(maxsize=None)
-def variables(content_id):
+def variables(content_id, alpha=False):
     """Names of the values a description displays; these are public with it."""
-    text = template(content_id) if isinstance(content_id, str) else None
+    text = template(content_id, alpha) if isinstance(content_id, str) else None
     return frozenset(VARIABLE.findall(text)) if text else frozenset()
 
 
@@ -141,12 +145,12 @@ def _words(text):
 
 
 @lru_cache(maxsize=1)
-def _event_item_titles():
+def _event_item_titles(alpha=False):
     """Exact displayed titles, excluding names shared by different objects."""
     names = {}
     for category in ("CARD", "POTION", "RELIC", "ENCHANTMENT"):
         table, _ = CATEGORIES[category]
-        for key, title in _tables()[table].items():
+        for key, title in _tables(alpha)[table].items():
             if key.endswith(".title") and key.count(".") == 1:
                 words = tuple(_words(title))
                 content_id = category + "." + key[:-6]
@@ -254,10 +258,10 @@ def _values(entity):
     return values
 
 
-def program(entity, *, shared_effects=operations.VERSION, compact=False):
+def program(entity, *, shared_effects=operations.VERSION, compact=False, alpha=False):
     """The rule text of an entity as a program, or None when it has none."""
     content = entity.get("page_key") or entity.get("content_id")
-    if not isinstance(content, str) or template(content) is None:
+    if not isinstance(content, str) or template(content, alpha) is None:
         return None
     if shared_effects >= 3:
         if not mechanisms.visible_id(entity):
@@ -269,7 +273,7 @@ def program(entity, *, shared_effects=operations.VERSION, compact=False):
     for key in ("enchantment", "affliction"):
         if shared_effects >= 3 and not mechanisms.visible_id(entity, key):
             continue
-        if isinstance(entity.get(key), str) and template(entity[key]) is not None:
+        if isinstance(entity.get(key), str) and template(entity[key], alpha) is not None:
             # An enchantment displays one amount, under whichever name its text uses.
             amount = entity.get(key + "_amount")
             if shared_effects >= 3:
@@ -277,13 +281,13 @@ def program(entity, *, shared_effects=operations.VERSION, compact=False):
                        for mask in ("known_masks", "applicable_masks")):
                     amount = None
                 amount = _shown(amount)
-            parts.append((entity[key], {name.lower(): amount for name in variables(entity[key])}))
+            parts.append((entity[key], {name.lower(): amount for name in variables(entity[key], alpha)}))
     key = tuple((content, tuple(sorted(values.items()))) for content, values in parts)
     try:
-        return _program(key, shared_effects, compact)
+        return _program(key, shared_effects, compact, alpha)
     except TypeError:
         # A value that cannot be hashed is rendered without the cache.
-        return _program.__wrapped__(key, shared_effects, compact)
+        return _program.__wrapped__(key, shared_effects, compact, alpha)
 
 
 def forget():
@@ -292,14 +296,14 @@ def forget():
 
 
 @lru_cache(maxsize=16384)
-def _program(parts, shared_effects, compact=False):
+def _program(parts, shared_effects, compact=False, alpha=False):
     tokens = []
     descriptions = []
     for content, values in parts:
-        text = template(content)
+        text = template(content, alpha)
         if compact and content.startswith("ENCHANTMENT."):
             # The full tooltip includes first-use conditions omitted from card text.
-            text = _tables()["enchantments"].get(content.split(".", 1)[1] + ".description", text)
+            text = _tables(alpha)["enchantments"].get(content.split(".", 1)[1] + ".description", text)
         rendered = _render(text, dict(values))[:TOKEN_LIMIT - len(tokens)]
         if shared_effects:
             descriptions.append((content, 1 + len(tokens), rendered))
@@ -344,7 +348,7 @@ def _program(parts, shared_effects, compact=False):
         accepted = mechanisms.catalog()["models"].get(content, ()) if shared_effects >= 3 else ()
         operations.annotate(effect, rendered, offset, shared_effects, accepted)
         if compact and ".options." in content:
-            operations.event_steps(effect, rendered, offset, content, _event_item_titles())
+            operations.event_steps(effect, rendered, offset, content, _event_item_titles(alpha))
         if compact and content == "BATTLEWORN_DUMMY.pages.INITIAL":
             for i in range(1, len(rendered)):
                 if rendered[i] == ("word", "turns") and rendered[i - 1][0] == "number":
@@ -371,8 +375,8 @@ def _program(parts, shared_effects, compact=False):
     return effect
 
 
-def _templates():
-    for name, table in _tables().items():
+def _templates(alpha=False):
+    for name, table in _tables(alpha).items():
         for key, text in table.items():
             if name in ("events", "ancients"):
                 used = ".options." in key and key.endswith(".description")
@@ -385,15 +389,15 @@ def _templates():
 
 
 @lru_cache(maxsize=None)
-def displayed():
+def displayed(alpha=False):
     """Every variable name any rule text displays."""
-    return frozenset(name for text in _templates() for name in VARIABLE.findall(text))
+    return frozenset(name for text in _templates(alpha) for name in VARIABLE.findall(text))
 
 
-def symbols():
+def symbols(alpha=False):
     """Every word and variable any rule text can produce, whatever its values."""
-    result = {"variable=" + name for name in displayed()}
-    for text in _templates():
+    result = {"variable=" + name for name in displayed(alpha)}
+    for text in _templates(alpha):
         for kind, word in _words(re.sub(r"[{}|()?<>=]", " ", text)):
             if kind == "word":
                 result.add("word=" + word)

@@ -25,7 +25,7 @@ from main.env.protocol import (
     validate_frame,
 )
 from main.encoding.frames import clean_frame
-from main.env.rewards import MilestoneLedger
+from main.env.rewards import GAE_REWARD_VERSION, REWARD_VERSION, MilestoneLedger
 from main.env.public_history import require_history_version
 from main.env.saves import FightTracker, continue_save
 from main.play.fights import FightLog
@@ -72,7 +72,7 @@ def stand(frame):
     """Where a frame stands: (act, floor, floors of the act). The map counts its rows
     from zero and the player's floor from one, so an act is one floor longer than its
     last row. Each is None where the frame does not say."""
-    entities = frame["public"]["entities"]
+    entities = frame["public"].get("entities", ())
     hero = next((e for e in entities if e.get("entity_type") == "player"), {})
     act, floor = hero.get("act"), hero.get("floor")
     if type(act) is not int or type(floor) is not int:
@@ -209,6 +209,8 @@ class RolloutRunner:
         temperatures=None,
         greedy_fights=False,
         record_outside_values=False,
+        two_chain=False,
+        value_boundaries=False,
         iteration=None,
     ):
         if max_steps < 1 or max_fight_steps < 1 or timeout <= 0:
@@ -257,6 +259,8 @@ class RolloutRunner:
         # their temperature. The fights are then the policy's fixed play; an outside
         # round keeps no frames of its fights (`iterate.sample_runs`), so that no update
         # of the outside round learns from them.
+        self.two_chain = two_chain
+        self.value_boundaries = two_chain or value_boundaries
         self.greedy_fights = greedy_fights
         self.record_outside_values = record_outside_values
         # The sampling iteration the runs belong to.
@@ -301,6 +305,7 @@ class RolloutRunner:
         resume=None,
         until_act=None,
         until_fight_end=False,
+        fresh_seed=None,
         run_id=None,
         group=None,
         ascension=None,
@@ -315,7 +320,7 @@ class RolloutRunner:
         from that save instead of starting: at the map (`engine.resume`) or at the
         fight it was written before (`engine.resume_fight`); `character` and `seed`
         are the saved run's. With `until_act` the run stops at the first decision of
-        that act; the decision is not part of this segment. The engine's continue save
+        that act (the first map for a two-chain rollout). This decision belongs to the next segment. The engine's continue save
         there is returned as `save`, `{"at": "act", "save": …}`, and the segment's
         `outcome` is `reached`; a run that ended first has `outcome` `win` or `loss`.
         `run_id` and `group` name the segment and the group of segments it belongs to. `ascension` is the run's
@@ -353,6 +358,7 @@ class RolloutRunner:
         ascension = self.ascension if ascension is None else ascension
         if type(ascension) is not int or not 0 <= ascension <= 10:
             raise ValueError("Ascension must be an integer from 0 to 10")
+        ledger = MilestoneLedger(version=GAE_REWARD_VERSION if self.two_chain or self.value_boundaries else REWARD_VERSION)
         trace = {
             "schema": SCHEMA,
             "character": character,
@@ -371,11 +377,13 @@ class RolloutRunner:
             "macros": [],
             "automatic_steps": 0,
             "initial_reward": 0.0,
-            "reward_version": MilestoneLedger().version,
+            "reward_version": ledger.version,
             "control_version": CONTROL_VERSION,
             "reward_claim_rule": None,
             "environment_actions": [],
         }
+        if run_id is not None:
+            trace["run_id"] = run_id
         if group is not None:
             trace["group"] = group
         if sample and self.greedy_fights:
@@ -386,7 +394,6 @@ class RolloutRunner:
             if until_fight_end:
                 trace["segment"]["until_fight_end"] = True
             trace["outcome"] = None
-        ledger = MilestoneLedger()
         policy = _policy or SessionPolicy(
             self.model, self.vocabulary, version=self.version
         )
@@ -406,15 +413,18 @@ class RolloutRunner:
             return policy.choose(frame, sample=sample, temperature=temperature)
 
         pending_steps, current_segment, active_macro = [], None, None
+        map_points = []
         waiting_since = None
         fights, stands = FightTracker(), []
         # A segment played to its fight's end keeps the fight's record, not its entry save again.
         log = (
-            FightLog(saves=entry_saves and not until_fight_end)
+            FightLog(saves=entry_saves and not until_fight_end, entry_frames=self.two_chain and not until_fight_end,
+                     resources=self.two_chain)
             if fight_entries or until_fight_end
             else None
         )
         started = None  # with `until_fight_end`, the fight the segment plays
+        boundaries = None
         sink = Path(journal).open("w") if journal else nullcontext()
         self.model.eval()
         try:
@@ -429,10 +439,15 @@ class RolloutRunner:
                     else precision_context(self.model, self.precision)
                 ),
             ):
+                if self.value_boundaries:
+                    from main.env.value_boundaries import ValueBoundaries, VALUE_TARGET_VERSION
+                    boundaries = ValueBoundaries(engine)
+                    trace["value_target_version"] = VALUE_TARGET_VERSION
+                    trace["value_boundaries"] = boundaries.records
                 frame = (
                     engine.reset(character, seed, ascension)
                     if resume is None
-                    else _resumed(engine, resume)
+                    else _resumed(engine, resume, fresh_seed)
                 )
                 require_history_version(
                     frame.get("contract", {}).get("public_history_version")
@@ -476,6 +491,8 @@ class RolloutRunner:
                     fights.events(frame.get("events", []))
                     if boundary == "terminal":
                         fights.finish(victory)
+                        if boundaries:
+                            boundaries.finish(died=not victory)
                         if log is not None:
                             log.ended(frame, victory)
                         trace.update(status="complete", victory=victory)
@@ -508,6 +525,8 @@ class RolloutRunner:
                         else:
                             trace["initial_reward"] += defeat
                         fights.finish(False)
+                        if boundaries:
+                            boundaries.finish(died=True)
                         if log is not None:
                             log.ended(frame, False)
                         trace.update(status="complete", victory=False, fight_cut=True)
@@ -516,14 +535,23 @@ class RolloutRunner:
                         break
                     with timed("cleaning"):
                         frame = clean_frame(frame)
+                    if self.two_chain:
+                        frame["episode_mode"] = "practice" if until_fight_end else "run"
+                    if boundaries and fights.won:
+                        boundaries.finish(died=False)
                     act, floor, length = stand(frame)
-                    if until_act is not None and act is not None and act >= until_act:
+                    if (until_act is not None and act is not None and act >= until_act
+                            and (not self.two_chain or frame["public"]["phase"] == "map")):
                         from main.play.fights import state as public_inventory
 
                         # The first decision of the act the segment stops at belongs to
                         # the next segment; the save there is where it goes on from.
                         trace["cut_state"] = public_inventory(frame)
                         trace["save"] = dict(at="act", save=continue_save(engine))
+                        if self.two_chain:
+                            if not frame.get("privileged"):
+                                raise ProtocolError("A PPO segment must end at a privileged map frame")
+                            trace["bootstrap_frame"] = frame
                         if log is not None:
                             log.passed(frame, None)
                         trace.update(
@@ -550,6 +578,8 @@ class RolloutRunner:
                         )
                     if log is not None:
                         log.passed(frame, fight)
+                    if boundaries and entry is not None:
+                        boundaries.arrive(entry)
                     if until_fight_end:
                         if started is None:
                             if entry is None:
@@ -557,7 +587,11 @@ class RolloutRunner:
                                     "A segment resumed at a fight began off its first decision"
                                 )
                             started = fight
-                        elif fight != started:
+                        elif fight != started and not (
+                            self.two_chain and resume["fight"].get("kind") == "boss"
+                            and resume["fight"].get("act") == 3 and not resume["fight"].get("second_boss")
+                            and ascension == 10
+                        ):
                             # The first decision after the fight, or another fight's first:
                             # its record took the HP after the fight here (`log.passed`).
                             trace.update(
@@ -567,6 +601,9 @@ class RolloutRunner:
                     if log is not None:
                         log.entered(engine, frame, fight, entry, floor)
                     stands.append((act, floor, length))
+                    if self.two_chain and not until_fight_end and fight_entries and frame["public"]["phase"] == "map":
+                        from main.play.fights import pack_save
+                        map_points.append(pack_save(dict(at="act", save=continue_save(engine))))
                     automatic = environment_action(frame)
                     if automatic is not None:
                         policy.reset()
@@ -584,8 +621,8 @@ class RolloutRunner:
                     key = segment_key(frame)
                     if key != current_segment:
                         current_segment, pending_steps, active_macro = key, [], None
-                    with_value = (self.record_outside_values and sample and fight is None
-                                  and branching and active_macro is None)
+                    with_value = (branching and active_macro is None and
+                                  (self.two_chain or self.record_outside_values and sample and fight is None))
                     choice = choose(frame, fight, sample=sample, with_value=with_value)
                     if log is not None:
                         log.chose(frame, fight, choice.candidate_ref)
@@ -618,6 +655,8 @@ class RolloutRunner:
                                 "reward": 0.0,
                                 "steps": pending_steps,
                             }
+                            if self.two_chain:
+                                active_macro["act"] = act
                             if with_value:
                                 active_macro["sampled_value"] = choice.sampled_value
                             trace["macros"].append(active_macro)
@@ -634,12 +673,21 @@ class RolloutRunner:
         except (ProtocolError, TimeoutError, OSError, ValueError) as exc:
             trace["status"] = "unresolved" if isinstance(exc, TimeoutError) else "error"
             trace["error"] = str(exc)
+        if map_points:
+            trace["map_points"] = map_points
         trace["ledger"] = ledger.state_dict()
         reached, lengths = climbed(stands)
         trace["climb"] = {"reached": reached, "lengths": lengths}
         trace["fights"] = fights.tally()
+        trace["policy_macros"] = len(trace["macros"])
+        if ascension == 10:
+            trace["third_act_boss_results"] = [fights.results[i] for i in fights.third_act_bosses]
         if log is not None:
             trace["fight_records"] = log.records(trace)
+            if self.two_chain and until_fight_end and trace["status"] == "complete" and trace["macros"]:
+                records = trace["fight_records"]
+                won = not any(row["died"] for row in records) and trace.get("outcome") != "loss"
+                trace["outcome"] = "practice_win" if won else "practice_loss"
         for macro in trace["macros"]:
             steps = macro.pop("steps")
             if macro["fight"] is not None and not combat_frames:
@@ -657,10 +705,11 @@ class RolloutRunner:
         return trace
 
 
-def _resumed(engine, resume):
+def _resumed(engine, resume, fresh_seed=None):
     """The first frame of a run resumed from the save a segment stopped at."""
     if resume.get("at") == "fight":
-        return engine.resume_fight(dict(resume["fight"], save=resume["save"]))
+        return engine.resume_fight(dict(resume["fight"], save=resume["save"],
+                                        **({"fresh_seed": fresh_seed} if fresh_seed is not None else {})))
     if resume.get("at") == "act":
         return engine.resume(resume["save"])
     raise ProtocolError("A segment resumes from a save written at an act or at a fight")
@@ -724,6 +773,7 @@ def play(
             resume=read_save(spec["resume"]) if spec.get("resume") else None,
             until_act=spec.get("until_act"),
             until_fight_end=spec.get("until_fight_end", False),
+            fresh_seed=spec.get("fresh_seed"),
             run_id=spec["run_id"],
             group=spec["group"],
             ascension=spec.get("ascension"),

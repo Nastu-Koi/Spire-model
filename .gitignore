@@ -15,7 +15,8 @@ __pycache__/
 /dist/
 bin/
 obj/
-.ruff_cache/
+.ruff_cache/ 
 .DS_Store
 /.scratch
 /docs/agents
+/.aws

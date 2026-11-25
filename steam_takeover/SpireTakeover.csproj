@@ -12,6 +12,8 @@
   <ItemGroup>
     <Compile Include="SpireTakeover/**/*.cs" />
     <Compile Include="../public_history/*.cs" Link="PublicHistory/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../main/encoding/turn_effects_v114.json" LogicalName="Spire.TurnEffects.V114" />
+    <EmbeddedResource Include="../main/encoding/turn_effects_v113.json" LogicalName="Spire.TurnEffects.V113" />
     <Reference Include="sts2"><HintPath>$(GameDataDir)/sts2.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="GodotSharp"><HintPath>$(GameDataDir)/GodotSharp.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="0Harmony"><HintPath>$(GameDataDir)/0Harmony.dll</HintPath><Private>false</Private></Reference>

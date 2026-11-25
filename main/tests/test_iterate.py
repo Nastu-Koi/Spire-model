@@ -62,6 +62,68 @@ def test_rl_gate_is_checked_before_any_engine_is_created(tmp_path):
     assert not calls
 
 
+def test_explicitly_accept_low_calibrated_ev_and_restore_head(tmp_path, monkeypatch):
+    import json
+    import torch
+    import main.iterate as module
+    from main.tests.journeys import learner
+
+    checkpoint = tmp_path / "source"
+    learner(ascension=9).save(checkpoint)
+    held = tmp_path / "held"
+    (held / "metadata").mkdir(parents=True)
+    (held / "metadata/seeds.json").write_text(json.dumps({"Defect": ["held"]}))
+    shards = SimpleNamespace(
+        rows=[dict(run_id="win", outcome="win"), dict(run_id="loss", outcome="loss")],
+        seeds={"train-1", "train-2"},
+    )
+    monkeypatch.setattr(module, "RunShards", lambda _: shards)
+
+    def build(allow=False):
+        driver = Driver(
+            tmp_path / "run", Settings(checkpoint=str(checkpoint), ranked_combat=True),
+            "cpu", checkpoints=tmp_path / "policies", say=lambda _: None,
+            allow_low_value_ev=allow,
+        )
+        driver.learner = driver.load()
+        driver.open_values()
+        return driver
+
+    def mock_calibration(driver, ev):
+        def fit(*_):
+            head = driver.values.net
+            parameter = next(head.parameters())
+            parameter.sum().backward()
+            driver.values.head.step()
+            driver.learner.model.value_steps = 1
+            return {"steps": 1}
+
+        monkeypatch.setattr(driver, "preparation_wave", lambda *_: held)
+        monkeypatch.setattr(driver, "value_report", lambda *_: {"explained": ev})
+        monkeypatch.setattr(driver.values, "fit", fit)
+
+    strict = build()
+    mock_calibration(strict, 0.0938)
+    with pytest.raises(ProtocolError, match="EV must reach"):
+        strict.prepare_value()
+    assert not (strict.policy / "initial").exists()
+
+    continued = build(allow=True)
+    mock_calibration(continued, None)
+    with pytest.raises(ProtocolError, match="EV must reach"):
+        continued.prepare_value()
+    mock_calibration(continued, 0.0938)
+    gate = continued.prepare_value()
+    assert not gate["passed"] and gate["continued_with_low_ev"]
+    assert gate["explained"] == 0.0938
+
+    resumed = build()
+    assert resumed.prepare_value() == gate
+    assert resumed.values.steps == 1 and resumed.values.head.state
+    for before, after in zip(continued.values.net.parameters(), resumed.values.net.parameters(), strict=True):
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("ranked", [False, True])
 def test_joint_round_and_restart_publish_value_state_once(tmp_path, ranked):
     import json

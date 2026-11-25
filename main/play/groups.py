@@ -94,6 +94,7 @@ class WaveWriter:
     def add(self, run):
         """A segment as its sampling process handed it over (`sampling._handed`). Its
         fights' records are written once the segment is: a finished segment's only."""
+        maps = run.pop("map_points", ())
         records = run.pop("fight_records", None)
         if run["status"] != "complete":
             directory = self.directory / "quarantine"
@@ -101,6 +102,11 @@ class WaveWriter:
             (directory / (run["run_id"].replace(":", "-") + ".json.gz")).write_bytes(run["member"])
             self.failed[run.get("error") or run["status"]] += 1
             return False
+        if maps:
+            directory = self.directory / "maps" / run["run_id"].replace(":", "-")
+            directory.mkdir(parents=True, exist_ok=True)
+            for i, point in enumerate(maps):
+                (directory / f"{i:03d}.json.gz").write_bytes(point)
         self.shards.write(run["member"], index_row(run, phases=run["phases"]), run["stored_steps"], run["contract"])
         # After the shard and its index: a digest line is never of a segment the index lacks.
         if run.get("digest") is not None:

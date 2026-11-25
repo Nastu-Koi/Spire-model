@@ -55,7 +55,7 @@ from main.env.control import is_policy_frame
 from main.env.processes import end, end_with
 from main.encoding.representation import observation
 
-def pack(logical, start, vocabulary, config, skip=None, *, first_only=False):
+def pack(logical, start, vocabulary, config, skip=None, *, first_only=False, cleaned=False):
     """The parts of one logical batch, each as (positions of its samples, Replay). The samples
     whose (run, index) is in `skip` are not packed: they come last as one part without a
     Replay, still members of the batch (`trainer.Learner.fit` passes over them)."""
@@ -69,7 +69,7 @@ def pack(logical, start, vocabulary, config, skip=None, *, first_only=False):
     def observe(frame):
         # Lengths and tensors come from the same parse of a frame.
         if id(frame) not in seen:
-            seen[id(frame)] = observation(frame, **vocabulary.reading)
+            seen[id(frame)] = observation(frame, cleaned=cleaned, **vocabulary.reading)
         return seen[id(frame)]
 
     position = {id(item): start + index for index, item in enumerate(logical)}
@@ -102,9 +102,9 @@ def pack(logical, start, vocabulary, config, skip=None, *, first_only=False):
 
 
 class _Logicals(Dataset):
-    def __init__(self, items, vocabulary, config, skip=None, *, first_only=False):
+    def __init__(self, items, vocabulary, config, skip=None, *, first_only=False, cleaned=False):
         self.items, self.vocabulary, self.config, self.skip = items, vocabulary, config, skip
-        self.first_only = first_only
+        self.first_only, self.cleaned = first_only, cleaned
 
     def __len__(self):
         return -(-len(self.items) // self.config.logical_batch_size)
@@ -112,7 +112,7 @@ class _Logicals(Dataset):
     def __getitem__(self, index):
         start = index * self.config.logical_batch_size
         logical = self.items[start : start + self.config.logical_batch_size]
-        return pack(logical, start, self.vocabulary, self.config, self.skip, first_only=self.first_only)
+        return pack(logical, start, self.vocabulary, self.config, self.skip, first_only=self.first_only, cleaned=self.cleaned)
 
 
 def _share_by_name():
@@ -254,11 +254,11 @@ def _report(vocabulary, parts):
             vocabulary.report(prepared.batch.unregistered)
 
 
-def batches(items, vocabulary, config, skip=None, *, first_only=False):
+def batches(items, vocabulary, config, skip=None, *, first_only=False, cleaned=False):
     """The logical batches of `items`, in order: each a list of (samples, Replay), one
     entry per part the budgets split it into; the samples `skip` names in a last entry
     without a Replay (`pack`)."""
-    for parts in _stream(_Logicals(items, vocabulary, config, skip, first_only=first_only), config.loader_workers, release=True):
+    for parts in _stream(_Logicals(items, vocabulary, config, skip, first_only=first_only, cleaned=cleaned), config.loader_workers, release=True):
         _report(vocabulary, parts)
         yield [([items[index] for index in positions], prepared) for positions, prepared in parts]
 
@@ -283,7 +283,20 @@ def _send(connection, message):
 FEEDER_NICE = 5
 
 
-def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False):
+def _window_samples(shards, names, weights, include, exclude, combat=None):
+    run_ids = {run_id for run_id, _ in include} if include is not None else None
+    runs = shards.read(names, run_ids=run_ids) if run_ids is not None and hasattr(shards, "runs") else shards.read(names)
+    items = samples(runs, weights=weights, validated=True)
+    if combat is not None:
+        items = [item for item in items if item.fight == combat]
+    if include is not None:
+        items = [item for item in items if (item.run_id, item.index) in include]
+    if exclude:
+        items = [item for item in items if (item.run_id, item.index) not in exclude]
+    return items
+
+
+def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False, include=None, combat=None):
     """Feeder process: the packed logical batches of its windows, then its number,
     written to its own pipe. It holds no thread when it forks its workers; what it
     sent stays mapped for the trainer by the shared files' own reference counts."""
@@ -307,15 +320,13 @@ def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, see
         random.seed(seed)
         carry = []
         for names in windows:
-            loaded = samples(shards.read(names), weights=weights, validated=True)
-            if first_only and skip:
-                loaded = [item for item in loaded if (item.run_id, item.index) not in skip]
+            loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat)
             items = carry + loaded
             if shuffle:
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
             carry, items = items[boundary:], items[:boundary]
-            for parts in _stream(_Logicals(items, vocabulary, config, None if first_only else skip, first_only=first_only),
+            for parts in _stream(_Logicals(items, vocabulary, config, None if first_only else skip, first_only=first_only, cleaned=hasattr(shards, "runs")),
                                  config.loader_workers, report=lambda pids: connection.send(("packers", pids))):
                 # What the trainer reads of a sample fits in a few fields; its frames stay here.
                 connection.send(("batch", [
@@ -375,7 +386,7 @@ def start_replay_server(*preload):
     forkserver.ensure_running()
 
 
-def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, skip=None, first_only=False):
+def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, skip=None, first_only=False, include=None, combat=None):
     """The logical batches of sharded runs, as `batches` yields them, with samples that
     carry no frames. `window_shards` shards are in memory at a time. With workers
     they are split between `loader_feeders` feeders: the samples of a feeder's shards
@@ -398,31 +409,28 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
             randomizer = random.Random(random.getrandbits(64))
             carry = []
             for names in windows[index::count]:
-                loaded = samples(shards.read(names), weights=weights, validated=True)
-                if first_only and skip:
-                    loaded = [item for item in loaded if (item.run_id, item.index) not in skip]
+                loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat)
                 carry += loaded
                 if shuffle:
                     randomizer.shuffle(carry)
             items += carry
         for logical in batches(items, vocabulary, replace(config, loader_workers=0), None if first_only else skip,
-                               first_only=first_only):
+                               first_only=first_only, cleaned=hasattr(shards, "runs")):
             yield [([replace(item, macro=None, _lengths=None) for item in part], prepared)
                    for part, prepared in logical]
         return
     if not config.loader_workers:
         carry = []
+        cleaned = hasattr(shards, "runs")
         for names in shards.window_names(window_shards, shuffle):
-            loaded = samples(shards.read(names), weights=weights, validated=True)
-            if first_only and skip:
-                loaded = [item for item in loaded if (item.run_id, item.index) not in skip]
+            loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat)
             items = carry + loaded
             if shuffle:
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
             carry, items = items[boundary:], items[:boundary]
-            yield from batches(items, vocabulary, config, None if first_only else skip, first_only=first_only)
-        yield from batches(carry, vocabulary, config, None if first_only else skip, first_only=first_only)
+            yield from batches(items, vocabulary, config, None if first_only else skip, first_only=first_only, cleaned=cleaned)
+        yield from batches(carry, vocabulary, config, None if first_only else skip, first_only=first_only, cleaned=cleaned)
         return
     _share_by_name()
     _release_shared()
@@ -441,7 +449,7 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
             receiver, sender = context.Pipe(duplex=False)
             process = context.Process(target=_feed, args=(
                 sender, shards, (index, windows[index::count]), weights, vocabulary, config,
-                shuffle, random.getrandbits(64), skip, first_only))
+                shuffle, random.getrandbits(64), skip, first_only), kwargs={k: v for k, v in (("include", include), ("combat", combat)) if v is not None})
             process.start()
             sender.close()
             feeders.append(process)
@@ -477,10 +485,10 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
                 _report(vocabulary, value)
                 yield value
         remainder = [item for index in sorted(tails) for item in tails[index]]
-        # Pack this bounded remainder locally, then keep the same sample-summary
-        # contract as complete batches from the feeders.
-        for logical in batches(remainder, vocabulary, replace(config, loader_workers=0), None if first_only else skip,
-                               first_only=first_only):
+        # Pack this bounded remainder in parallel when it spans multiple logical batches.
+        tail_config = config if len(remainder) > config.logical_batch_size else replace(config, loader_workers=0)
+        for logical in batches(remainder, vocabulary, tail_config, None if first_only else skip,
+                               first_only=first_only, cleaned=hasattr(shards, "runs")):
             yield [([replace(item, macro=None, _lengths=None) for item in items], prepared)
                    for items, prepared in logical]
     finally:

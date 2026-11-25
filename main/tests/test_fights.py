@@ -110,6 +110,40 @@ def test_the_state_a_fight_is_entered_in_counts_the_belt_the_deck_and_the_relics
     assert state(dict(public=dict(entities=[]))) is None
 
 
+def test_resource_receipts_follow_the_permanent_deck_to_the_first_postfight_decision(tmp_path):
+    from main.play.fights import FightWriter, read_rows
+
+    log, tracker = FightLog(saves=False, resources=True), FightTracker()
+    tracker.events([started(1)])
+    fight, entry = tracker.decision()
+
+    def with_cards(aim, block, belt):
+        seen = frame(45, potions=belt)
+        entities = seen["public"]["entities"]
+        entities[0]["gold"] = 97
+        for zone, name, key, value in [
+            ("deck", "SHOW_OFF", "AimPower", aim), ("hand", "SHOW_OFF", "AimPower", 99),
+            ("deck", "GENETIC_ALGORITHM", "Block", block), ("deck", "GENETIC_ALGORITHM", "Block", 1),
+            ("deck", "THE_SCYTHE", "Damage", None),
+        ]:
+            entities.append(dict(entity_type="card", zone=zone, content_id=f"CARD.{name}", stats={key: value}))
+        return seen
+
+    log.entered(None, with_cards(5, 2, [("p0", "POTION.FIRE")]), fight, entry, 3)
+    log.passed(with_cards(7, 5, []), None)
+    log.passed(with_cards(9, 5, [("p0", "POTION.BLOCK")]), None)
+    writer = FightWriter(tmp_path)
+    writer.add(log.records({"run_id": "r"}))
+    writer.close()
+    record, = read_rows(tmp_path / FILE)
+    before, after = record["entry_state"], record["exit_state"]
+    assert before["permanent_card_stats"] == {"CARD.SHOW_OFF": [5], "CARD.GENETIC_ALGORITHM": [2, 1],
+                                               "CARD.THE_SCYTHE": [None]}
+    assert after["permanent_card_stats"] == {**before["permanent_card_stats"], "CARD.SHOW_OFF": [7],
+                                             "CARD.GENETIC_ALGORITHM": [5, 1]}
+    assert (before["potions"], after["potions"], after["gold"]) == (["POTION.FIRE"], [], 97)
+
+
 def test_a_fight_set_up_by_a_selection_before_its_first_play():
     """A choice among several that is no play, before the fight's first play (a gambling
     chip's discard, a card of several to keep): the fight is set up by a selection. One
@@ -136,16 +170,18 @@ def test_a_fight_set_up_by_a_selection_before_its_first_play():
     assert opened((None, "c0"), (select, "c1")) is False
 
 
-def test_the_last_boss_won_ends_its_record_with_what_the_terminal_frame_says():
+@pytest.mark.parametrize("vitals, expected", [({}, (None, None)), ({"hp": 37, "max_hp": 83}, (37, 83))])
+def test_the_last_boss_won_ends_its_record_with_what_the_terminal_frame_says(vitals, expected):
     engine, tracker, log = Saving(), FightTracker(), FightLog()
     tracker.events([started(1, "boss")])
     fight, entry = tracker.decision()
     log.passed(frame(50), fight)
     log.entered(engine, frame(50), fight, entry, 17)
     tracker.events([won(1)])
-    log.ended(dict(public=dict(phase="terminal", outcome=dict(victory=True))), True)
+    log.ended(dict(boundary="terminal", public=dict(phase="terminal", outcome=dict(victory=True, **vitals))), True)
     (record,) = log.records({})
-    assert (record["died"], record["exit_hp"], record["exit_max_hp"], record["last_hp"]) == (False, None, None, 50)
+    assert not record["died"] and record["last_hp"] == 50
+    assert (record["exit_hp"], record["exit_max_hp"]) == expected
     # A potion the candidate names but the frame lacks is still counted, unnamed.
     other = FightLog()
     tracker = FightTracker()

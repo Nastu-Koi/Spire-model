@@ -21,7 +21,7 @@ def test_unfinished_runs_are_not_wins():
     runs = [dict(character=c, status="complete" if i == 0 else "unresolved", victory=i == 0, ascension=10)
             for c in CHARACTERS for i in range(10)]
     report = evaluate_runs(runs)
-    # Five wins in fifty attempts, whatever share of the finished runs they are.
+    # All six characters count, including unfinished attempts.
     assert report["equal_character_win_rate"] == pytest.approx(0.1)
     assert report["equal_character_completed_win_rate"] == 1.0
     assert report["equal_character_completion_rate"] == pytest.approx(0.1)
@@ -29,10 +29,10 @@ def test_unfinished_runs_are_not_wins():
     assert report["characters"]["Silent"]["errors_or_unresolved"] == 9
     # The five characters pooled, with the uncertainty of the pooled rates.
     pooled = report["pooled"]
-    assert (pooled["attempts"], pooled["wins"], pooled["win_rate"]) == (50, 5, 0.1)
-    assert pooled["wilson_95"] == wilson_interval(5, 50) == report["characters"]["Silent"]["wilson_95"] and 0.1 in [
-        round(x, 3) for x in pooled["wilson_95"]] or pooled["wilson_95"][0] < 0.1 < pooled["wilson_95"][1]
-    assert pooled["acts_passed"] == [0, 0, 5] and pooled["act_pass_wilson_95"][2] == pooled["wilson_95"]
+    assert (pooled["attempts"], pooled["wins"], pooled["win_rate"]) == (60, 6, 0.1)
+    assert pooled["wilson_95"] == wilson_interval(6, 60)
+    assert report["original_five"] == {"wins": 5, "attempts": 50, "win_rate": .1}
+    assert pooled["acts_passed"] == [0, 0, 6] and pooled["act_pass_wilson_95"][2] == pooled["wilson_95"]
     assert report["characters"]["Silent"]["act_pass_wilson_95"] == [wilson_interval(0, 10)] * 2 + [wilson_interval(1, 10)]
     finished = evaluate_runs([dict(r, status="complete") for r in runs])
     assert finished["comparable"] is True
@@ -191,22 +191,72 @@ def test_compare_pairs_two_evaluations_seed_by_seed(tmp_path, capsys):
     assert main(["compare", str(first), str(second), "--head", "1"]) == 0
     report = json.loads(capsys.readouterr().out)
     whole, head = report["evaluations"][1]["report"], report["evaluations"][1]["head"]
-    assert whole["pooled"]["wins"] == 10 and whole["comparable"] is False
+    assert whole["pooled"]["wins"] == 12 and whole["comparable"] is False
     assert head["seeds_per_character"] == 1 and head["report"]["pooled"] == dict(
-        attempts=5, wins=5, win_rate=1.0, wilson_95=wilson_interval(5, 5), acts_passed=[5, 5, 5],
-        act_pass_rates=[1.0, 1.0, 1.0], act_pass_wilson_95=[wilson_interval(5, 5)] * 3)
+        attempts=6, wins=6, win_rate=1.0, wilson_95=wilson_interval(6, 6), acts_passed=[6, 6, 6],
+        act_pass_rates=[1.0, 1.0, 1.0], act_pass_wilson_95=[wilson_interval(6, 6)] * 3)
     paired = report["paired"]
-    assert paired["pairs"] == 15 and paired["unpaired"] == {"first": 0, "second": 0}
-    assert paired["win"] == {"pairs": 15, "first": 5, "second": 10, "only_first": 0, "only_second": 5, "p_value": 0.0625}
+    assert paired["pairs"] == 18 and paired["unpaired"] == {"first": 0, "second": 0}
+    assert paired["win"] == {"pairs": 18, "first": 6, "second": 12, "only_first": 0, "only_second": 6, "p_value": 0.03125}
     # The unfinished run passed nothing: act 1 is lost there, act 2 gained on the other four thirds.
-    assert paired["act_1_passed"] == {"pairs": 15, "first": 15, "second": 14, "only_first": 1, "only_second": 0, "p_value": 1.0}
-    assert paired["act_2_passed"] == {"pairs": 15, "first": 10, "second": 14, "only_first": 0, "only_second": 4, "p_value": 0.125}
-    assert paired["head"]["seeds_per_character"] == 1 and paired["head"]["win"]["pairs"] == 5
+    assert paired["act_1_passed"] == {"pairs": 18, "first": 18, "second": 17, "only_first": 1, "only_second": 0, "p_value": 1.0}
+    assert paired["act_2_passed"] == {"pairs": 18, "first": 12, "second": 17, "only_first": 0, "only_second": 5, "p_value": 0.0625}
+    assert paired["head"]["seeds_per_character"] == 1 and paired["head"]["win"]["pairs"] == 6
     assert paired["head"]["win"]["p_value"] == 1.0 and paired["head"]["act_2_passed"]["only_second"] == 0
     # One evaluation reports alone; a missing run is an error, not a silent gap.
     assert main(["compare", str(first)]) == 0
     alone = json.loads(capsys.readouterr().out)
-    assert "paired" not in alone and alone["evaluations"][0]["runs"] == 15
+    assert "paired" not in alone and alone["evaluations"][0]["runs"] == 18
     (first / "Defect-1.json").unlink()
     assert main(["compare", str(first)]) == 1
     assert "missing" in capsys.readouterr().err
+
+
+def test_a10_report_distinguishes_reaching_the_chain_from_winning_each_fight():
+    runs = []
+    for result in ([], ["loss"], ["win", "loss"], ["win", "win"]):
+        wins = result == ["win", "win"]
+        stops = [(1, 1), (2, 10), (3, 14)] if result else [(1, 1)]
+        runs.append(dict(climbing_run("Fool", stops, victory=wins), ascension=10, third_act_boss_results=result))
+    report = evaluate_runs(runs)
+    for view in (report["pooled"], report["characters"]["Fool"]):
+        assert view["act_arrivals"] == [4, 3, 3]
+        assert view["third_act_double_boss"] == dict(first_entries=3, second_entries=2, wins=1,
+                                                   win_rate=1/3, second_win_rate=.5)
+    assert report["original_five"]["attempts"] == 0
+
+
+def test_formal_pairing_uses_all_three_weights_and_only_retries_missing_games(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from main.network import checkpoint
+    from main.play import evaluation, rollout, sampling
+
+    seeds = {c: [format(i * 100 + j + 1, "08X") for j in range(100)] for i, c in enumerate(CHARACTERS)}
+    seed_path = tmp_path / "fixture-seeds.json"
+    seed_path.write_text(json.dumps(seeds))
+    monkeypatch.setattr(checkpoint, "load_model", lambda ck, device, weights:
+                        (str(ck) + weights, SimpleNamespace(digest="vocab"), {"progress":{"policy_version":1}}))
+    monkeypatch.setattr(rollout, "RolloutRunner", lambda model, vocab, **kw: SimpleNamespace(digest=model))
+    calls = []
+    class Pool:
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def collect(self, runner, jobs, *, sample, layout):
+            assert not sample and layout == rollout.SUMMARY_RUNS
+            calls.append((runner.digest, len(jobs)))
+            for c, seed, target in jobs:
+                record = climbing_run(c, [(1, 1)])
+                rollout.write_run(target, dict(record, seed=seed, ascension=10, policy_digest=runner.digest,
+                                               third_act_boss_results=[], policy_macros=31))
+    monkeypatch.setattr(sampling, "Samplers", Pool)
+    settings = SimpleNamespace(dev_seeds=seed_path, engine_root=None, max_steps=100, workers=1, processes=1)
+    path = tmp_path / "formal"
+    result = evaluation.compare_a10_checkpoints(path, "initial", "trained", "cpu", settings)
+    assert calls == [("initialraw",600), ("trainedraw",600), ("trainedema",600)]
+    assert result["evaluations"]["ema"]["pooled"]["attempts"] == 600
+    for pair in result["paired"].values():
+        assert pair["pairs"] == 600 and pair["original_five"]["pairs"] == 500
+    (path / "ema/Fool-7.json").unlink()
+    evaluation.compare_a10_checkpoints(path, "initial", "trained", "cpu", settings)
+    assert calls[-1] == ("trainedema",1) and len(calls) == 4

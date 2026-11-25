@@ -4,8 +4,11 @@ import hashlib
 import json
 from typing import Any
 
-CHARACTERS = ("Ironclad", "Silent", "Defect", "Regent", "Necrobinder")
+FROZEN_CHARACTERS = ("Ironclad", "Silent", "Defect", "Regent", "Necrobinder")
+CHARACTERS = (*FROZEN_CHARACTERS, "Fool")
 SCHEMA = "spire-trajectory-v1"
+V113_GAME = "62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3"
+ALPHA_GAME = "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d"
 
 
 class ProtocolError(RuntimeError):

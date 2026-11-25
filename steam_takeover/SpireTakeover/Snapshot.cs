@@ -73,6 +73,7 @@ internal sealed class Snapshot
 		string reason = "decision_boundary_not_identified";
 		object context = null;
 		object selection = null;
+		bool needsPotionSlot = false;
 		if (ended || run.IsGameOver)
 		{
 			status = "complete";
@@ -442,11 +443,13 @@ internal sealed class Snapshot
 					}
 					if (flag2)
 					{
-						MerchantInventory merchantInventory = arguments?.OfType<MerchantInventory>().FirstOrDefault() ?? (source as MerchantRoom)?.GetLocalInventory();
+						MerchantInventory merchantInventory = arguments?.OfType<MerchantInventory>().FirstOrDefault() ?? (source is MerchantRoom merchant ? MerchantActions.Inventory(merchant) : null);
 						if (merchantInventory != null)
 						{
 							scope = "shop";
 							MerchantEntry[] array4 = merchantInventory.AllEntries.ToArray();
+							needsPotionSlot = !player.HasOpenPotionSlots &&
+								array4.Any(entry => entry is MerchantPotionEntry && entry.IsStocked && entry.EnoughGold);
 							context = array4.Select((MerchantEntry entry) => new
 							{
 								instance_id = Id(entry),
@@ -523,6 +526,8 @@ internal sealed class Snapshot
 							reason = "active_reward_set_unavailable";
 							return Result();
 						}
+						needsPotionSlot = !player.HasOpenPotionSlots &&
+							rewardsSet2.Rewards.Any(r => r is PotionReward && !r.SuccessfullySelected);
 						context = new
 						{
 							reward_set_id = rewardsSet2.Id,
@@ -558,16 +563,16 @@ internal sealed class Snapshot
 				for (int num9 = 0; num9 < player.MaxPotionCount; num9++)
 				{
 					PotionModel potionAtSlotIndex = player.GetPotionAtSlotIndex(num9);
-					if (potionAtSlotIndex == null)
+					if (potionAtSlotIndex == null || potionAtSlotIndex.IsQueued)
 					{
 						continue;
 					}
-					Add("discard_potion", new
+					if (needsPotionSlot) Add("discard_potion", new
 					{
 						potion_instance_id = Id(potionAtSlotIndex),
 						slot = num9
 					});
-					if (potionAtSlotIndex.IsQueued || !potionAtSlotIndex.PassesCustomUsabilityCheck || (!(potionAtSlotIndex.Usage.ToString() == "AnyTime") && !(potionAtSlotIndex.Usage.ToString() == "CombatOnly" && flag)))
+					if (!potionAtSlotIndex.PassesCustomUsabilityCheck || (!(potionAtSlotIndex.Usage.ToString() == "AnyTime") && !(potionAtSlotIndex.Usage.ToString() == "CombatOnly" && flag)))
 					{
 						continue;
 					}
@@ -842,7 +847,7 @@ internal sealed class Snapshot
 			gold = player.Gold,
 			deck = player.Deck.Cards.Select(Card).ToArray(),
 			relics = player.Relics.Select(relic => Model(relic,
-                Spire.PublicHistory.NativeHistory.RelicFlashes(player.Creature.CombatState, relic))).ToArray(),
+                Spire.PublicHistory.NativeHistory.RelicFlashes(player.Creature.CombatState, relic), counters?.RelicAllowance(relic))).ToArray(),
 			potions = (from slot in Enumerable.Range(0, player.MaxPotionCount)
 				select new
 				{
@@ -867,7 +872,8 @@ internal sealed class Snapshot
 				orbs = Value(Read(playerCombatState.OrbQueue, "Orbs")),
 				orb_slots = Read(playerCombatState.OrbQueue, "Capacity")
 			}),
-			osty = ((player.Osty == null) ? null : CreatureState(player.Osty))
+			osty = ((player.Osty == null) ? null : CreatureState(player.Osty)),
+            other_pets = playerCombatState?.Pets.Where(pet => pet != player.Osty).Select(pet => CreatureState(pet)).ToArray()
 		};
 	}
 
@@ -878,6 +884,7 @@ internal sealed class Snapshot
 
 	private object Card(CardModel card, bool inHand, Spire.PublicHistory.PublicCombatCounters? counters = null)
 	{
+        bool automaticPile = !inHand && counters != null && Spire.PublicHistory.NativeHistory.NeedsAutomaticPilePreview(card);
 		return new
 		{
 			instance_id = Id(card),
@@ -888,6 +895,10 @@ internal sealed class Snapshot
             replay_count = card.GetEnchantedReplayCount() is > 0 and var replays ? (int?)replays : null,
             remaining_replays = counters?.Resolving.TryGetValue(card, out var play) == true
                 ? (int?)(play.PlayCount - play.PlayIndex - 1) : null,
+            resolving_post_play = Spire.PublicHistory.PublicCardTags.Supported && card.Pile?.Type == PileType.Play
+                && card.Owner.PlayerCombatState is { } pcs ? (bool?)(pcs.Phase.ToString() == "AutoPostPlay") : null,
+            remaining_auto_plays = counters?.Resolving.ContainsKey(card) == true
+                ? Spire.PublicHistory.NativeHistory.RemainingAutomaticPlays(card) : null,
             resolving_target = counters?.Resolving.TryGetValue(card, out var targeted) == true && targeted.Target != null
                 ? (long?)Id(targeted.Target) : null,
 			id = card.Id.Entry,
@@ -901,6 +912,17 @@ internal sealed class Snapshot
 			card_type = card.Type.ToString(),
 			rarity = card.Rarity.ToString(),
 			keywords = Value(Read(card, "Keywords")),
+            card_family = Spire.PublicHistory.PublicCardTags.Families(card),
+            melodies = Spire.PublicHistory.PublicCardTags.OnCard(card),
+            turn_end_in_hand = Spire.PublicHistory.PublicCardTags.Supported ? (bool?)card.HasTurnEndInHandEffect : null,
+            displayed_block = inHand || automaticPile || card.Id.Entry == "I_AM_INVINCIBLE" && Spire.PublicHistory.PublicCardTags.Supported
+                && card.Pile?.Type is (PileType.Draw or PileType.Discard) ? Spire.PublicHistory.NativeHistory.DisplayedBlock(card, automaticPile) : null,
+            enchantment_block = card.Enchantment?.Id.Entry == "ADROIT" && (inHand || automaticPile || card.Pile?.Type == PileType.Play
+                || card.Id.Entry == "I_AM_INVINCIBLE" && card.Pile?.Type is (PileType.Draw or PileType.Discard))
+                ? Spire.PublicHistory.NativeHistory.AdroitBlock(card) : null,
+            hand_attack_previews = (inHand || automaticPile) && card.Type == CardType.Attack && Spire.PublicHistory.PublicCardTags.Supported
+                ? card.CombatState?.Enemies.Select(e => new { target = Id(e), value = Spire.PublicHistory.NativeHistory.AttackPreview(card, e, automaticPile) }).ToArray()
+                : null,
 			vars = Variables(card),
 			enchantment = Value(Read(card, "Enchantment")),
 			affliction = Value(Read(card, "Affliction")),
@@ -1004,11 +1026,12 @@ internal sealed class Snapshot
 
 	private object Model(AbstractModel model) => Model(model, null);
 
-	private object Model(AbstractModel model, Dictionary<string, int>? flashes)
+	private object Model(AbstractModel model, Dictionary<string, int>? flashes, int? allowance = null)
 	{
 		return new
 		{
 			instance_id = Id(model),
+            relic_allowance = allowance,
 			id = model.Id.Entry,
 			type = model.GetType().FullName,
 			title = Read(model, "Title")?.ToString(),

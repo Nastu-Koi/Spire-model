@@ -14,7 +14,7 @@ def test_portfolio_deadline_preserves_native_baseline_and_real_errors(tmp_path):
 <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework>
 <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
 <ItemGroup><Compile Include="{root / 'combat_solver_cli/PortfolioDeadline.cs'}" />
-<Reference Include="0Harmony"><HintPath>{root / 'sts2-cli/lib/0Harmony.dll'}</HintPath></Reference>
+<Reference Include="0Harmony"><HintPath>{root / 'build/alpha-game/0Harmony.dll'}</HintPath></Reference>
 </ItemGroup></Project>''')
     (tmp_path / 'Program.cs').write_text('''using System.Reflection;
 using System.Runtime.CompilerServices;

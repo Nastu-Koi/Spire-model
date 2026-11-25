@@ -41,6 +41,8 @@ def continue_save(engine):
     """The engine's continue save of the run as it stands, as the parsed JSON it writes,
     with the public history the engine returned beside it under `PUBLIC_HISTORY`. The
     engine writes to a file: a temporary one here, read back and removed."""
+    if hasattr(engine, "checkpoint"):
+        return engine.checkpoint()
     descriptor, path = tempfile.mkstemp(prefix="spire-entry-", suffix=".json")
     os.close(descriptor)
     try:
@@ -75,6 +77,7 @@ class FightTracker:
         self.current = None
         self.won = False
         self.bosses = Counter()  # boss fights begun, by act
+        self.third_act_bosses = []
         self.kinds = {}  # each fight's kind: normal, elite or boss
         self.entry = None  # the fight whose first decision is the next one
         # How each fight ended for the policy: "win", "loss", or None while it goes on
@@ -93,6 +96,8 @@ class FightTracker:
                 self.kinds[self.count] = event["kind"]
                 act = event.get("act")
                 boss = event["kind"] == "boss"
+                if act == 3 and boss:
+                    self.third_act_bosses.append(self.count)
                 self.entry = dict(
                     fight=self.count, encounter_id=event.get("encounter_id"), encounter=event["encounter"],
                     kind=event["kind"], act=act, from_event=bool(event.get("from_event")),
@@ -137,4 +142,5 @@ def fight_resume_command(row):
     if row.get("save") is None:
         raise ProtocolError("The fight has no entry save")
     return dict(cmd="resume_fight", **resume_fields(row["save"]), encounter=row["encounter"], act_floor=row["floor"],
-                map_point_type=row["map_point_type"], second_boss=bool(row.get("second_boss")))
+                map_point_type=row["map_point_type"], second_boss=bool(row.get("second_boss")),
+                **({"fresh_seed": row["fresh_seed"]} if "fresh_seed" in row else {}))

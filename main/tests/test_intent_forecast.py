@@ -127,3 +127,18 @@ def test_exactly_three_owned_positions_per_enemy_and_no_legacy_duplicate():
     assert sum(values(row, "entity_type") == ["intent"] for row in legacy.tokens) == 2
     raw["public"]["entities"][2]["damage"] = 11
     assert observation(raw, single_stack=True).digest != obs.digest
+
+
+def test_visible_stun_source_changes_eels_followup():
+    args = ("MONSTER.TERROR_EEL", ("Attack:1>Stun",), True)
+    def forecasts(source):
+        return behavior.forecast(*args, revision=behavior.ALPHA_GAME, current=True, stun_sources=(source,))
+    power_now, power_next, _ = forecasts("POWER.SHRIEK_POWER")
+    card_now, card_next, _ = forecasts("CARD.WHISTLE")
+    expected = ["MOVE:TERROR_EEL.STUNNED"]
+    assert values(power_now.nodes[0], "content_id") == values(card_now.nodes[0], "content_id") == expected
+    assert moves(power_next) == {("terror", "move"): 1}
+    assert moves(card_next) == {("crash", "move"): 1}
+    partial, _, _ = behavior.forecast("MONSTER.TERROR_EEL", ("Stun",), False, revision=behavior.ALPHA_GAME, current=True)
+    assert {v for row in partial.nodes for v in values(row, "content_id")} == {
+        "MOVE:TERROR_EEL.STUNNED", "MOVE:TERROR_EEL.STUN_MOVE"}
