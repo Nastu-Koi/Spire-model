@@ -25,7 +25,7 @@ from main.env.protocol import (
     validate_frame,
 )
 from main.encoding.frames import clean_frame
-from main.env.rewards import GAE_REWARD_VERSION, REWARD_VERSION, MilestoneLedger
+from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION, REWARD_VERSION, MilestoneLedger
 from main.env.public_history import require_history_version
 from main.env.saves import FightTracker, continue_save
 from main.play.fights import FightLog
@@ -211,6 +211,7 @@ class RolloutRunner:
         record_outside_values=False,
         two_chain=False,
         value_boundaries=False,
+        reward_version=None,
         iteration=None,
     ):
         if max_steps < 1 or max_fight_steps < 1 or timeout <= 0:
@@ -261,6 +262,7 @@ class RolloutRunner:
         # of the outside round learns from them.
         self.two_chain = two_chain
         self.value_boundaries = two_chain or value_boundaries
+        self.reward_version = reward_version or (GAE_REWARD_VERSION if self.value_boundaries else REWARD_VERSION)
         self.greedy_fights = greedy_fights
         self.record_outside_values = record_outside_values
         # The sampling iteration the runs belong to.
@@ -358,7 +360,8 @@ class RolloutRunner:
         ascension = self.ascension if ascension is None else ascension
         if type(ascension) is not int or not 0 <= ascension <= 10:
             raise ValueError("Ascension must be an integer from 0 to 10")
-        ledger = MilestoneLedger(version=GAE_REWARD_VERSION if self.two_chain or self.value_boundaries else REWARD_VERSION)
+        ledger = MilestoneLedger(version=self.reward_version)
+        dense = ledger.version == DENSE_REWARD_VERSION
         trace = {
             "schema": SCHEMA,
             "character": character,
@@ -440,9 +443,9 @@ class RolloutRunner:
                 ),
             ):
                 if self.value_boundaries:
-                    from main.env.value_boundaries import ValueBoundaries, VALUE_TARGET_VERSION
+                    from main.env.value_boundaries import ValueBoundaries, value_target_version
                     boundaries = ValueBoundaries(engine)
-                    trace["value_target_version"] = VALUE_TARGET_VERSION
+                    trace["value_target_version"] = value_target_version(ledger.version)
                     trace["value_boundaries"] = boundaries.records
                 frame = (
                     engine.reset(character, seed, ascension)
@@ -469,8 +472,13 @@ class RolloutRunner:
                     validate_frame(frame)
                     if frame["contract"] != trace["contract"]:
                         raise ProtocolError("Engine contract changed during run")
-                    reward = ledger.apply(frame.get("events", []))
                     boundary = frame["boundary"]
+                    position = None
+                    if dense and boundary == "decision":
+                        act, floor, _ = stand(frame)
+                        if act is not None:
+                            position = (act, floor)
+                    reward = ledger.apply(frame.get("events", []), position=position)
                     if boundary == "terminal":
                         victory = bool(
                             frame.get("public", {}).get("outcome", {}).get("victory")

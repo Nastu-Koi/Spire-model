@@ -43,6 +43,7 @@ def parser():
     source = x.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint")
     source.add_argument("--distill-run", help="Distillation output with rounds.jsonl and matching checkpoints under checkpoints/")
+    source.add_argument("--fresh-dense", action="store_true", help="Train six-character A10 PPO from random weights with dense progress rewards")
     x.add_argument("--config")
     x.add_argument("--learning-rates")
     x.add_argument("--denoise", action="store_true", help="Resume PPO with half the learning rates and double the effective batch")
@@ -51,7 +52,9 @@ def parser():
         action="store_true",
         help="Start with a calibrated value head whose finite held-out EV is below 0.1",
     )
-    x.add_argument("--iterations", type=int, required=True)
+    duration = x.add_mutually_exclusive_group(required=True)
+    duration.add_argument("--iterations", type=int, help="Stop after this total number of rounds")
+    duration.add_argument("--forever", action="store_true", help="Run A10 two-chain PPO without a round limit")
     x.add_argument("--seed-root", required=True)
     x.add_argument("--characters", nargs="+", choices=CHARACTERS, help="Default for a new run: all six")
     x.add_argument("--runs-per-character", type=int, help="Default for a new run: 320")

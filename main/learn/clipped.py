@@ -123,8 +123,14 @@ class Clipped:
             if self.joint:
                 if coefficient:
                     raise ValueError("Two-chain PPO uses the recorded sampling ratio and phase entropy")
-                log_prob, entropy, accuracy, values = model.replay(
-                    prepared, with_accuracy=True, temperatures=temperatures, with_values=True)
+                want_aux = model.config.asymmetric_value and any(item.aux_target is not None for item in micro)
+                replayed = model.replay(
+                    prepared, with_accuracy=True, temperatures=temperatures, with_values=True, with_aux=want_aux)
+                if want_aux:
+                    log_prob, entropy, accuracy, values, aux_pred = replayed
+                else:
+                    log_prob, entropy, accuracy, values = replayed
+                    aux_pred = None
                 kl = torch.zeros_like(log_prob)
             elif not coefficient:
                 # No KL: the reference is not run, and its KL is reported as 0.
@@ -150,6 +156,13 @@ class Clipped:
             combat = torch.tensor([item.fight for item in micro], device=model.device)
             coefs = torch.where(combat, learner.config.combat_entropy, learner.config.outside_entropy)
             loss = loss + .5 * (values.float() - targets).square() - coefs * entropy.float()
+            if aux_pred is not None:
+                has_aux = torch.tensor([item.aux_target is not None for item in micro], device=model.device)
+                win_tgt = given([item.aux_target[0] if item.aux_target is not None else 0.0 for item in micro], model.device)
+                hp_tgt = given([item.aux_target[1] if item.aux_target is not None else 0.0 for item in micro], model.device)
+                win_bce = torch.nn.functional.binary_cross_entropy_with_logits(aux_pred[:, 0].float(), win_tgt, reduction="none")
+                hp_mse = (aux_pred[:, 1].float().tanh() - hp_tgt).square()
+                loss = loss + torch.where(has_aux, 0.1 * (win_bce + hp_mse), torch.zeros_like(loss))
             for phase, mask in (("combat", combat), ("outside", ~combat)):
                 sums = torch.stack((entropy.detach().masked_select(mask).sum(), accuracy[:, 1].masked_select(mask).sum()))
                 self.phase_tallies[phase] = self.phase_tallies.get(phase, 0) + sums
@@ -209,7 +222,7 @@ class Clipped:
         return found
 
 
-def with_advantages(table, source, scale, *, advantage_scale=1.0, targets=None):
+def with_advantages(table, source, scale, *, advantage_scale=1.0, targets=None, aux=None):
     """A stream's batches with every sample's advantage, reported as `source`, weights
     times `scale`, and policy-gradient advantages scaled by `advantage_scale` (leaving
     the KL anchor weight at `scale`)."""
@@ -217,7 +230,8 @@ def with_advantages(table, source, scale, *, advantage_scale=1.0, targets=None):
         try:
             priced = [([replace(item, source=source, weight=item.weight * scale,
                                 advantage=table[item.run_id, item.index] * advantage_scale,
-                                value_target=targets[item.run_id, item.index] if targets is not None else None) for item in micro], prepared)
+                                value_target=targets[item.run_id, item.index] if targets is not None else None,
+                                aux_target=aux.get((item.run_id, item.index)) if aux is not None else None) for item in micro], prepared)
                       for micro, prepared in batch]
         except KeyError as missing:
             raise ProtocolError(f"Sampled decision {missing.args[0]} has no advantage; compute the "

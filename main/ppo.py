@@ -3,18 +3,19 @@ import json
 import time
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
+from itertools import count
 from pathlib import Path
 
 from main.data.index import read_index
 from main.data.shards import RunShards
-from main.env.protocol import ALPHA_GAME
+from main.env.protocol import ALPHA_GAME, CHARACTERS
 from main.env.engine import AlphaEngine
-from main.env.rewards import GAE_REWARD_VERSION
-from main.env.value_boundaries import VALUE_TARGET_VERSION
+from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION
+from main.env.value_boundaries import value_target_version
 from main.env.seeds import excluded_seeds, round_seeds
 from main.learn import gae, practice
 from main.learn.trainer import Learner
-from main.network.config import LearningRates, TrainConfig
+from main.network.config import LearningRates, ModelConfig, TrainConfig
 from main.network.checkpoint import archive_checkpoint
 from main.play.evaluation import compare_a10_checkpoints
 from main.play.groups import WaveWriter, start_jobs
@@ -41,12 +42,16 @@ class Settings:
     clip: float
     fight_groups: int
     dev_seeds: str
+    initial_seed: int | None = None
 
     def __post_init__(self):
         if min(self.runs_per_character, self.workers, self.window_shards, self.max_steps) < 1 or self.fight_groups < 0:
             raise ValueError("Invalid PPO collection or replay size")
         if self.processes is not None and self.processes < 1:
             raise ValueError("Sampling needs a positive process count")
+        if self.initial_seed is not None and (self.ascensions != [10, 10]
+                or sorted(self.characters) != sorted(CHARACTERS)):
+            raise ValueError("Fresh dense PPO requires all six characters at A10")
 
 
 def _wave(pool, runner, directory, jobs, *, practice_mode, timings=None):
@@ -88,57 +93,94 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
     output.mkdir(parents=True, exist_ok=True)
     checkpoints.mkdir(parents=True, exist_ok=True)
     identity = output / "iterate.json"
-    contract = dict(format="two-chain-ppo-v2", game_assembly_sha256=ALPHA_GAME, reward_version=GAE_REWARD_VERSION,
-                    value_target_version=VALUE_TARGET_VERSION, settings=asdict(settings))
+    fresh = settings.initial_seed is not None
+    reward_version = DENSE_REWARD_VERSION if fresh else GAE_REWARD_VERSION
+    target_version = value_target_version(reward_version)
+    recorded_settings = asdict(settings)
+    if not fresh:
+        recorded_settings.pop("initial_seed")
+    contract = dict(format="two-chain-ppo-v2", game_assembly_sha256=ALPHA_GAME, reward_version=reward_version,
+                    value_target_version=target_version, settings=recorded_settings)
     if identity.exists():
         saved = json.loads(identity.read_text())
         previous = saved["settings"]
-        if (saved.get("reward_version") != GAE_REWARD_VERSION
-                or saved.get("value_target_version") != VALUE_TARGET_VERSION):
-            raise ValueError("The saved PPO run uses an earlier reward contract")
+        if saved.get("reward_version") != reward_version or saved.get("value_target_version") != target_version:
+            raise ValueError("The saved PPO run uses a different reward contract")
         if saved.get("game_assembly_sha256") != ALPHA_GAME:
             raise ValueError("PPO trajectories must come from the current game build")
         if saved["format"] != contract["format"] or any(previous.get(k) != v for k, v in contract["settings"].items()):
             raise ValueError("The PPO run configuration changed")
     current = checkpoints / "current"
+    resume = current.exists()
     profile = TrainConfig.from_profile(settings.config) if settings.config else None
     rates = LearningRates.load(settings.learning_rates) if settings.learning_rates else None
-    learner, manifest = Learner.load(current if current.exists() else settings.checkpoint, device,
-                                     weights_only=not current.exists(), training=None if current.exists() else profile,
-                                     rates=None if current.exists() else rates)
-    if current.exists() and manifest.get("progress", {}).get("reward_version") != GAE_REWARD_VERSION:
-        raise ValueError("The PPO checkpoint uses an earlier reward contract")
-    if not learner.model.config.asymmetric_value or not learner.model.config.outside_win_probability:
-        raise ValueError("A10 PPO requires the signed win-probability outside critic")
-    gate = learner.checkpoint_metadata.get("value_gate") or {}
-    if gate.get("value_target_version") != VALUE_TARGET_VERSION or not gate.get("passed") or not gate.get("parity") or any((gate.get("ev_by_phase", {}).get(k) or 0) < .1
-                                                               for k in ("combat", "outside")):
-        raise ValueError("A10 PPO requires the paired teacher win gate and both held-out phase EVs")
+    initial = Path(settings.checkpoint)
+    if fresh and initial.exists():
+        start = json.loads((initial / "manifest.json").read_text())
+        if (start["progress"].get("initial_seed") != settings.initial_seed
+                or start["progress"].get("reward_version") != reward_version
+                or start["progress"].get("updates") != 0):
+            raise ValueError("The dense PPO starting checkpoint differs from the requested random initialization")
+    create = fresh and not initial.exists()
+    if fresh and resume and (create or not identity.is_file()):
+        raise ValueError("Dense PPO resume requires its original initialization and run identity")
+    if denoise and not resume:
+        raise ValueError("Plateau adjustment requires a resumable PPO checkpoint")
+    if create:
+        import torch
+        from main.encoding.vocabulary import Vocabulary
+        from main.network.model import PolicyNetwork
+
+        torch.manual_seed(settings.initial_seed)
+        model_profile = json.loads(Path(settings.config).read_text())["model"] if settings.config else {}
+        model_config = ModelConfig(**(model_profile | dict(
+            asymmetric_value=True, outside_win_probability=False, dense_progress_rewards=True)))
+        training = profile or TrainConfig()
+        learner = Learner(PolicyNetwork(model_config).to(device), Vocabulary.from_frames([], model_config),
+                          training.with_rates(rates) if rates else training)
+        manifest = {}
+    else:
+        learner, manifest = Learner.load(current if resume else initial, device, weights_only=not (resume or fresh),
+                                         training=None if resume or fresh else profile,
+                                         rates=None if resume or fresh else rates)
+    if (learner.model.config.reward_version != reward_version
+            or resume and manifest.get("progress", {}).get("reward_version") != reward_version):
+        raise ValueError("The PPO checkpoint uses a different reward contract")
+    if not fresh:
+        gate = learner.checkpoint_metadata.get("value_gate") or {}
+        if (gate.get("value_target_version") != target_version or not gate.get("passed") or not gate.get("parity")
+                or any((gate.get("ev_by_phase", {}).get(k) or 0) < .1 for k in ("combat", "outside"))):
+            raise ValueError("A10 PPO requires the paired teacher win gate and both held-out phase EVs")
+        if not resume and (gate.get("policy_digest") != policy_digest(learner.model)
+                           or set(gate.get("seeds", {})) != set(settings.characters)):
+            raise ValueError("The paired calibration must describe the starting policy and its characters")
     if settings.ascensions and settings.ascensions[0] != learner.config.ascension:
-        raise ValueError("The distillation gate and RL ascension differ")
-    if not current.exists() and (gate.get("policy_digest") != policy_digest(learner.model)
-                                  or set(gate.get("seeds", {})) != set(settings.characters)):
-        raise ValueError("The paired calibration must describe the starting policy and its characters")
+        raise ValueError("The starting checkpoint or profile and PPO ascension differ")
     if denoise:
-        if not current.exists():
-            raise ValueError("Plateau adjustment requires a resumable PPO checkpoint")
         reduce_noise(learner)
     cfg = learner.config
     if cfg.ppo_batch_size % cfg.ppo_step_size or cfg.ppo_step_size % cfg.logical_batch_size:
         raise ValueError("PPO batch must divide into step sizes that are multiples of the loader batch")
+    if create:
+        learner.save(initial, extra=dict(initial_seed=settings.initial_seed))
+    if fresh:
+        print(json.dumps(dict(reward_version=reward_version, initial=str(initial), resuming=resume)), flush=True)
     write_run(identity, contract)
-    last = manifest.get("progress", {}).get("ppo_round", 0) if current.exists() else 0
+    last = manifest.get("progress", {}).get("ppo_round", 0) if resume else 0
     history = dict(iterations={})
-    for number in range(1, last + 1):
-        summary = output / f"round-{number:04d}" / "report.json"
-        if summary.is_file():
-            history["iterations"][str(number)] = json.loads(summary.read_text())
-        elif number == last and learner.checkpoint_metadata.get("ppo_report"):
-            write_run(summary, learner.checkpoint_metadata["ppo_report"])
-            history["iterations"][str(number)] = learner.checkpoint_metadata["ppo_report"]
+    if last:
+        latest_report = output / f"round-{last:04d}" / "report.json"
+        if not latest_report.is_file() and learner.checkpoint_metadata.get("ppo_report"):
+            write_run(latest_report, learner.checkpoint_metadata["ppo_report"])
+    if iterations is not None:
+        for number in range(1, last + 1):
+            summary = output / f"round-{number:04d}" / "report.json"
+            if summary.is_file():
+                history["iterations"][str(number)] = json.loads(summary.read_text())
     final_checkpoint = checkpoints / "round-0010"
     if last == 10 and not final_checkpoint.exists():
         archive_checkpoint(current, final_checkpoint)
+    rounds = count(last + 1) if iterations is None else range(last + 1, iterations + 1)
     with ExitStack() as stack:
         pool = (
             stack.enter_context(
@@ -151,10 +193,10 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
                     bias_budget=bias_budget(learner.model.config),
                 )
             )
-            if last < iterations
+            if iterations is None or last < iterations
             else None
         )
-        for number in range(last + 1, iterations + 1):
+        for number in rounds:
             directory = output / f"round-{number:04d}"
             directory.mkdir(exist_ok=True)
             exclude = excluded_seeds([*settings.exclude_seeds, settings.dev_seeds],
@@ -162,22 +204,23 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
                                      learner.checkpoint_metadata.get("validation_seeds", []))
             runner = RolloutRunner(learner.model, learner.vocabulary, precision=cfg.precision,
                                    version=learner.policy_version, ascension=cfg.ascension, max_steps=settings.max_steps,
-                                   temperatures=cfg.temperatures, two_chain=True, value_boundaries=True, iteration=number)
+                                   temperatures=cfg.temperatures, two_chain=True, reward_version=reward_version,
+                                   iteration=number)
             t0 = time.monotonic()
             waves = {}
             wave_timings = {}
             seeds_used = set()
             # Add full waves until 32k new macros have actually been collected.
             # Each seed occurs in one game, including after resuming an interrupted wave.
-            count = 0
-            while count < cfg.ppo_batch_size:
+            collected_macros = 0
+            while collected_macros < cfg.ppo_batch_size:
                 slot = len(waves)
                 name = f"runs-{slot:03d}"
                 batch = round_seeds(f"{settings.seed_root}:full:{slot}", number,
                                     min(settings.runs_per_character, 16), exclude | seeds_used, settings.characters)
                 seeds_used.update(seed for lst in batch.values() for seed in lst)
                 jobs = start_jobs(batch, 1, name, ("act", 4))
-                count += _wave(pool, runner, directory/name, jobs, practice_mode=False, timings=wave_timings)
+                collected_macros += _wave(pool, runner, directory/name, jobs, practice_mode=False, timings=wave_timings)
                 waves[name] = directory/name
             planning_started = time.monotonic()
             choices = practice.planned_starts(output, number, learner.model, learner.vocabulary,
@@ -214,12 +257,13 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
             if number == 10:
                 archive_checkpoint(current, final_checkpoint)
             write_run(directory/"report.json", report)
-            history["iterations"][str(number)] = report
-    if iterations >= 10:
+            if iterations is not None:
+                history["iterations"][str(number)] = report
+    if iterations is not None and iterations >= 10:
         if len(history["iterations"]) < 10 or any(min(u["distinct_decisions"] for u in history["iterations"][str(i)]["updates"]) < 32768
                                                   for i in range(1, 11)):
             raise ValueError("Formal comparison needs ten recorded rounds of at least 32,768 decisions each")
         del learner
         history["evaluation"] = compare_a10_checkpoints(output/"evaluation-0010", settings.checkpoint, final_checkpoint,
-                                                       device, settings)
+                                                       device, settings, baseline="initial" if fresh else "distilled")
     return history

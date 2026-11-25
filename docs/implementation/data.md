@@ -8,7 +8,7 @@
 
 `Sample`包含run_id、宏动作index、角色、阶段、是否属于战斗、旧概率、温度与权重。fight来自战斗记录，不能只按combat阶段猜测。源目标teacher_log_probs与行为log_probs分开；Replay分别携带teacher_reference及reference。
 
-RL 整局分片中的局外宏动作用 `sampled_value` 保存第一次有效策略选择的 V(s)，取值范围为 [−1, 1]。决策摘要在该宏动作行末附上同一个值；战斗和旧数据沿用没有此字段的行格式。
+RL 分片中的 `sampled_value` 保存宏动作第一次有效策略选择的 V(s)，决策摘要在同一宏动作行附上该值。A10 双链 PPO 同时保存局外值和带符号战斗值，终局奖励的局外值在 [−1, 1]，稠密奖励的局外值为有限非负数。GAE 按 `reward_version` 和 `value_target_version` 核对分片与本轮估值模型的尺度。旧单头训练只在局外宏动作保存 [−1, 1] 的采样基线。
 
 ## 份额与隔离
 

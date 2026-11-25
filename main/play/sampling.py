@@ -522,7 +522,7 @@ class Samplers:
             self._tables_key = key
         settings = {name: getattr(runner, name) for name in (
             "precision", "version", "max_steps", "max_fight_steps", "timeout", "ascension", "temperatures",
-            "greedy_fights", "record_outside_values", "two_chain", "value_boundaries", "iteration")}
+            "greedy_fights", "record_outside_values", "two_chain", "value_boundaries", "reward_version", "iteration")}
         for connection in self.connections:
             connection.send((settings, runner.digest, jobs, sample, layout))
         active = dict(enumerate(self.connections))

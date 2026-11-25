@@ -113,6 +113,16 @@ python -m main --device cuda iterate --distill-run runs/a10-six/distill \
 
 每轮以温度 1.0 运行六角色整局，从当前及前两轮真实存档选取换种子练习，并从本轮整局与练习中抽取 32,768 个不同宏决策。战斗与局外分别归一化优势。默认每轮按 4,096 决策步长训练 2 个 epoch（共 16 次优化步），维护衰减率 0.99 的 FP32 EMA 权重。第 10 轮后，蒸馏起点、第 10 轮实时权重及 EMA 分别在同一组 600 局上做 FP32 贪心评估。报告位于 `evaluation-0010/report.json`。
 
+### 六角色稠密奖励实验
+
+```bash
+python -m main --device cuda --seed 0 iterate --fresh-dense \
+  --config configs/rtxpro6000.json --workers 64 --processes 64 \
+  --output runs/a10-six-dense/ppo --seed-root a10-six-dense-ppo --forever
+```
+
+`--fresh-dense` 从随机初始化开始同时学习策略、局外价值和战斗价值，跳过蒸馏与 EV／胜率准入。原始随机权重保存于 `initial`。`--forever` 持续训练并逐轮保存 `current`，用相同参数和输出目录恢复。需要跑完第 10 轮并做 600 局配对比较时，使用 `--iterations 10`。奖励与边界见 [环境实现](docs/implementation/env.md#奖励)。
+
 ## 旧单价值头检查点
 
 旧五角色检查点保留原合并轮驱动。以下校准、药价与秩优势参数适用于该驱动。

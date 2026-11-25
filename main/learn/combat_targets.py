@@ -10,7 +10,7 @@ import torch
 
 from main.encoding.batch import collate
 from main.env.engine import AlphaEngine
-from main.env.rewards import GAE_REWARD_VERSION
+from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION, TWO_CHAIN_REWARD_VERSIONS, terminal_rewards
 from main.env.value_boundaries import VALUE_TARGET_VERSION, entry_map, map_frame
 from main.network.critic import pack_private
 from main.network.policy import observer
@@ -29,11 +29,12 @@ def _collate_map_chunk(args):
 
 class FightTargets:
     def __init__(self, model, vocabulary, stack, *, engine_factory=None, workers=VALUE_MAP_WORKERS):
-        if not model.config.asymmetric_value or not model.config.outside_win_probability:
-            raise ValueError("Combat resource differences require a signed win-probability outside critic")
+        if model.config.reward_version not in TWO_CHAIN_REWARD_VERSIONS:
+            raise ValueError("Combat resource differences require a compatible privileged outside critic")
         if type(workers) is not int or workers < 1:
             raise ValueError("Valuation workers must be a positive integer")
         self.model, self.vocabulary, self.stack = model, vocabulary, stack
+        self.reward_version = model.config.reward_version
         self.observe = observer(vocabulary)
         self.engine_factory = engine_factory or (lambda: AlphaEngine(privileged=True))
         self.workers = workers
@@ -84,8 +85,9 @@ class FightTargets:
             with precision_context(self.model, precision):
                 states = self.model.hidden(batch)[:, 0]
             part = self.model.value_from_state(states.float(), batch.in_combat, private).tolist()
-            if not all(-1 <= value <= 1 for value in part):
-                raise ValueError("Outside win value must lie in [-1, 1]")
+            low, high = (0., math.inf) if self.reward_version == DENSE_REWARD_VERSION else (-1., 1.)
+            if not all(math.isfinite(value) and low <= value <= high for value in part):
+                raise ValueError(f"Outside values must be finite and within the {self.reward_version} scale")
             values.extend(part)
         return values
 
@@ -133,8 +135,9 @@ class FightTargets:
             if span == 2 and frames[offset]["privileged"] != frames[offset + 1]["privileged"]:
                 raise ValueError("Combat boundary valuations have different privileged backgrounds")
         values = self.map_values(frames)
+        win, death = terminal_rewards(self.reward_version)
         for index, record, offset, span in jobs:
-            endpoint = -1. if record["died"] else (1. if record["final"] else values[offset + 1])
+            endpoint = death if record["died"] else (win if record["final"] else values[offset + 1])
             delta = endpoint - values[offset]
             if not math.isfinite(delta):
                 raise ValueError("Non-finite combat boundary valuation")

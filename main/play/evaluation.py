@@ -304,7 +304,7 @@ def compare_evaluations(directories, head=60):
     return report
 
 
-def compare_a10_checkpoints(directory, student, trained, device, settings):
+def compare_a10_checkpoints(directory, starting, trained, device, settings, *, baseline="distilled"):
     """Run the three public, paired evaluations on the fixed six-character development set."""
     import time
     import torch
@@ -322,7 +322,7 @@ def compare_a10_checkpoints(directory, student, trained, device, settings):
     old_precision = torch.get_float32_matmul_precision()
     try:
         torch.set_float32_matmul_precision("highest")
-        for name, checkpoint, weights in (("distilled", student, "raw"), ("raw", trained, "raw"), ("ema", trained, "ema")):
+        for name, checkpoint, weights in ((baseline, starting, "raw"), ("raw", trained, "raw"), ("ema", trained, "ema")):
             model, vocabulary, manifest = load_model(checkpoint, device, weights=weights)
             validate_evaluation_seeds(seeds, manifest["progress"])
             validate_evaluation_seeds(seeds, {"training_seeds": manifest["progress"].get("validation_seeds", [])})
@@ -369,7 +369,7 @@ def compare_a10_checkpoints(directory, student, trained, device, settings):
     finally:
         torch.set_float32_matmul_precision(old_precision)
     pairs = {}
-    for a, b in (("distilled", "raw"), ("distilled", "ema"), ("raw", "ema")):
+    for a, b in ((baseline, "raw"), (baseline, "ema"), ("raw", "ema")):
         pair = paired_comparison(outcomes[a], outcomes[b])
         pair["original_five"] = paired_comparison(*({key: v for key, v in outcomes[name].items()
                                                      if key[0] in FROZEN_CHARACTERS} for name in (a, b)))

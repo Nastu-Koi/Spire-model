@@ -30,10 +30,13 @@ class ModelConfig:
     split_phase_heads: bool = True
     asymmetric_value: bool = True
     outside_win_probability: bool = True
+    dense_progress_rewards: bool = False
 
     @property
     def reward_version(self):
-        from main.env.rewards import GAE_REWARD_VERSION, PROGRESS_REWARD_VERSION, REWARD_VERSION
+        from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION, PROGRESS_REWARD_VERSION, REWARD_VERSION
+        if self.dense_progress_rewards:
+            return DENSE_REWARD_VERSION
         if not self.asymmetric_value:
             return REWARD_VERSION
         return GAE_REWARD_VERSION if self.outside_win_probability else PROGRESS_REWARD_VERSION
@@ -43,6 +46,8 @@ class ModelConfig:
         return True
 
     def __post_init__(self):
+        if self.dense_progress_rewards and (not self.asymmetric_value or self.outside_win_probability):
+            raise ValueError("Dense progress requires a privileged outside return critic")
         if self.architecture_version == 6 and (not 0 <= self.pre_layers < self.layers or self.reader_layers < 1):
             raise ValueError("Rule reader requires a nonempty posterior stack")
         if self.architecture_version not in ARCHITECTURE_VERSIONS:

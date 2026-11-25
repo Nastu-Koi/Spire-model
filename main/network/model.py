@@ -563,7 +563,8 @@ class PolicyNetwork(nn.Module):
             self.outside_key_norm = None
         from main.network.critic import PhaseCritic
         self.value_head = (PhaseCritic(d, lambda n: ValueHead(n, legacy=False),
-                                      outside_win_probability=config.outside_win_probability)
+                                      outside_win_probability=config.outside_win_probability,
+                                      dense_progress_rewards=config.dense_progress_rewards)
                            if config.asymmetric_value else ValueHead(d))
         self.encoder_calls = 0
         self.decoder_calls = 0
@@ -787,9 +788,9 @@ class PolicyNetwork(nn.Module):
             return checkpoint(block, h, valid, bias, use_reentrant=False)
         return block(h, valid, bias)
 
-    def value_from_state(self, state, in_combat, private=None):
+    def value_from_state(self, state, in_combat, private=None, *, with_aux=False):
         if self.config.asymmetric_value:
-            return self.value_head(state, in_combat, private)
+            return self.value_head(state, in_combat, private, with_aux=with_aux)
         return self.value_head(state)
 
     def values(self, prepared, *, warmup=False):
@@ -901,7 +902,7 @@ class PolicyNetwork(nn.Module):
             for index, encoded in enumerate(encoded_list)
         ]
 
-    def _replay_scores(self, prepared, *, with_values=False):
+    def _replay_scores(self, prepared, *, with_values=False, with_aux=False):
         batch = prepared.batch
         hidden = self.hidden(batch)
         self.decoder_calls += len(batch.lengths)
@@ -911,7 +912,13 @@ class PolicyNetwork(nn.Module):
         keys = self._keys(self._actions(hidden, batch), in_combat, phase_mode)
         logits = self._score(self._query(state, in_combat, phase_mode), keys, prepared.masks)
         if with_values:
-            return logits, self.value_from_state(state[prepared.first], in_combat[prepared.first], prepared.privileged)
+            val_out = self.value_from_state(
+                state[prepared.first], in_combat[prepared.first], prepared.privileged, with_aux=with_aux
+            )
+            if with_aux and self.config.asymmetric_value:
+                values, aux = val_out
+                return logits, values, aux
+            return logits, val_out
         return logits
 
     @staticmethod
@@ -930,7 +937,7 @@ class PolicyNetwork(nn.Module):
         return self._tempered(self._replay_scores(prepared), prepared, temperatures)
 
     def replay(
-        self, prepared, *, with_accuracy=False, temperatures=None, reference=None, with_values=False
+        self, prepared, *, with_accuracy=False, temperatures=None, reference=None, with_values=False, with_aux=False
     ):
         """Differentiable macro-action statistics of a prepared replay batch.
 
@@ -945,9 +952,13 @@ class PolicyNetwork(nn.Module):
         `decision_log_probs` of the same batch, at the same temperatures) the summed
         KL(this ‖ reference) of every macro-action's decisions comes last.
         """
-        scores = self._replay_scores(prepared, with_values=with_values)
+        scores = self._replay_scores(prepared, with_values=with_values, with_aux=with_aux)
+        aux = None
         if with_values:
-            logits, values = scores
+            if with_aux and self.config.asymmetric_value:
+                logits, values, aux = scores
+            else:
+                logits, values = scores
         else:
             logits = scores
         log_probs = logits.log_softmax(-1)
@@ -980,6 +991,8 @@ class PolicyNetwork(nn.Module):
             result.append(kl.new_zeros(macros).index_add(0, prepared.owners, kl))
         if with_values:
             result.append(values)
+            if with_aux and aux is not None:
+                result.append(aux)
         return tuple(result)
 
     def choose(self, decisions, *, sample=True, temperature=1.0, distributions=False, value_rows=None, value_private=None):

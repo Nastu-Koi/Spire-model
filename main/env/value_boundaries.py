@@ -1,10 +1,16 @@
 """Native persistent player resources at the boundaries used by the combat critic."""
 from main.env.protocol import ProtocolError
+from main.env.rewards import DENSE_REWARD_VERSION
 
 
 VALUE_TARGET_VERSION = "signed-win-resource-difference-v3"
+DENSE_VALUE_TARGET_VERSION = "dense-return-resource-difference-v1"
 PLAYER_RESOURCES = ("current_hp", "max_hp", "gold", "max_energy", "max_potion_slot_count",
                     "base_orb_slot_count", "potions", "deck", "relics")
+
+
+def value_target_version(reward_version):
+    return DENSE_VALUE_TARGET_VERSION if reward_version == DENSE_REWARD_VERSION else VALUE_TARGET_VERSION
 
 
 class ValueBoundaries:

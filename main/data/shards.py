@@ -12,7 +12,7 @@ from pathlib import Path
 import orjson
 
 from main.env.protocol import CHARACTERS, SCHEMA, ProtocolError, segment_key, validate_frame
-from main.env.rewards import GAE_REWARD_VERSION, require_reward_version
+from main.env.rewards import DENSE_REWARD_VERSION, TWO_CHAIN_REWARD_VERSIONS, require_reward_version
 from main.env.control import CONTROL_VERSION, controller_for, is_policy_frame, policy_macros
 from main.data.index import INDEX, read_index, row_source, sample_source
 
@@ -28,11 +28,14 @@ def _finite(macro, version):
             raise ProtocolError(f"Missing or non-finite sampled {key}")
     if "sampled_value" in macro:
         value = macro["sampled_value"]
-        if version == GAE_REWARD_VERSION:
+        if version in TWO_CHAIN_REWARD_VERSIONS:
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ProtocolError("A sampled phase value must be finite")
-            if macro.get("fight") is None and not -1 <= value <= 1:
-                raise ProtocolError("A sampled outside win value must be in [-1, 1]")
+            if macro.get("fight") is None:
+                if version == DENSE_REWARD_VERSION and value < 0:
+                    raise ProtocolError("A sampled outside progress value must be nonnegative")
+                if version != DENSE_REWARD_VERSION and not -1 <= value <= 1:
+                    raise ProtocolError("A sampled outside win value must be in [-1, 1]")
         elif macro.get("fight") is not None or type(value) not in (int, float) or not -1 <= value <= 1:
             raise ProtocolError("A sampled value must be an outside baseline in [-1, 1]")
 
@@ -82,7 +85,7 @@ def validate_run(run, *, on_policy=False):
         # A segment of a run that stopped at an act (`main/play/groups.py`) has no outcome yet.
         and not (run.get("victory") is None and "segment" in run and (
             run.get("outcome") == "reached" or run["segment"].get("until_fight_end") and
-            run.get("reward_version") == GAE_REWARD_VERSION and run.get("outcome") in ("practice_win", "practice_loss")))
+            run.get("reward_version") in TWO_CHAIN_REWARD_VERSIONS and run.get("outcome") in ("practice_win", "practice_loss")))
     ):
         raise ProtocolError("Incomplete, erroneous or unresolved run")
     if run.get("character") not in CHARACTERS or not run.get("run_id"):
@@ -356,6 +359,7 @@ class Sample:
     advantage: float | None = None
     fight: bool = False
     value_target: float | None = None
+    aux_target: tuple[float, float] | None = None
     _lengths: tuple[tuple[int, int], ...] | None = field(
         default=None, repr=False, compare=False
     )

@@ -6,6 +6,8 @@ import math
 import random
 from statistics import fmean, pstdev
 
+from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION
+from main.env.value_boundaries import value_target_version
 
 @dataclass
 class Target:
@@ -106,22 +108,19 @@ def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None):
         else:
             from main.env.engine import AlphaEngine
             scorer = FightTargets(model, vocabulary, stack, engine_factory=lambda: AlphaEngine(root=engine_root, privileged=True))
-        return _price(waves, size, seed, scorer)
+        return _price(waves, size, seed, scorer, reward_version=model.config.reward_version)
 
 
 def _read_wave_shard(args):
     from main.data.shards import RunShards
-    from main.env.rewards import GAE_REWARD_VERSION
-    from main.env.value_boundaries import VALUE_TARGET_VERSION
-
-    path, names = args
+    path, names, reward_version = args
     shards = RunShards(path)
     out = []
     for run in shards.runs(names):
         key = run["run_id"]
-        if run["reward_version"] != GAE_REWARD_VERSION:
+        if run["reward_version"] != reward_version:
             raise ValueError(f"Duplicate episode or incompatible rewards in {key}")
-        if run.get("value_target_version") != VALUE_TARGET_VERSION:
+        if run.get("value_target_version") != value_target_version(reward_version):
             raise ValueError("PPO combat labels and frozen outside critic must use the same target contract")
         practice_mode = run.get("outcome") in ("practice_win", "practice_loss")
         frame = None
@@ -145,7 +144,22 @@ def _read_wave_shard(args):
     return out
 
 
-def _price(waves, size, seed, scorer):
+def _fight_outcome(record):
+    """(won, hp_delta_frac) for the training-only auxiliary combat outcome head."""
+    entry = record.get("entry") or {}
+    entry_hp = float(entry.get("current_hp", 0.0))
+    entry_max = max(float(entry.get("max_hp", 1.0)), 1.0)
+    if record.get("died"):
+        won, exit_hp = 0.0, 0.0
+    else:
+        won = 1.0
+        players = (record.get("context") or {}).get("players") or [{}]
+        exit_hp = float(players[0].get("current_hp", entry_hp))
+    hp_delta = max(-1.0, min(1.0, (exit_hp - entry_hp) / entry_max))
+    return won, round(hp_delta, 6)
+
+
+def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
     """Targets remain on their native reward scale across all waves in an update."""
     from concurrent.futures import ProcessPoolExecutor
     import multiprocessing
@@ -158,17 +172,19 @@ def _price(waves, size, seed, scorer):
         for names in RunShards(path).window_names(shards=1):
             jobs.append((name, path, names))
     workers = min(8, os.cpu_count() or 1, len(jobs))
-    if workers > 1 and len(jobs) > 1:
+    shards = [(p, n, reward_version) for _, p, n in jobs]
+    if workers > 1:
         ctx = multiprocessing.get_context("forkserver")
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-            decoded = list(pool.map(_read_wave_shard, [(p, n) for _, p, n in jobs]))
+            decoded = list(pool.map(_read_wave_shard, shards))
     else:
-        decoded = [_read_wave_shard((p, n)) for _, p, n in jobs]
+        decoded = [_read_wave_shard(shard) for shard in shards]
 
     runs, by_wave = {}, {name: [] for name in waves}
     wave_runs = []
     bootstraps = []
     fight_items = []
+    fight_outcomes = {}
     seen_keys = set()
     for (name, _, _), shard_runs in zip(jobs, decoded):
         for key, macros, practice_mode, frame, boundaries in shard_runs:
@@ -180,9 +196,12 @@ def _price(waves, size, seed, scorer):
                 boot_slot = len(bootstraps)
                 bootstraps.append(frame)
             fight_slots = {}
+            outcomes = {}
             for f, rec in boundaries.items():
                 fight_slots[f] = len(fight_items)
                 fight_items.append(rec)
+                outcomes[f] = _fight_outcome(rec)
+            fight_outcomes[key] = {i: outcomes[m["fight"]] for i, m in enumerate(macros) if m["fight"] in outcomes}
             wave_runs.append((key, macros, practice_mode, boot_slot, fight_slots))
             by_wave[name].append(key)
     boot_values = scorer.map_values(bootstraps) if bootstraps else []
@@ -205,8 +224,14 @@ def _price(waves, size, seed, scorer):
     for name, ids in by_wave.items():
         samples = {key: [(i, row.value, row.advantage) for i, row in enumerate(runs[key]) if (key, i) in chosen] for key in ids}
         targets = {key: [(i, row.target) for i, row in enumerate(runs[key]) if (key, i) in chosen] for key in ids}
-        method = "two-chain-gae-terminal-win-v3"
-        result[name] = write(waves[name], {"method": method, **stats}, samples, targets=targets)
+        aux = {
+            key: [[i, *fight_outcomes[key][i]] for i, _ in enumerate(runs[key]) if (key, i) in chosen and i in fight_outcomes[key]]
+            for key in ids
+        }
+        aux = {key: entries for key, entries in aux.items() if entries}
+        method = ("two-chain-gae-dense-progress-v1" if reward_version == DENSE_REWARD_VERSION
+                  else "two-chain-gae-terminal-win-v3")
+        result[name] = write(waves[name], {"method": method, **stats}, samples, targets=targets, aux=aux)
     return result
 
 
@@ -225,6 +250,7 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None):
     data = RunShards(paths)
     table = advantage.read(paths)
     targets = {key: value for path in paths for key, value in advantage.read_targets(path).items()}
+    aux_targets = {key: value for path in paths for key, value in advantage.read_aux(path).items()}
     size = cfg.ppo_batch_size
     step_size = min(cfg.ppo_step_size, size)
     if (
@@ -244,7 +270,7 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None):
     )
     stream_cfg = cfg if pack_size == cfg.logical_batch_size else replace(cfg, logical_batch_size=pack_size)
     weights = dict.fromkeys(data.source_counts, 1 / size)
-    weigh = with_advantages(table, "two_chain", 1., targets=targets)
+    weigh = with_advantages(table, "two_chain", 1., targets=targets, aux=aux_targets or None)
     cached = [] if epochs > 1 else None
     rng = random.Random(seed) if seed is not None else random
     reports = []

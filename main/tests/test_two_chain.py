@@ -373,10 +373,13 @@ def test_strict_combat_endpoint_and_outside_ledger_at_both_bosses():
         trajectory(macros, fight_targets={1: float("nan"), 2: .65})
 
 
-def test_common_map_replaces_only_resources_and_equal_resources_have_exactly_zero_value():
+@pytest.mark.parametrize("dense", [False, True])
+def test_common_map_replaces_only_resources_and_equal_resources_have_exactly_zero_value(dense):
     from contextlib import ExitStack
+    from dataclasses import replace
     from main.env.value_boundaries import entry_map
     from main.learn.combat_targets import FightTargets
+    from main.network.config import ModelConfig
 
     context = dict(floor=9, players=[dict(current_hp=29, potions=["p"], deck=["grown"], state="exit")])
     before = dict(current_hp=30, deck=["seed"])
@@ -384,7 +387,8 @@ def test_common_map_replaces_only_resources_and_equal_resources_have_exactly_zer
     assert entry_map(record) == dict(floor=9, players=[dict(current_hp=30, deck=["seed"], state="exit")])
     assert context["players"][0]["potions"] == ["p"]
     from main.tests.journeys import learner
-    policy = learner()
+    config = replace(ModelConfig.tiny(), dense_progress_rewards=dense, outside_win_probability=not dense)
+    policy = learner(model_config=config)
 
     class MapReader:
         def __enter__(self):
@@ -422,9 +426,9 @@ def test_common_map_replaces_only_resources_and_equal_resources_have_exactly_zer
         assert scored == pytest.approx([
             0.,
             exit_val - entry_val,
-            -1. - entry_val,
-            1. - entry_val,
-            -1. - entry_val,
+            (0. if dense else -1.) - entry_val,
+            (3. if dense else 1.) - entry_val,
+            (0. if dense else -1.) - entry_val,
         ])
         assert len(scorer.engines) == 2
         assert scored[4] < scored[0] < scored[3]
@@ -1326,3 +1330,37 @@ def test_fit_epochs_streams_shards_once_and_replays_cached_batches(tmp_path, mon
     assert len(reports) == 2
     assert all(r["distinct_decisions"] == 8 and r["optimizer_steps"] == 2 for r in reports)
     assert agent.updates == 4
+
+
+def test_phase_critic_cross_attention_and_aux_combat_head():
+    import torch
+    from main.network.critic import PhaseCritic, pack_private
+    from main.network.model import ValueHead
+
+    critic = PhaseCritic(64, lambda w: ValueHead(w, legacy=False), outside_win_probability=True)
+    # Zero-initialized residual projection matches private=None at initialization, even with empty rows.
+    state = torch.randn(3, 64, requires_grad=True)
+    in_combat = torch.tensor([True, False, True])
+    frames = [
+        {"privileged": [{"kind": "draw", "symbol": "CARD.STRIKE_DEFECT", "order": 0, "act": 0},
+                        {"kind": "selected_move", "symbol": "MOVE.TOADPOLE.ATTACK", "order": 0, "act": 0}]},
+        {"privileged": []},
+        {"privileged": [{"kind": "boss", "symbol": "ENCOUNTER.DONU_DECA", "order": 1, "act": 2}]},
+    ]
+    priv = pack_private(frames)
+    val_none = critic(state, in_combat, None)
+    val_priv, aux = critic(state, in_combat, priv, with_aux=True)
+    assert torch.allclose(val_none, val_priv, atol=1e-6)
+    assert aux.shape == (3, 2)
+    assert torch.allclose(aux, torch.zeros_like(aux), atol=1e-6)
+
+    # After non-zero projection weights, gradients flow cleanly to Cross-Attention, aux head, and state without NaNs.
+    with torch.no_grad():
+        critic.projection.weight.fill_(0.05)
+    val_priv2, aux2 = critic(state, in_combat, priv, with_aux=True)
+    loss = (val_priv2 - 0.3).square().mean() + (aux2 - 0.5).square().mean()
+    loss.backward()
+    assert torch.isfinite(state.grad).all()
+    assert critic.q_proj.weight.grad is not None and torch.isfinite(critic.q_proj.weight.grad).all()
+    assert critic.k_proj.weight.grad is not None and torch.isfinite(critic.k_proj.weight.grad).all()
+    assert critic.aux_combat[-1].weight.grad is not None and critic.aux_combat[-1].weight.grad.abs().sum() > 0

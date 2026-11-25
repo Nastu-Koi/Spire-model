@@ -1,5 +1,6 @@
 """Private native outcomes are encoded independently of the public actor vocabulary."""
 from functools import lru_cache
+import math
 
 import numpy as np
 import torch
@@ -57,32 +58,68 @@ def pack_private(frames):
 
 
 class PhaseCritic(nn.Module):
-    def __init__(self, width, head, *, outside_win_probability):
+    def __init__(self, width, head, *, outside_win_probability, dense_progress_rewards=False):
         super().__init__()
-        d = 32
+        d = 128
+        self.heads = 4
+        self.head_dim = d // self.heads
         self.symbol = nn.Embedding(len(private_symbols()) + 258, d, padding_idx=0)
         self.kind = nn.Embedding(len(KINDS) + 1, d, padding_idx=0)
-        self.projection = nn.Linear(d * len(KINDS), d, bias=False)
+        # Continuous order & act positional features: [1/sqrt(order), 1/order, 1/act, log1p(order)/4].
+        self.pos_proj = nn.Linear(4, d, bias=False)
+        self.q_norm = nn.RMSNorm(width)
+        self.k_norm = nn.RMSNorm(d)
+        self.q_proj = nn.Linear(width, d, bias=False)
+        self.k_proj = nn.Linear(d, d, bias=False)
+        self.v_proj = nn.Linear(d, d, bias=False)
+        # Zero-initialized residual projection back to full backbone width (`width`).
+        self.projection = nn.Linear(d, width, bias=False)
         nn.init.zeros_(self.projection.weight)
         self.outside_win_probability = outside_win_probability
-        self.combat = head(width + d)
-        self.outside = head(width + d)
+        self.dense_progress_rewards = dense_progress_rewards
+        self.combat = head(width)
+        self.outside = head(width)
+        # Training-only auxiliary combat fight-outcome head: predicts [win_logit, hp_delta_frac].
+        self.aux_combat = nn.Sequential(
+            nn.LayerNorm(width),
+            nn.Linear(width, max(32, width // 2)),
+            nn.GELU(),
+            nn.Linear(max(32, width // 2), 2),
+        )
+        nn.init.zeros_(self.aux_combat[-1].weight)
+        nn.init.zeros_(self.aux_combat[-1].bias)
 
-    def forward(self, state, in_combat=None, private=None):
+    def _fused(self, state, private=None):
+        state = state.float()
+        if private is None or private.shape[1] == 0:
+            return state
+        sym, kind, order, act = private.unbind(-1)
+        valid = sym != 0
+        ord_f = order.clamp_min(1).float()
+        act_f = act.clamp_min(1).float()
+        pos = torch.stack((torch.rsqrt(ord_f), 1.0 / ord_f, 1.0 / act_f, torch.log1p(ord_f) * 0.25), dim=-1)
+        kv = self.k_norm(self.symbol(sym) + self.kind(kind) + self.pos_proj(pos))
+        bsz, seq = sym.shape
+        q = self.q_proj(self.q_norm(state)).view(bsz, self.heads, 1, self.head_dim)
+        k = self.k_proj(kv).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(kv).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        mask = valid[:, None, None, :]
+        weights = scores.masked_fill(~mask, -1e9).softmax(-1) * mask
+        attn = torch.matmul(weights, v).transpose(1, 2).reshape(bsz, -1)
+        return state + self.projection(attn)
+
+    def forward(self, state, in_combat=None, private=None, *, with_aux=False):
         with torch.autocast(device_type=state.device.type, enabled=False):
-            state = state.float()
-            if private is None:
-                z = state.new_zeros((state.shape[0], self.projection.out_features))
-            else:
-                sym, kind, order, act = private.unbind(-1)
-                weights = torch.rsqrt(order.clamp_min(1).float()) / act.clamp_min(1)
-                tokens = (self.symbol(sym) + self.kind(kind)) * weights.unsqueeze(-1)
-                summaries = [((kind == i).unsqueeze(-1) * tokens).sum(1) for i in range(1, len(KINDS) + 1)]
-                z = self.projection(torch.cat(summaries, dim=-1))
-            inputs = torch.cat((state, z), dim=-1)
+            inputs = self._fused(state, private)
             if in_combat is None:
                 raise ValueError("Phase-specific values require a public combat flag")
             outside = self.outside(inputs)
             if self.outside_win_probability:
                 outside = 2 * torch.sigmoid(outside) - 1
-            return torch.where(in_combat, self.combat(inputs), outside)
+            elif self.dense_progress_rewards:
+                outside = torch.nn.functional.softplus(outside)
+            values = torch.where(in_combat, self.combat(inputs), outside)
+            if with_aux:
+                return values, self.aux_combat(inputs)
+            return values

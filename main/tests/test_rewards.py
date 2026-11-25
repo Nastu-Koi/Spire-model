@@ -198,6 +198,27 @@ def test_a10_only_pays_the_terminal_result_after_three_boss_milestones(won):
             MilestoneLedger.restore(dict(ledger.state_dict(), version=stale))
 
 
+@pytest.mark.parametrize("won", [True, False])
+def test_dense_a10_pays_new_floors_and_bosses_once_and_preserves_progress_at_death(won):
+    from main.env.rewards import DENSE_REWARD_VERSION
+
+    ledger = MilestoneLedger(version=DENSE_REWARD_VERSION)
+    assert ledger.apply([], position=(1, 1)) == 0.
+    assert ledger.apply([], position=(1, 2)) == .02
+    assert ledger.apply([encounter(1), encounter(1)], position=(1, 2)) == .5
+    assert ledger.apply([], position=(2, 0)) == 0.
+    assert ledger.apply([], position=(2, 1)) == .02
+    assert ledger.apply([encounter(2)], position=(2, 17)) == .52
+    first_boss = encounter(3, final=False, identity="first-boss")
+    assert ledger.apply([first_boss], position=(3, 16)) == .52
+    restored = MilestoneLedger.restore(json.loads(json.dumps(ledger.state_dict())))
+    assert restored.apply([dict(first_boss, encounter_id="repeat")], position=(3, 16)) == 0.
+    assert restored.apply([], position=(3, 17)) == .02
+    assert restored.apply([encounter(3), WIN, WIN] if won else [LOSS, LOSS]) == (3. if won else 0.)
+    assert restored.finish(won) == 0.
+    assert restored.components == pytest.approx(dict(floor=.10, boss=1.5, victory=3. if won else 0., defeat=0.))
+
+
 @pytest.mark.parametrize("kind", ["normal", "elite", "boss"])
 @pytest.mark.parametrize("won", [True, False])
 def test_practice_rewards_the_result_independently_of_potions_spent(kind, won):

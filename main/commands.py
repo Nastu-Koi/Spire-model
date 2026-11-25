@@ -36,6 +36,8 @@ def run_iterate(args, runtime):
                       else str(distill_start(distill, characters, ascension)))
 
     checkpoints = checkpoints_for(args.output, args.checkpoints)
+    if args.fresh_dense:
+        checkpoint = str(checkpoints / "initial")
     manifest = Path(checkpoint) / "manifest.json" if checkpoint else None
     asymmetric = manifest and manifest.is_file() and json.loads(manifest.read_text())["model"].get("asymmetric_value")
     dev = args.dev_seeds or saved.get("dev_seeds") or ("configs/dev-a10-six.json" if "Fool" in characters else
@@ -47,10 +49,13 @@ def run_iterate(args, runtime):
                   processes=args.processes, max_steps=args.max_steps, engine_root=args.engine_root, ascensions=[ascension, ascension],
                   window_shards=args.window_shards, learning_rates=args.learning_rates, clip=args.clip, dev_seeds=dev,
                   fight_groups=args.fight_groups if args.fight_groups is not None else saved.get("fight_groups", 64))
-    if asymmetric:
+    if asymmetric or args.fresh_dense:
         from main import ppo
-        state = ppo.run(args.output, ppo.Settings(**common), args.device, checkpoints, args.iterations, denoise=args.denoise)
+        settings = ppo.Settings(**common, initial_seed=args.seed if args.fresh_dense else None)
+        state = ppo.run(args.output, settings, args.device, checkpoints, args.iterations, denoise=args.denoise)
     else:
+        if args.forever:
+            raise ValueError("Continuous training requires an A10 two-chain PPO run")
         from main.iterate import Driver, Settings
         settings = Settings(**common, ranked_combat=ranked, batch=args.batch, kl=args.kl, archive_every=args.archive_every,
                             fight_macro_ratio=(args.fight_macro_ratio if args.fight_macro_ratio is not None else saved.get("fight_macro_ratio", .5)),

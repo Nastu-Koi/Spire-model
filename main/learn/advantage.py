@@ -27,7 +27,7 @@ def summary(values):
                 min=round(min(values), 5), max=round(max(values), 5))
 
 
-def write(directory, identity, runs, *, targets=None):
+def write(directory, identity, runs, *, targets=None, aux=None):
     """Write a wave's advantages. `identity` says what they were computed from;
     `runs` maps a run id to its decisions in order, each (macro index, value,
     advantage)."""
@@ -39,13 +39,15 @@ def write(directory, identity, runs, *, targets=None):
                                       for index, value, advantage in entries] for run, entries in runs.items()})
     if targets is not None:
         document["targets"] = targets
+    if aux is not None:
+        document["aux"] = aux
     temporary = path.with_name(path.name + ".tmp")
     # One write of the whole text, at gzip's level 6: piece by piece at level 9 it took
     # seconds a wave (`json.dump` writes a stream of small chunks).
     with gzip.open(temporary, "wt", encoding="utf-8", compresslevel=6) as stream:
         stream.write(json.dumps(document, allow_nan=False, separators=(",", ":")))
     temporary.replace(path)
-    return {key: value for key, value in document.items() if key not in ("advantages", "targets")}
+    return {key: value for key, value in document.items() if key not in ("advantages", "targets", "aux")}
 
 
 def header(directory):
@@ -57,7 +59,7 @@ def header(directory):
         document = json.load(stream)
     if document.get("format") != FORMAT:
         raise ValueError(f"Unsupported advantage file {path}")
-    return {key: value for key, value in document.items() if key not in ("advantages", "targets")}
+    return {key: value for key, value in document.items() if key not in ("advantages", "targets", "aux")}
 
 
 def current(directory, identity):
@@ -87,3 +89,10 @@ def read_targets(directory):
     with gzip.open(Path(directory) / FILE, "rt", encoding="utf-8") as stream:
         document = json.load(stream)
     return {(run, index): target for run, entries in document["targets"].items() for index, target in entries}
+
+
+def read_aux(directory):
+    with gzip.open(Path(directory) / FILE, "rt", encoding="utf-8") as stream:
+        document = json.load(stream)
+    aux = document.get("aux") or {}
+    return {(run, index): (float(won), float(hp_delta)) for run, entries in aux.items() for index, won, hp_delta in entries}
