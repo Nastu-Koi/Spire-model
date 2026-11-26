@@ -118,10 +118,11 @@ python -m main --device cuda iterate --distill-run runs/a10-six/distill \
 ```bash
 python -m main --device cuda --seed 0 iterate --fresh-dense \
   --config configs/rtxpro6000.json --workers 64 --processes 64 \
-  --output runs/a10-six-dense/ppo --seed-root a10-six-dense-ppo --forever
+  --output runs/a10-six-dense-cross-attention/ppo \
+  --seed-root a10-six-dense-cross-attention-ppo --forever
 ```
 
-`--fresh-dense` 从随机初始化开始同时学习策略、局外价值和战斗价值，跳过蒸馏与 EV／胜率准入。原始随机权重保存于 `initial`。`--forever` 持续训练并逐轮保存 `current`，用相同参数和输出目录恢复。需要跑完第 10 轮并做 600 局配对比较时，使用 `--iterations 10`。奖励与边界见 [环境实现](docs/implementation/env.md#奖励)。
+`--fresh-dense` 从随机初始化开始同时学习策略、局外价值和战斗价值，跳过蒸馏与 EV／胜率准入。原始随机权重保存于 `initial`。特权交叉注意力结构使用新运行目录。`--forever` 持续训练并逐轮保存 `current`，用相同参数和输出目录恢复。需要跑完第 10 轮并做 600 局配对比较时，使用 `--iterations 10`。奖励与边界见 [环境实现](docs/implementation/env.md#奖励)。
 
 ## 旧单价值头检查点
 

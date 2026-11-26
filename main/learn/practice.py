@@ -31,7 +31,8 @@ def planned_starts(output, number, model, vocabulary, count, seed):
         return saved["starts"]
     rows, previous = recent_entries(output, number)
     values = entry_values(model, vocabulary, rows)
-    chosen = choose_starts(values, count, seed, previous=previous)
+    dense_mode = bool(getattr(getattr(model, "config", None), "dense_progress_rewards", False))
+    chosen = choose_starts(values, count, seed, previous=previous, dense_mode=dense_mode)
     keys = ("path", "seed", "character", "run_id", "fight", "act", "kind", "encounter", "second_boss",
             "p_win", "public_value", "fresh_seed")
     starts = [{key: row[key] for key in keys} for row in chosen]
@@ -62,7 +63,7 @@ def calibrate(rows):
             row["p_win"] = wins / total
 
 
-def choose_starts(rows, count, seed, *, second_share=.1, previous=()):
+def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode=False):
     rng = random.Random(seed)
     recent = defaultdict(list)
     for row in previous:
@@ -82,9 +83,17 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=()):
             second[row["encounter"]].append(row)
     if not ordinary:
         ordinary = choices
-    weights = [(r["p_win"] * (1-r["p_win"])) ** 3 for r in ordinary]
+    if dense_mode and all("aux_p_win" in r for r in ordinary):
+        weights = [(r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2 for r in ordinary]
+        floor_share = 0.2
+    else:
+        weights = [(r["p_win"] * (1 - r["p_win"])) ** 3 for r in ordinary]
+        floor_share = 0.1
     total = sum(weights)
-    normalized = [.1 / len(weights) + .9 * w / total for w in weights]
+    if total > 0:
+        normalized = [floor_share / len(weights) + (1.0 - floor_share) * w / total for w in weights]
+    else:
+        normalized = [1.0 / len(weights)] * len(weights)
     encounters = sorted(second)
     rates = [((1 + sum(recent[name][-100:])) / (2 + len(recent[name][-100:]))) ** 2 for name in encounters]
     output = []
@@ -123,9 +132,9 @@ def _load_entry_chunk(args):
 
 def entry_values(model, vocabulary, rows, *, precision=None):
     from concurrent.futures import ProcessPoolExecutor
-    import multiprocessing
     import os
     import torch
+    from main.learn.loader import forkserver_context
     from main.play.rollout import precision_context
 
     waiting = [r for r in rows if r.get("public_entry")]
@@ -139,21 +148,36 @@ def entry_values(model, vocabulary, rows, *, precision=None):
     chunks = [(paths[i : i + chunk_size], vocabulary) for i in range(0, len(paths), chunk_size)]
     workers = min(ENTRY_VALUE_WORKERS, os.cpu_count() or 1, len(chunks))
     if workers > 1 and len(paths) > 32:
-        ctx = multiprocessing.get_context("forkserver")
+        ctx = forkserver_context()
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
             batches = list(pool.map(_load_entry_chunk, chunks))
     else:
         batches = [_load_entry_chunk(chunk) for chunk in chunks]
     model.eval()
     offset = 0
+    want_aux = bool(getattr(model.config, "asymmetric_value", False) and getattr(model.config, "dense_progress_rewards", False))
     with torch.inference_mode():
         for batch in batches:
             count = len(batch.lengths)
             batch = batch.to(model.device)
             with precision_context(model, precision):
-                states = model.hidden(batch)[:, 0]
-            scores = model.value_from_state(states.float(), batch.in_combat).tolist()
-            for row, value in zip(waiting[offset : offset + count], scores):
-                row["public_value"] = value
+                hidden = model.hidden(batch)
+                states = hidden[:, 0]
+            public_valid = model._public_valid(hidden, batch.lengths) if hasattr(model, "_public_valid") else None
+            if want_aux:
+                scores_t, aux_t = model.value_from_state(
+                    states.float(), batch.in_combat, public=hidden.float(), public_valid=public_valid, with_aux=True
+                )
+                scores = scores_t.tolist()
+                aux_probs = torch.sigmoid(aux_t[:, 0].float()).tolist()
+                for row, value, p_fight in zip(waiting[offset : offset + count], scores, aux_probs):
+                    row["public_value"] = value
+                    row["aux_p_win"] = p_fight
+            else:
+                scores = model.value_from_state(
+                    states.float(), batch.in_combat, public=hidden.float(), public_valid=public_valid
+                ).tolist()
+                for row, value in zip(waiting[offset : offset + count], scores):
+                    row["public_value"] = value
             offset += count
     return waiting

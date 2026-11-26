@@ -17,10 +17,12 @@ from main.play.rollout import precision_context
 
 RATE = 2e-4
 READ_BATCH = 512
-FIT_BATCH = 512
+FIT_BATCH = 128
 FIT_WINDOW = 8
-FIT_MAX_EPOCHS = 6
+FIT_MAX_EPOCHS = 12
 GAIN = 0.005
+WARMUP_MIN_OUTSIDE_EV = 0.30
+WARMUP_MIN_COMBAT_EV = 0.25
 
 
 def fight_keys(shards):
@@ -121,12 +123,12 @@ class Values:
             self.model.train(training)
         return table
 
-    def fit(self, shards, vocabulary, returns, *, max_epochs=FIT_MAX_EPOCHS, phase=None):
-        part = replace(self.config, logical_batch_size=FIT_BATCH)
+    def fit(self, shards, vocabulary, returns, *, max_epochs=FIT_MAX_EPOCHS, phase=None, aux_targets=None, batch_size=FIT_BATCH):
+        part = replace(self.config, logical_batch_size=READ_BATCH)
         training = self.model.training
         self.model.eval()
         state_chunks, target_list, run_ids = [], [], []
-        private_rows, phases = [], []
+        private_rows, public_rows, phases, aux_list = [], [], [], []
         # Extract present-policy hidden states once; never cached across policy updates.
         try:
             with torch.no_grad():
@@ -147,9 +149,12 @@ class Values:
                                 and (phase is None or bool(item.fight) == (phase == "combat"))]
                         if not keep:
                             continue
+                        gpu_prep = prepared.to(self.device)
                         with precision_context(self.model, self.config.precision):
-                            hidden = self.model.hidden(prepared.to(self.device).batch)
-                            states = hidden[prepared.first, 0].detach().float()
+                            hidden = self.model.hidden(gpu_prep.batch)
+                            first_hidden = hidden.index_select(0, gpu_prep.first)
+                            states = first_hidden[:, 0].detach().float()
+                        lengths = gpu_prep.batch.lengths.index_select(0, gpu_prep.first).tolist()
                         if len(keep) != len(micro):
                             idx = torch.tensor(keep, dtype=torch.long, device=self.device)
                             states = states.index_select(0, idx)
@@ -161,6 +166,8 @@ class Values:
                                 private = prepared.privileged
                                 private_rows.append(private[i][private[i, :, 0] != 0].detach().cpu() if private is not None
                                                     else torch.empty((0, 4), dtype=torch.long))
+                                public_rows.append(first_hidden[i, :lengths[i]].detach().to(device="cpu", dtype=torch.bfloat16))
+                                aux_list.append(aux_targets.get((item.run_id, item.index)) if aux_targets is not None else None)
                             target_list.append(returns[item.run_id] if phase is None else returns[item.run_id, item.index])
                             run_ids.append(item.run_id)
         finally:
@@ -176,14 +183,22 @@ class Values:
 
         all_states = torch.cat(state_chunks, dim=0)
         phase_tensor = torch.tensor(phases, dtype=torch.bool, device=self.device)
-        def predict(indices):
+        has_any_aux = bool(self.asymmetric and aux_targets and any(a is not None for a in aux_list))
+
+        def predict(indices, *, with_aux=False):
             states = all_states.index_select(0, indices)
             if not self.asymmetric:
                 return self.net(states)
             rows = indices.tolist()
             z = torch.nn.utils.rnn.pad_sequence([private_rows[i] for i in rows], batch_first=True).to(states.device)
+            pub_list = [public_rows[i] for i in rows]
+            pub_lens = torch.tensor([len(p) for p in pub_list], dtype=torch.long, device=states.device)
+            pub = torch.nn.utils.rnn.pad_sequence(pub_list, batch_first=True).to(device=states.device, dtype=torch.float32)
+            pub_valid = torch.arange(pub.shape[1], device=states.device)[None, :] < pub_lens[:, None]
             flags = phase_tensor.index_select(0, indices)
-            return self.model.value_from_state(states, flags, z if z.shape[1] else None)
+            return self.model.value_from_state(
+                states, flags, z if z.shape[1] else None, public=pub, public_valid=pub_valid, with_aux=with_aux
+            )
         all_targets = torch.tensor(target_list, dtype=torch.float32, device=self.device)
         del state_chunks
 
@@ -224,31 +239,49 @@ class Values:
                 perm = torch.randperm(len(train_idx), generator=generator).to(self.device)
                 order = train_idx.index_select(0, perm)
                 epoch_loss = torch.zeros((), dtype=torch.float64, device=self.device)
-                for start in range(0, len(order), FIT_BATCH):
-                    batch_idx = order[start : start + FIT_BATCH]
+                for start in range(0, len(order), batch_size):
+                    batch_idx = order[start : start + batch_size]
                     self.head.zero_grad(set_to_none=True)
-                    predicted = predict(batch_idx)
+                    out = predict(batch_idx, with_aux=has_any_aux)
+                    if has_any_aux:
+                        predicted, aux_pred = out
+                    else:
+                        predicted, aux_pred = out, None
                     target = all_targets.index_select(0, batch_idx)
-                    loss = (predicted - target).square().mean()
+                    mse_loss = (predicted - target).square().mean()
+                    loss = mse_loss
+                    if aux_pred is not None:
+                        rows = batch_idx.tolist()
+                        mask = torch.tensor([aux_list[i] is not None for i in rows], device=self.device)
+                        if mask.any():
+                            win_t = torch.tensor([aux_list[i][0] if aux_list[i] is not None else 0.0 for i in rows], dtype=torch.float32, device=self.device)
+                            hp_t = torch.tensor([aux_list[i][1] if aux_list[i] is not None else 0.0 for i in rows], dtype=torch.float32, device=self.device)
+                            win_bce = torch.nn.functional.binary_cross_entropy_with_logits(aux_pred[:, 0].float(), win_t, reduction="none")
+                            hp_mse = (aux_pred[:, 1].float().tanh() - hp_t).square()
+                            loss = loss + (0.1 * (win_bce + hp_mse) * mask).sum() / mask.sum().clamp_min(1)
                     loss.backward()
                     if phase is not None:
                         # AdamW also updates parameters with zero gradients. In the combat
                         # stage the shared private embedding and outside teacher must stay fixed.
                         for name, parameter in self.net.named_parameters():
-                            if (phase == "combat" and not name.startswith("combat.")
-                                    or phase == "outside" and name.startswith("combat.")):
+                            if (phase == "combat" and not name.startswith(("combat.", "aux_combat."))
+                                    or phase == "outside" and name.startswith(("combat.", "aux_combat."))):
                                 parameter.grad = None
                     torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0, error_if_nonfinite=True)
                     self.head.step()
                     ema.update(self.model)
-                    epoch_loss += loss.detach() * len(batch_idx)
+                    epoch_loss += mse_loss.detach() * len(batch_idx)
                     steps += 1
                 epochs_run = epoch + 1
                 last_train_mse = float(epoch_loss.item() / max(len(order), 1))
                 if val_idx is not None:
                     self.net.eval()
                     with torch.no_grad():
-                        val_pred = predict(val_idx)
+                        val_chunks = []
+                        for start in range(0, len(val_idx), READ_BATCH):
+                            part_idx = val_idx[start : start + READ_BATCH]
+                            val_chunks.append(predict(part_idx))
+                        val_pred = torch.cat(val_chunks, dim=0)
                         val_mse = float(
                             (val_pred - all_targets.index_select(0, val_idx))
                             .square()
@@ -448,3 +481,218 @@ def check(values, held, vocabulary):
         std=round(float(found.std()), 4),
         mse=round(float(np.square(held.returns - found).mean()), 5),
     )
+
+
+def aux_targets_for(shards):
+    """Extract {(run_id, macro_index): (won, hp_delta)} from sharded runs' value_boundaries."""
+    from main.learn.gae import _fight_outcome
+
+    out = {}
+    for names in shards.window_names(shards=4, shuffle=False):
+        for run in shards.read(names):
+            boundaries = run.get("value_boundaries") or {}
+            outcomes = {int(k): _fight_outcome(v) for k, v in boundaries.items()}
+            for idx, macro in enumerate(run.get("macros", ())):
+                fight = macro.get("fight")
+                if fight is not None and fight in outcomes:
+                    out[run["run_id"], idx] = outcomes[fight]
+    return out
+
+
+@torch.no_grad()
+def evaluate_aux(model, shards, vocabulary, config, aux_targets):
+    """Evaluate aux_combat win accuracy and HP delta MAE on held-out combat decisions."""
+    if not aux_targets or not model.config.asymmetric_value:
+        return dict(decisions=0, win_accuracy=None, hp_mae=None)
+    part = replace(config, logical_batch_size=READ_BATCH)
+    training = model.training
+    model.eval()
+    correct = total = 0
+    hp_err = 0.0
+    try:
+        for logical in stream(shards, vocabulary, part, window_shards=8, shuffle=False, first_only=True, combat=True):
+            for micro, prepared in logical:
+                if prepared is None:
+                    continue
+                with precision_context(model, config.precision):
+                    _, aux_pred = model.values(prepared.to(model.device), warmup=True, with_aux=True)
+                preds = aux_pred.float().cpu().tolist()
+                for item, (win_logit, hp_raw) in zip(micro, preds, strict=True):
+                    target = aux_targets.get((item.run_id, item.index))
+                    if target is None:
+                        continue
+                    won, hp_delta = target
+                    correct += int((win_logit >= 0.0) == (won >= 0.5))
+                    hp_err += abs(float(np.tanh(hp_raw)) - hp_delta)
+                    total += 1
+    finally:
+        model.train(training)
+    if not total:
+        return dict(decisions=0, win_accuracy=None, hp_mae=None)
+    return dict(decisions=total, win_accuracy=round(correct / total, 4), hp_mae=round(hp_err / total, 4))
+
+
+def warmup_value_checkpoint(
+    checkpoint,
+    output,
+    *,
+    device,
+    seed_root,
+    characters,
+    ascension=10,
+    target_decisions=32768,
+    runs_per_wave=32,
+    held_runs=16,
+    phase="dense",
+    reset_critic=False,
+    min_outside_ev=WARMUP_MIN_OUTSIDE_EV,
+    min_combat_ev=WARMUP_MIN_COMBAT_EV,
+    allow_low_value_ev=False,
+    workers=64,
+    engine_root=None,
+    exclude_seeds=(),
+    save_checkpoint_path=None,
+):
+    """One-shot 32k six-character value head warmup with frozen policy backbone and hard EV gate."""
+    import json
+    import math
+    import time
+    from main.env.engine import AlphaEngine
+    from main.env.seeds import excluded_seeds, round_seeds
+    from main.env.value_boundaries import value_target_version
+    from main.learn.combat_targets import warmup_targets
+    from main.learn.trainer import Learner
+    from main.network.critic import PhaseCritic
+    from main.network.model import ValueHead
+    from main.play.groups import start_jobs
+    from main.play.rollout import RolloutRunner
+    from main.play.sampling import Samplers, bias_budget
+    from main.ppo import _wave
+
+    out_dir = Path(output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_path = Path(save_checkpoint_path) if save_checkpoint_path else out_dir / "calibrated"
+
+    learner, _ = Learner.load(checkpoint, device, weights_only=True)
+    model = learner.model
+    dense = phase == "dense"
+    want_config = replace(
+        model.config,
+        asymmetric_value=True,
+        dense_progress_rewards=dense,
+        outside_win_probability=not dense,
+    )
+    need_reset = (
+        reset_critic
+        or not model.config.asymmetric_value
+        or model.config.dense_progress_rewards != dense
+        or model.config.outside_win_probability != (not dense)
+    )
+    model.config = want_config
+    if need_reset:
+        d = want_config.hidden_size
+        model.value_head = PhaseCritic(
+            d,
+            lambda n: ValueHead(n, legacy=False),
+            outside_win_probability=want_config.outside_win_probability,
+            dense_progress_rewards=want_config.dense_progress_rewards,
+        ).to(device)
+        learner = Learner(model, learner.vocabulary, learner.config)
+        ema.reset(model)
+
+    excluded = excluded_seeds(exclude_seeds) if exclude_seeds else set()
+    runner = RolloutRunner(
+        model,
+        learner.vocabulary,
+        precision=learner.config.precision,
+        ascension=ascension,
+        iteration=0,
+        temperatures=learner.config.temperatures,
+        two_chain=True,
+        value_boundaries=True,
+    )
+    engine_factory = lambda: AlphaEngine(root=engine_root, privileged=True)
+
+    t0 = time.monotonic()
+    wave_dirs = []
+    collected = 0
+    slot = 0
+    with Samplers(engine_factory, model, learner.vocabulary, engines=workers, bias_budget=bias_budget(model.config)) as pool:
+        while collected < target_decisions:
+            slot += 1
+            seeds = round_seeds(f"{seed_root}:warmup", slot, runs_per_wave, excluded, list(characters))
+            excluded.update(s for rows in seeds.values() for s in rows)
+            wdir = out_dir / f"warmup-wave-{slot:03d}"
+            n = _wave(pool, runner, wdir, start_jobs(seeds, 0, f"warmup-{slot:03d}", ("act", 4)), practice_mode=False)
+            wave_dirs.append(wdir)
+            collected += n
+        held_seeds = round_seeds(f"{seed_root}:warmup-held", 1, held_runs, excluded, list(characters))
+        held_dir = out_dir / "warmup-held"
+        _wave(pool, runner, held_dir, start_jobs(held_seeds, 0, "warmup-held", ("act", 4)), practice_mode=False)
+    sample_seconds = time.monotonic() - t0
+
+    t1 = time.monotonic()
+    train_shards = RunShards(wave_dirs)
+    held_shards = RunShards(held_dir)
+    values = Values(out_dir / "value.pt", model, learner.config, device, restore=False)
+
+    outside_targets, _ = warmup_targets(train_shards, model, learner.vocabulary, combat=False)
+    outside_fit = values.fit(train_shards, learner.vocabulary, outside_targets, phase="outside", batch_size=FIT_BATCH)
+    combat_targets, _ = warmup_targets(train_shards, model, learner.vocabulary, combat=True)
+    combat_aux = aux_targets_for(train_shards)
+    combat_fit = values.fit(
+        train_shards, learner.vocabulary, combat_targets, phase="combat", aux_targets=combat_aux, batch_size=FIT_BATCH
+    )
+    values.save()
+    fit_seconds = time.monotonic() - t1
+
+    t2 = time.monotonic()
+    preds = values.read(held_shards, learner.vocabulary)
+    held_out, _ = warmup_targets(held_shards, model, learner.vocabulary, combat=False)
+    held_com, _ = warmup_targets(held_shards, model, learner.vocabulary, combat=True)
+    outside_ev = explained([held_out[k] for k in held_out], [preds[k] for k in held_out])
+    combat_ev = explained([held_com[k] for k in held_com], [preds[k] for k in held_com])
+    held_aux = evaluate_aux(model, held_shards, learner.vocabulary, learner.config, aux_targets_for(held_shards))
+    eval_seconds = time.monotonic() - t2
+
+    passed = (
+        math.isfinite(outside_ev)
+        and math.isfinite(combat_ev)
+        and outside_ev >= min_outside_ev
+        and combat_ev >= min_combat_ev
+    )
+    report = dict(
+        phase=phase,
+        reward_version=model.config.reward_version,
+        value_target_version=value_target_version(model.config.reward_version),
+        collected_decisions=collected,
+        waves=len(wave_dirs),
+        fit=dict(outside=outside_fit, combat=combat_fit),
+        held=dict(
+            outside_decisions=len(held_out),
+            combat_decisions=len(held_com),
+            outside_ev=round(outside_ev, 5) if math.isfinite(outside_ev) else None,
+            combat_ev=round(combat_ev, 5) if math.isfinite(combat_ev) else None,
+            aux_combat=held_aux,
+        ),
+        gate=dict(
+            min_outside_ev=min_outside_ev,
+            min_combat_ev=min_combat_ev,
+            passed=passed,
+            continued_with_low_ev=bool(not passed and allow_low_value_ev),
+        ),
+        seconds=dict(
+            sampling=round(sample_seconds, 2),
+            fitting=round(fit_seconds, 2),
+            evaluating=round(eval_seconds, 2),
+        ),
+        checkpoint=str(save_path),
+    )
+    (out_dir / "warmup-report.json").write_text(json.dumps(report, indent=2))
+    if not passed and not allow_low_value_ev:
+        raise ValueError(
+            f"Value warmup gate failed: outside_ev={report['held']['outside_ev']} (min {min_outside_ev}), "
+            f"combat_ev={report['held']['combat_ev']} (min {min_combat_ev})"
+        )
+    learner.save(save_path, extra=dict(value_gate=report["gate"], warmup_report=report["held"]))
+    return report

@@ -15,7 +15,9 @@ The round's summary keeps the names a round has always had on disk (`FORMAT`, ki
 
 import gzip
 import json
+import queue
 import shutil
+import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -60,7 +62,7 @@ class WaveWriter:
     digest (`digests`), the quarantine of the rest, and the counts of its summary;
     with `fight_entries`, the records and entry saves of their fights (`fights`)."""
 
-    def __init__(self, directory, shard_samples=2000, *, resume=False, fight_entries=False):
+    def __init__(self, directory, shard_samples=2000, *, resume=False, fight_entries=False, async_io=True):
         """With `resume`, the segments a cut-off wave finished stand (`done` names
         them) and the rest are written after them."""
         self.directory = Path(directory)
@@ -90,30 +92,83 @@ class WaveWriter:
                 run = RunShards(self.directory, [row]).read([row["shard"]])[0]
                 self.shards.contracts[row["contract"]] = run["contract"]
         self.fights = FightWriter(self.directory, self.done if resume else None) if fight_entries else None
+        self._queue = queue.Queue() if async_io else None
+        self._io_error = None
+        self._io_thread = None
+        if async_io:
+            self._io_thread = threading.Thread(target=self._io_loop, name="wave-writer", daemon=True)
+            self._io_thread.start()
+
+    def _raise_if_failed(self):
+        if self._io_error is not None:
+            error = self._io_error
+            self._io_error = None
+            raise error
+
+    def _write_task(self, task):
+        kind = task[0]
+        if kind == "quarantine":
+            _, run_id, member = task
+            directory = self.directory / "quarantine"
+            directory.mkdir(exist_ok=True)
+            (directory / (run_id.replace(":", "-") + ".json.gz")).write_bytes(member)
+            return
+        _, run_id, maps, member, row, stored_steps, contract, digest_bytes, records = task
+        if maps:
+            directory = self.directory / "maps" / run_id.replace(":", "-")
+            directory.mkdir(parents=True, exist_ok=True)
+            for i, point in enumerate(maps):
+                (directory / f"{i:03d}.json.gz").write_bytes(point)
+        self.shards.write(member, row, stored_steps, contract)
+        # After the shard and its index: a digest line is never of a segment the index lacks.
+        if digest_bytes is not None:
+            self.digests.write(digest_bytes)
+            self.digests.flush()
+        if self.fights is not None and records is not None:
+            self.fights.add(records)
+
+    def _io_loop(self):
+        while True:
+            task = self._queue.get()
+            if task is None:
+                return
+            if self._io_error is not None:
+                continue
+            try:
+                self._write_task(task)
+            except BaseException as error:
+                self._io_error = error
 
     def add(self, run):
         """A segment as its sampling process handed it over (`sampling._handed`). Its
         fights' records are written once the segment is: a finished segment's only."""
+        self._raise_if_failed()
         maps = run.pop("map_points", ())
         records = run.pop("fight_records", None)
         if run["status"] != "complete":
-            directory = self.directory / "quarantine"
-            directory.mkdir(exist_ok=True)
-            (directory / (run["run_id"].replace(":", "-") + ".json.gz")).write_bytes(run["member"])
+            task = ("quarantine", run["run_id"], run["member"])
+            if self._queue is not None:
+                self._queue.put(task)
+            else:
+                self._write_task(task)
             self.failed[run.get("error") or run["status"]] += 1
             return False
-        if maps:
-            directory = self.directory / "maps" / run["run_id"].replace(":", "-")
-            directory.mkdir(parents=True, exist_ok=True)
-            for i, point in enumerate(maps):
-                (directory / f"{i:03d}.json.gz").write_bytes(point)
-        self.shards.write(run["member"], index_row(run, phases=run["phases"]), run["stored_steps"], run["contract"])
-        # After the shard and its index: a digest line is never of a segment the index lacks.
-        if run.get("digest") is not None:
-            self.digests.write(run["digest"])
-            self.digests.flush()
-        if self.fights is not None and records is not None:
-            self.fights.add(records)
+        row = index_row(run, phases=run["phases"])
+        task = (
+            "complete",
+            run["run_id"],
+            maps,
+            run["member"],
+            row,
+            run["stored_steps"],
+            run["contract"],
+            run.get("digest"),
+            records,
+        )
+        if self._queue is not None:
+            self._queue.put(task)
+        else:
+            self._write_task(task)
         self.outcomes[run["outcome"]] += 1
         self.phases.update(run["phases"])
         self.groups.add(run["group"])
@@ -124,10 +179,17 @@ class WaveWriter:
         return True
 
     def close_files(self):
-        self.shards.close()
-        self.digests.close()
-        if self.fights is not None:
-            self.fights.close()
+        if self._io_thread is not None:
+            self._queue.put(None)
+            self._io_thread.join()
+            self._io_thread = None
+        try:
+            self._raise_if_failed()
+        finally:
+            self.shards.close()
+            self.digests.close()
+            if self.fights is not None:
+                self.fights.close()
 
     def tally(self):
         """What a wave's summary counts of the segments it wrote."""

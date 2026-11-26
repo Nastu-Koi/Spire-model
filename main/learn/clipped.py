@@ -81,6 +81,10 @@ class Clipped:
     def __init__(self, reference, *, clip=CLIP, kl=KL, joint=False):
         self.joint = joint
         self.phase_tallies = {}
+        self.ev_tallies = {}
+        self.aux_tally = None
+        self.approx_kl_sum = None
+        self.approx_kl_count = 0
         if not 0 < clip < 1:
             raise ValueError("The clip ε is in (0, 1)")
         if any(value < 0 for value in (kl.values() if isinstance(kl, dict) else [kl])):
@@ -156,6 +160,15 @@ class Clipped:
             combat = torch.tensor([item.fight for item in micro], device=model.device)
             coefs = torch.where(combat, learner.config.combat_entropy, learner.config.outside_entropy)
             loss = loss + .5 * (values.float() - targets).square() - coefs * entropy.float()
+            with torch.no_grad():
+                v_det = values.detach().float()
+                err = targets - v_det
+                for phase, mask in (("combat", combat), ("outside", ~combat)):
+                    n = mask.sum().double()
+                    t_m = targets.masked_select(mask).double()
+                    e_m = err.masked_select(mask).double()
+                    ev_vec = torch.stack((n, t_m.sum(), t_m.square().sum(), e_m.sum(), e_m.square().sum()))
+                    self.ev_tallies[phase] = self.ev_tallies.get(phase, 0) + ev_vec
             if aux_pred is not None:
                 has_aux = torch.tensor([item.aux_target is not None for item in micro], device=model.device)
                 win_tgt = given([item.aux_target[0] if item.aux_target is not None else 0.0 for item in micro], model.device)
@@ -163,10 +176,19 @@ class Clipped:
                 win_bce = torch.nn.functional.binary_cross_entropy_with_logits(aux_pred[:, 0].float(), win_tgt, reduction="none")
                 hp_mse = (aux_pred[:, 1].float().tanh() - hp_tgt).square()
                 loss = loss + torch.where(has_aux, 0.1 * (win_bce + hp_mse), torch.zeros_like(loss))
+                with torch.no_grad():
+                    aux_n = has_aux.sum().double()
+                    aux_correct = (((aux_pred[:, 0].detach().float() >= 0.0) == (win_tgt >= 0.5)) & has_aux).sum().double()
+                    aux_hp_mae = ((aux_pred[:, 1].detach().float().tanh() - hp_tgt).abs() * has_aux).sum().double()
+                    aux_vec = torch.stack((aux_n, aux_correct, aux_hp_mae))
+                    self.aux_tally = aux_vec if self.aux_tally is None else self.aux_tally + aux_vec
             for phase, mask in (("combat", combat), ("outside", ~combat)):
                 sums = torch.stack((entropy.detach().masked_select(mask).sum(), accuracy[:, 1].masked_select(mask).sum()))
                 self.phase_tallies[phase] = self.phase_tallies.get(phase, 0) + sums
         with torch.no_grad():
+            step_kl = ((ratio.detach() - 1.0) - log_ratio.detach()).sum().double()
+            self.approx_kl_sum = step_kl if self.approx_kl_sum is None else self.approx_kl_sum + step_kl
+            self.approx_kl_count += len(micro)
             # Clipped: the bound is the smaller term, so the ratio no longer moves it.
             clipped = ((bounded * advantage < pushed) & (advantage != 0)).sum()
             # The ratios by the sign of the advantage: how many, how many above `OVER`, the largest.
@@ -214,8 +236,27 @@ class Clipped:
     def summary(self):
         """The same over everything seen; with a κ for each source, by source too (`sources`)."""
         found = dict(self.means(self._all, self._samples_all), samples=self._samples_all)
+        found["approx_kl"] = (
+            float(self.approx_kl_sum.item() / self.approx_kl_count) if self.approx_kl_count and self.approx_kl_sum is not None else 0.0
+        )
         if self.joint:
             found["entropy_by_phase"] = {k: float(t[0] / t[1].clamp_min(1)) for k, t in self.phase_tallies.items()}
+            online_ev = {}
+            for phase, vec in self.ev_tallies.items():
+                n, sum_t, sum_t2, sum_e, sum_e2 = vec.tolist()
+                if n > 1:
+                    var_t = sum_t2 / n - (sum_t / n) ** 2
+                    var_e = sum_e2 / n - (sum_e / n) ** 2
+                    online_ev[phase] = round(1.0 - var_e / var_t, 5) if var_t > 1e-12 else None
+                else:
+                    online_ev[phase] = None
+            found["online_ev_by_phase"] = online_ev
+            if self.aux_tally is not None:
+                aux_n, aux_correct, aux_hp_mae = self.aux_tally.tolist()
+                found["aux_combat"] = (
+                    dict(decisions=int(round(aux_n)), win_accuracy=round(aux_correct / aux_n, 4), hp_mae=round(aux_hp_mae / aux_n, 4))
+                    if aux_n > 0 else dict(decisions=0, win_accuracy=None, hp_mae=None)
+                )
         if isinstance(self.kl, dict):
             found["sources"] = {source: dict(self.means(tally, count), samples=count)
                                 for source, (tally, count) in sorted(self._sources.items())}

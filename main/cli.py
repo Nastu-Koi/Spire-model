@@ -120,6 +120,34 @@ def parser():
     x.add_argument("--seed-root", required=True)
     x.add_argument("--exclude-seeds", nargs="*", default=EXCLUDED_SEEDS)
     x.add_argument("--held-runs", type=int, default=48)
+    x.add_argument(
+        "--policy-only",
+        action="store_true",
+        help="Train policy KL only during distillation; defer value head warmup to `warmup-value`",
+    )
+
+    x = sub.add_parser(
+        "warmup-value",
+        help="Warm up the privileged dual value heads and aux_combat on 32k six-character decisions with a hard EV gate",
+    )
+    x.add_argument("--checkpoint", required=True)
+    x.add_argument("--output", required=True)
+    x.add_argument("--save-checkpoint", help="Destination checkpoint path (default: <output>/calibrated)")
+    x.add_argument("--seed-root", required=True)
+    x.add_argument("--characters", nargs="+", choices=CHARACTERS, default=list(CHARACTERS))
+    x.add_argument("--ascension", type=int, default=10)
+    x.add_argument("--target-decisions", type=int, default=32768)
+    x.add_argument("--runs-per-wave", type=int, default=32, help="Games per character per warmup sampling wave")
+    x.add_argument("--held-runs", type=int, default=16, help="Independent held-out games per character")
+    x.add_argument("--phase", choices=("dense", "terminal"), default="dense",
+                   help="Phase 1 dense progress rewards or Phase 2 signed terminal ±1")
+    x.add_argument("--reset-critic", action="store_true", help="Reinitialize value_head weights before warmup")
+    x.add_argument("--min-outside-ev", type=float, default=0.30)
+    x.add_argument("--min-combat-ev", type=float, default=0.25)
+    x.add_argument("--allow-low-value-ev", action="store_true")
+    x.add_argument("--workers", type=int, default=64)
+    x.add_argument("--engine-root")
+    x.add_argument("--exclude-seeds", nargs="*", default=EXCLUDED_SEEDS)
 
     x = sub.add_parser(
         "evaluate",

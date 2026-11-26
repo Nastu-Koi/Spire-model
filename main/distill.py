@@ -571,10 +571,11 @@ def run(args):
     output.mkdir(parents=True, exist_ok=True)
     checkpoints = Path(args.checkpoints)
     checkpoints.mkdir(parents=True, exist_ok=True)
+    policy_only = bool(getattr(args, "policy_only", False))
     profile = json.loads(Path(args.profile).read_text())
     config = ModelConfig(**profile["model"])
-    if config.asymmetric_value and not config.outside_win_probability:
-        raise ValueError("New A10 distillation requires the signed win-probability outside critic")
+    if config.asymmetric_value and not (config.outside_win_probability or config.dense_progress_rewards):
+        raise ValueError("New A10 distillation requires either dense progress or signed win-probability outside critic")
     training = replace(TrainConfig(**profile["training"]), ascension=args.ascension)
     rate_path = getattr(args, "learning_rates", None)
     rates = LearningRates.load(rate_path) if rate_path else None
@@ -614,8 +615,11 @@ def run(args):
     saved = sorted(checkpoints.glob("round-*"))
     if saved:
         learner, _ = Learner.load(saved[-1], args.device, rates=rates)
-        if config.asymmetric_value and not (learner.model.config.asymmetric_value and learner.model.config.outside_win_probability):
-            raise ValueError("Distillation checkpoint lacks the signed win-probability critic")
+        if config.asymmetric_value and not (
+            learner.model.config.asymmetric_value
+            and (learner.model.config.outside_win_probability or learner.model.config.dense_progress_rewards)
+        ):
+            raise ValueError("Distillation checkpoint lacks a compatible asymmetric critic")
         done = int(saved[-1].name.split("-")[-1])
     else:
         torch.manual_seed(args.seed)
@@ -769,25 +773,28 @@ def run(args):
         )
         seconds["policy_update"] = time.monotonic() - stage_started
         stage_started = time.monotonic()
-        value_data = train if source_only or number == 1 else RunShards(directory / "student-value")
         fool_seeds = {}
-        if config.asymmetric_value and set(args.characters) == set(FROZEN_CHARACTERS):
-            fool_seeds = round_seeds(args.seed_root + ":fool-value", number, args.runs,
-                                     excluded | train.seeds, characters=["Fool"])
-            fool_directory = output / f"fool-value-{number:04d}"
-            sample_round(learner, teachers, fool_seeds, fool_directory, number, workers=args.workers,
-                         student_only=True, unlabelled_student=True, private_value=True)
-            value_data = RunShards([*value_data.directories, fool_directory / "student-value"])
-        if config.asymmetric_value:
-            outside, _ = warmup_targets(value_data, learner.model, learner.vocabulary, combat=False)
-            outside_fit = values.fit(value_data, learner.vocabulary, outside, phase="outside")
-            combat, _ = warmup_targets(value_data, learner.model, learner.vocabulary, combat=True)
-            combat_fit = values.fit(value_data, learner.vocabulary, combat, phase="combat")
-            fitted = dict(outside=outside_fit, combat=combat_fit, value_target_version=VALUE_TARGET_VERSION)
+        if policy_only:
+            fitted = dict(skipped="policy_only")
         else:
-            returns = {r["run_id"]: RETURNS[r["outcome"]] for r in value_data.rows}
-            fitted = values.fit(value_data, learner.vocabulary, returns)
-        values.save()
+            value_data = train if source_only or number == 1 else RunShards(directory / "student-value")
+            if config.asymmetric_value and set(args.characters) == set(FROZEN_CHARACTERS):
+                fool_seeds = round_seeds(args.seed_root + ":fool-value", number, args.runs,
+                                         excluded | train.seeds, characters=["Fool"])
+                fool_directory = output / f"fool-value-{number:04d}"
+                sample_round(learner, teachers, fool_seeds, fool_directory, number, workers=args.workers,
+                             student_only=True, unlabelled_student=True, private_value=True)
+                value_data = RunShards([*value_data.directories, fool_directory / "student-value"])
+            if config.asymmetric_value:
+                outside, _ = warmup_targets(value_data, learner.model, learner.vocabulary, combat=False)
+                outside_fit = values.fit(value_data, learner.vocabulary, outside, phase="outside")
+                combat, _ = warmup_targets(value_data, learner.model, learner.vocabulary, combat=True)
+                combat_fit = values.fit(value_data, learner.vocabulary, combat, phase="combat")
+                fitted = dict(outside=outside_fit, combat=combat_fit, value_target_version=VALUE_TARGET_VERSION)
+            else:
+                returns = {r["run_id"]: RETURNS[r["outcome"]] for r in value_data.rows}
+                fitted = values.fit(value_data, learner.vocabulary, returns)
+            values.save()
         seconds["value_fit"] = time.monotonic() - stage_started
         stage_started = time.monotonic()
         kd = score(
@@ -828,7 +835,7 @@ def run(args):
                 gate.update(paired_teacher=dict(wins=ref_wins, attempts=n), paired_student=dict(wins=wins, attempts=n),
                             fool=dict(wins=sum(r["outcome"] == "win" for r in rows if r["character"] == "Fool"),
                                       attempts=len(paired_seeds["Fool"])), parity=parity)
-                gate["passed"] = gate["passed"] and parity and len(rows) == n + len(paired_seeds["Fool"])
+                gate["passed"] = (True if policy_only else gate["passed"]) and parity and len(rows) == n + len(paired_seeds["Fool"])
             if schedule:
                 state["student_win_gate"] = dict(
                     student_evaluation, round=number, target=schedule["target"],

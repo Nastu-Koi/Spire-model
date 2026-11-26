@@ -250,6 +250,8 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
         # end them together when it stops early.
         os.setsid()
         end_with(collector)
+        from main.learn.loader import _forget_server
+        _forget_server()
         for other in inherited:
             other.close()
         # The parent's intra-op pool does not survive the fork; packing needs none.

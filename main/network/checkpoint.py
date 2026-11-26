@@ -25,6 +25,7 @@ from main.env.public_history import HISTORY_VERSION, require_history_version
 # Training runs keep their records under `runs/` and their checkpoints under
 # `checkpoints/`, both relative to the working directory (the repository root).
 RUNS, CHECKPOINTS = Path("runs"), Path("checkpoints")
+PHASE_TRAINING_VERSION = "phase-private-ppo-v3"
 
 
 def checkpoints_for(output, checkpoints=None):
@@ -128,7 +129,7 @@ def save_checkpoint(
         manifest = {
             "format": 1,
             "encoding_version": encoding_version(model.config.architecture_version),
-            "training_version": "phase-private-ppo-v2" if model.config.asymmetric_value else TRAINING_VERSION,
+            "training_version": PHASE_TRAINING_VERSION if model.config.asymmetric_value else TRAINING_VERSION,
             "public_history_version": HISTORY_VERSION,
             "model": asdict(model.config),
             "vocabulary": vocabulary.state(),
@@ -225,6 +226,8 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False, weights="raw"
             "Checkpoint has no declared ascension; do not infer a new default"
         )
     config = ModelConfig.from_dict(manifest["model"])
+    if config.asymmetric_value and manifest.get("training_version") != PHASE_TRAINING_VERSION:
+        raise ValueError("Checkpoint uses the retired privileged critic; initialize the cross-attention model in a new run")
     if config.monster_behavior:
         from main.encoding import behavior
 
@@ -266,7 +269,7 @@ def restore_training(path, optimizer, scheduler=None):
     manifest = json.loads((path / "manifest.json").read_text())
     if manifest.get("format") != 1 or "optimizer" not in manifest:
         raise ValueError("Checkpoint has no optimizer state")
-    if manifest.get("training_version") != ("phase-private-ppo-v2" if manifest["model"].get("asymmetric_value") else TRAINING_VERSION):
+    if manifest.get("training_version") != (PHASE_TRAINING_VERSION if manifest["model"].get("asymmetric_value") else TRAINING_VERSION):
         raise ValueError(
             "Checkpoint optimizer/loss version changed; load it with weights_only=True to start a new run from its weights"
         )

@@ -135,3 +135,52 @@ def test_value_phase_filter_preserves_original_macro_indices(monkeypatch):
     shards = SimpleNamespace(read=lambda names: ["run"])
     assert loader._window_samples(shards, ["file"], {}, None, None, combat=False) == rows[::2]
     assert loader._window_samples(shards, ["file"], {}, {("run", 3)}, None, combat=True) == [rows[-1]]
+
+
+def _share_tensor_in_worker(_):
+    import torch
+
+    loader._share_by_name()
+    return torch.zeros(16).share_memory_()
+
+
+def test_forkserver_context_shares_one_shm_manager_across_rounds():
+    import subprocess
+    import sys
+
+    script = """
+import subprocess
+from concurrent.futures import ProcessPoolExecutor
+from main.learn import loader
+from main.tests.test_loader import _share_tensor_in_worker
+
+def shm_manager_pids():
+    out = subprocess.check_output(["ps", "-eo", "pid,comm"], text=True)
+    return {int(line.split()[0]) for line in out.splitlines() if "torch_shm_manag" in line}
+
+before = shm_manager_pids()
+ctx = loader.forkserver_context()
+counts = []
+for _ in range(3):
+    with ProcessPoolExecutor(max_workers=3, mp_context=ctx) as pool:
+        tensors = list(pool.map(_share_tensor_in_worker, range(3)))
+    del tensors
+    counts.append(len(shm_manager_pids() - before))
+assert counts == [1, 1, 1], f"Expected 1 shared torch_shm_manager across rounds, got {counts}"
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_production_modules_do_not_bypass_forkserver_context():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    offenders = []
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root)
+        if rel.parts[0] == "tests" or rel.as_posix() == "learn/loader.py":
+            continue
+        if 'get_context("forkserver")' in path.read_text() or "get_context('forkserver')" in path.read_text():
+            offenders.append(rel.as_posix())
+    assert offenders == [], f"Use loader.forkserver_context() instead of raw forkserver: {offenders}"

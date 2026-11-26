@@ -547,6 +547,22 @@ class PolicyNetwork(nn.Module):
                 torch.zeros(config.layers, 2, config.num_heads)
             )
         self.final_norm = nn.RMSNorm(d)
+        if config.architecture_version >= 7 and config.multi_layer_readout:
+            taps = min(4, config.layers)
+            self._readout_layers = tuple(
+                sorted({max(0, round((k + 1) * config.layers / taps) - 1) for k in range(taps)})
+            )
+            self._readout_map = {layer: slot for slot, layer in enumerate(self._readout_layers)}
+            self.readout_norms = nn.ModuleList([nn.RMSNorm(d) for _ in self._readout_layers])
+            init_logits = [0.0] * (len(self._readout_layers) - 1) + [3.0]
+            self.combat_readout = nn.Parameter(torch.tensor(init_logits, dtype=torch.float32))
+            self.outside_readout = nn.Parameter(torch.tensor(init_logits, dtype=torch.float32))
+        else:
+            self._readout_layers = ()
+            self._readout_map = {}
+            self.readout_norms = None
+            self.combat_readout = None
+            self.outside_readout = None
         self.query = nn.Linear(d, d, bias=False)
         self.key = nn.Linear(d, d, bias=False)
         self.query_norm = nn.RMSNorm(d)
@@ -630,10 +646,35 @@ class PolicyNetwork(nn.Module):
             self._graphs = None
         return self
 
+    def readout_weights(self):
+        """Normalized phase-specific multi-layer readout weights for diagnostics."""
+        if self.readout_norms is None:
+            return None
+        with torch.no_grad():
+            return {
+                "layers": [idx + 1 for idx in self._readout_layers],
+                "combat": [round(float(v), 4) for v in self.combat_readout.float().softmax(0).tolist()],
+                "outside": [round(float(v), 4) for v in self.outside_readout.float().softmax(0).tolist()],
+            }
+
     def _global_layers(self, hidden, valid, biases):
-        for block, bias in zip(self.blocks, biases):
+        if self.readout_norms is None:
+            for block, bias in zip(self.blocks, biases):
+                hidden = self._block(block, hidden, valid, bias)
+            return self.final_norm(hidden)
+        cw = self.combat_readout.float().softmax(0)
+        ow = self.outside_readout.float().softmax(0)
+        combat_out = outside_out = None
+        for idx, (block, bias) in enumerate(zip(self.blocks, biases)):
             hidden = self._block(block, hidden, valid, bias)
-        return self.final_norm(hidden)
+            slot = self._readout_map.get(idx)
+            if slot is not None:
+                normed = self.readout_norms[slot](hidden)
+                c_term = normed * cw[slot].to(normed.dtype)
+                o_term = normed * ow[slot].to(normed.dtype)
+                combat_out = c_term if combat_out is None else combat_out + c_term
+                outside_out = o_term if outside_out is None else outside_out + o_term
+        return torch.stack((combat_out, outside_out), dim=0)
 
     def _entities(self, batch):
         with torch.autocast(device_type=self.device.type, enabled=False):
@@ -680,13 +721,23 @@ class PolicyNetwork(nn.Module):
                 sdpa_dtype = torch.get_autocast_dtype("cuda")
             biases = relation_biases(self.relation, batch.relations, valid, sdpa_dtype=sdpa_dtype)
             if graph_shape:
-                out = self._graphs.run(self._global_layers, h, valid, biases)[:actual_rows, :actual_pad]
+                out = self._graphs.run(self._global_layers, h, valid, biases)
+                out = out[:, :actual_rows, :actual_pad] if self.readout_norms is not None else out[:actual_rows, :actual_pad]
             elif self._compile_enabled and self.training and torch.is_grad_enabled() and h.is_cuda:
                 if self._compiled_global_layers is None:
                     self._compiled_global_layers = torch.compile(self._global_layers, dynamic=True)
                 out = self._compiled_global_layers(h, valid, biases)
             else:
                 out = self._global_layers(h, valid, biases)
+            if self.readout_norms is not None:
+                in_combat = getattr(batch, "in_combat", None)
+                phase_mode = getattr(batch, "phase_mode", None)
+                if phase_mode == "outside":
+                    out = out[1]
+                elif phase_mode == "combat" or in_combat is None:
+                    out = out[0]
+                else:
+                    out = torch.where(in_combat.to(device=out.device, dtype=torch.bool)[:, None, None], out[0], out[1])
             laps("network_layers")
             return out
         biases = relation_biases(
@@ -788,19 +839,31 @@ class PolicyNetwork(nn.Module):
             return checkpoint(block, h, valid, bias, use_reentrant=False)
         return block(h, valid, bias)
 
-    def value_from_state(self, state, in_combat, private=None, *, with_aux=False):
+    def value_from_state(self, state, in_combat, private=None, *, public=None, public_valid=None, with_aux=False):
         if self.config.asymmetric_value:
-            return self.value_head(state, in_combat, private, with_aux=with_aux)
+            return self.value_head(
+                state, in_combat, private, public=public, public_valid=public_valid, with_aux=with_aux
+            )
         return self.value_head(state)
 
-    def values(self, prepared, *, warmup=False):
+    @staticmethod
+    def _public_valid(hidden, lengths):
+        return torch.arange(hidden.shape[1], device=hidden.device)[None, :] < lengths[:, None]
+
+    def values(self, prepared, *, warmup=False, with_aux=False):
         if warmup or not self.config.asymmetric_value:
             with torch.no_grad():
-                states = self.hidden(prepared.batch)[prepared.first, 0]
+                hidden = self.hidden(prepared.batch)
         else:
-            states = self.hidden(prepared.batch)[prepared.first, 0]
-        phases = prepared.batch.in_combat[prepared.first]
-        return self.value_from_state(states, phases, prepared.privileged)
+            hidden = self.hidden(prepared.batch)
+        first = prepared.first
+        states = hidden[first, 0]
+        public = hidden.index_select(0, first)
+        public_valid = self._public_valid(public, prepared.batch.lengths.index_select(0, first))
+        phases = prepared.batch.in_combat[first]
+        return self.value_from_state(
+            states, phases, prepared.privileged, public=public, public_valid=public_valid, with_aux=with_aux
+        )
 
     def encode(self, observations, vocabulary, *, pad_to=None):
         if not observations:
@@ -912,8 +975,12 @@ class PolicyNetwork(nn.Module):
         keys = self._keys(self._actions(hidden, batch), in_combat, phase_mode)
         logits = self._score(self._query(state, in_combat, phase_mode), keys, prepared.masks)
         if with_values:
+            first = prepared.first
+            public = hidden.index_select(0, first)
+            public_valid = self._public_valid(public, batch.lengths.index_select(0, first))
             val_out = self.value_from_state(
-                state[prepared.first], in_combat[prepared.first], prepared.privileged, with_aux=with_aux
+                state[first], in_combat[first], prepared.privileged,
+                public=public, public_valid=public_valid, with_aux=with_aux,
             )
             if with_aux and self.config.asymmetric_value:
                 values, aux = val_out
@@ -1037,7 +1104,12 @@ class PolicyNetwork(nn.Module):
         if distributions:
             chosen += (log_probs,)
         if value_rows is not None:
-            chosen += (self.value_from_state(state.index_select(0, value_rows), batch.in_combat.index_select(0, value_rows), value_private),)
+            public = hidden.index_select(0, value_rows)
+            public_valid = self._public_valid(public, batch.lengths.index_select(0, value_rows))
+            chosen += (self.value_from_state(
+                state.index_select(0, value_rows), batch.in_combat.index_select(0, value_rows),
+                value_private, public=public, public_valid=public_valid,
+            ),)
         laps("network_heads")
         return chosen
 

@@ -28,7 +28,7 @@ from main.encoding.frames import clean_frame
 from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION, REWARD_VERSION, MilestoneLedger
 from main.env.public_history import require_history_version
 from main.env.saves import FightTracker, continue_save
-from main.play.fights import FightLog
+from main.play.fights import FightLog, vitals
 
 # The precisions a run may be played at: bf16 autocasts the global layers, fp32 (or
 # a profile's `no`) runs them as they are. The entity encoder and the head are FP32 either way.
@@ -500,7 +500,7 @@ class RolloutRunner:
                     if boundary == "terminal":
                         fights.finish(victory)
                         if boundaries:
-                            boundaries.finish(died=not victory)
+                            boundaries.finish(died=not victory, final_hp=vitals(frame)[0] if victory else None)
                         if log is not None:
                             log.ended(frame, victory)
                         trace.update(status="complete", victory=victory)
@@ -546,7 +546,7 @@ class RolloutRunner:
                     if self.two_chain:
                         frame["episode_mode"] = "practice" if until_fight_end else "run"
                     if boundaries and fights.won:
-                        boundaries.finish(died=False)
+                        boundaries.finish(died=False, final_hp=vitals(frame)[0])
                     act, floor, length = stand(frame)
                     if (until_act is not None and act is not None and act >= until_act
                             and (not self.two_chain or frame["public"]["phase"] == "map")):

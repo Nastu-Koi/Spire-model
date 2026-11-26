@@ -23,7 +23,7 @@
 | 模型输入编码 | 按检查点结构选择，主线为 `public-encoding-v7` |
 | 策略／控制器分工及索引 | `public-control-v1` |
 | 奖励 | A10 主线 `a10-terminal-outcome-v3`，旧路线 `outcome-v1` |
-| 战斗价值边界 | `signed-win-resource-difference-v3`（`main/env/value_boundaries.py`） |
+| 战斗价值边界 | `signed-win-resource-difference-v4`、`dense-return-resource-difference-v2`（`main/env/value_boundaries.py`） |
 | 对局记录 | `spire-trajectory-v1`（`main/env/protocol.py`） |
 | 控制器规则 | 宝箱 `treasure-open-take-leave-v1`、水晶球 `crystal-public-geometry-v3`、单选事件 `single-event-without-usable-potion-v1` |
 
@@ -51,6 +51,8 @@
 整局战斗和独立练习使用相同的战斗目标。宿主在原生 BeforeCombatStart 回调前保存入场地图存档与持久资源，非最终战存活时在战后首个奖励或地图决策前保存出场资源。这个边界计入自动回血，待领战利品归后续局外决策。非最终战存活的两次地图估值共用出场地图与特权背景，替换原生玩家存档中的当前和最大生命、金币、药水及容量、能量与球槽上限、完整牌组和遗物（含持久计数）；资源相同的差值为零。任何战斗死亡的出场价值取 −1，第三幕二号 Boss 获胜的出场价值取 +1，入场价值统一取战前地图存档下的 2p − 1，因此战斗死亡标签统一为 −2p，二号 Boss 获胜标签为 2(1 − p)。`AlphaEngine.value_map` 独立按 `VALUE_MAPS_PER_PROCESS=256` 计数复用宿主进程，避免边界读图触发高频进程重启。
 
 稠密实验使用 `a10-dense-progress-v1`。起始位置建立计数基准，此后每进入一层给 +0.02，第一幕、第二幕和第三幕首 Boss 各给 +0.5。第三幕二号 Boss 通关当步共 +3，死亡当步为 0，累计进度分保留。药水直接奖励为 0。战斗沿用上述出入场取样边界，终局胜利出场端为 3，战死出场端为 0。战斗目标只含出场减入场的价值差。待领金币、卡牌及其他奖励在后续局外决策结算，战中已经永久改变的资源计入出场快照。
+
+同一边界记录 `exit_hp`，供战斗结局辅助头使用。非最终战读取原生出场资源，最终胜利读取结算帧确认的生命值，战死或按失败结算的战斗截断取 0。
 
 ## 入场存档
 

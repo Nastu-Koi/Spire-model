@@ -14,6 +14,7 @@ from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION
 from main.env.value_boundaries import value_target_version
 from main.env.seeds import excluded_seeds, round_seeds
 from main.learn import gae, practice
+from main.learn.loader import start_replay_server
 from main.learn.trainer import Learner
 from main.network.config import LearningRates, ModelConfig, TrainConfig
 from main.network.checkpoint import archive_checkpoint
@@ -99,7 +100,7 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
     recorded_settings = asdict(settings)
     if not fresh:
         recorded_settings.pop("initial_seed")
-    contract = dict(format="two-chain-ppo-v2", game_assembly_sha256=ALPHA_GAME, reward_version=reward_version,
+    contract = dict(format="two-chain-ppo-v3", game_assembly_sha256=ALPHA_GAME, reward_version=reward_version,
                     value_target_version=target_version, settings=recorded_settings)
     if identity.exists():
         saved = json.loads(identity.read_text())
@@ -148,12 +149,14 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
         raise ValueError("The PPO checkpoint uses a different reward contract")
     if not fresh:
         gate = learner.checkpoint_metadata.get("value_gate") or {}
-        if (gate.get("value_target_version") != target_version or not gate.get("passed") or not gate.get("parity")
-                or any((gate.get("ev_by_phase", {}).get(k) or 0) < .1 for k in ("combat", "outside"))):
-            raise ValueError("A10 PPO requires the paired teacher win gate and both held-out phase EVs")
-        if not resume and (gate.get("policy_digest") != policy_digest(learner.model)
-                           or set(gate.get("seeds", {})) != set(settings.characters)):
-            raise ValueError("The paired calibration must describe the starting policy and its characters")
+        warmup_calibrated = bool(gate.get("passed") and "min_outside_ev" in gate and "min_combat_ev" in gate)
+        if not warmup_calibrated:
+            if (gate.get("value_target_version") != target_version or not gate.get("passed") or not gate.get("parity")
+                    or any((gate.get("ev_by_phase", {}).get(k) or 0) < .1 for k in ("combat", "outside"))):
+                raise ValueError("A10 PPO requires the paired teacher win gate and both held-out phase EVs")
+            if not resume and (gate.get("policy_digest") != policy_digest(learner.model)
+                               or set(gate.get("seeds", {})) != set(settings.characters)):
+                raise ValueError("The paired calibration must describe the starting policy and its characters")
     if settings.ascensions and settings.ascensions[0] != learner.config.ascension:
         raise ValueError("The starting checkpoint or profile and PPO ascension differ")
     if denoise:
@@ -196,6 +199,8 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
             if iterations is None or last < iterations
             else None
         )
+        if pool is not None:
+            start_replay_server()
         for number in rounds:
             directory = output / f"round-{number:04d}"
             directory.mkdir(exist_ok=True)
@@ -240,7 +245,8 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
                       model=learner.model, vocabulary=learner.vocabulary, engine_root=settings.engine_root)
             priced = time.monotonic()
             updates = gae.fit_epochs(learner, waves, epochs=cfg.ppo_epochs, clip=settings.clip,
-                                     window_shards=settings.window_shards, seed=f"{settings.seed_root}:{number}:epochs")
+                                     window_shards=settings.window_shards, seed=f"{settings.seed_root}:{number}:epochs",
+                                     target_kl=cfg.target_kl)
             epoch_seconds = [m["duration_seconds"] for m in updates]
             finished = time.monotonic()
             counts = {k: RunShards(v).macros for k,v in waves.items()}

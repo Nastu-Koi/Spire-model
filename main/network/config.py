@@ -31,6 +31,7 @@ class ModelConfig:
     asymmetric_value: bool = True
     outside_win_probability: bool = True
     dense_progress_rewards: bool = False
+    multi_layer_readout: bool = True
 
     @property
     def reward_version(self):
@@ -90,7 +91,8 @@ class ModelConfig:
                 f"network is version {' or '.join(map(str, ARCHITECTURE_VERSIONS))}. Start a new one with init"
             )
         legacy_defaults = dict(hidden_size=288, layers=16, ffn_size=768, split_phase_heads=False,
-                               asymmetric_value=False, outside_win_probability=False)
+                               asymmetric_value=False, outside_win_probability=False,
+                               multi_layer_readout=False)
         return cls(**(legacy_defaults | values))
 
     @classmethod
@@ -122,6 +124,7 @@ CAPACITY_SETTINGS = (
     "loader_workers",
     "loader_feeders",
     "compile_model",
+    "target_kl",
 )
 # The settings a learning-rate file sets (`TrainConfig.with_rates`): a run given one does
 # not take them from its profile.
@@ -235,6 +238,8 @@ class TrainConfig:
     loader_feeders: int = 4
     # Lazily torch.compile hot CUDA encoder/transformer stacks on first CUDA pass.
     compile_model: bool = False
+    # Early-stop remaining PPO epochs when approximate policy KL exceeds 1.5 * target_kl.
+    target_kl: float | None = 0.02
     # Difficulty of the runs the policy plays itself: rollouts and evaluation.
     # Demonstrations keep their own; the player entity carries it into the model.
     ascension: int = 10

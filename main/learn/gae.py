@@ -146,26 +146,18 @@ def _read_wave_shard(args):
 
 def _fight_outcome(record):
     """(won, hp_delta_frac) for the training-only auxiliary combat outcome head."""
-    entry = record.get("entry") or {}
-    entry_hp = float(entry.get("current_hp", 0.0))
-    entry_max = max(float(entry.get("max_hp", 1.0)), 1.0)
-    if record.get("died"):
-        won, exit_hp = 0.0, 0.0
-    else:
-        won = 1.0
-        players = (record.get("context") or {}).get("players") or [{}]
-        exit_hp = float(players[0].get("current_hp", entry_hp))
-    hp_delta = max(-1.0, min(1.0, (exit_hp - entry_hp) / entry_max))
-    return won, round(hp_delta, 6)
+    entry = record["entry"]
+    hp_delta = (record["exit_hp"] - entry["current_hp"]) / entry["max_hp"]
+    return float(not record["died"]), round(max(-1., min(1., hp_delta)), 6)
 
 
 def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
     """Targets remain on their native reward scale across all waves in an update."""
     from concurrent.futures import ProcessPoolExecutor
-    import multiprocessing
     import os
     from main.data.shards import RunShards
     from main.learn.advantage import write
+    from main.learn.loader import forkserver_context
 
     jobs = []
     for name, path in waves.items():
@@ -174,7 +166,7 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
     workers = min(8, os.cpu_count() or 1, len(jobs))
     shards = [(p, n, reward_version) for _, p, n in jobs]
     if workers > 1:
-        ctx = multiprocessing.get_context("forkserver")
+        ctx = forkserver_context()
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
             decoded = list(pool.map(_read_wave_shard, shards))
     else:
@@ -235,13 +227,13 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
     return result
 
 
-def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None):
+def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target_kl=None):
     """Replay one selected batch for `epochs` passes, packing from shards once on epoch 1."""
     from dataclasses import replace
     from main.data.shards import RunShards
     from main.learn import advantage
     from main.learn.clipped import Clipped, with_advantages
-    from main.learn.loader import stream
+    from main.learn.loader import _release_shared, stream
 
     if type(epochs) is not int or epochs < 1:
         raise ValueError("PPO requires a positive epoch count")
@@ -272,54 +264,74 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None):
     weights = dict.fromkeys(data.source_counts, 1 / size)
     weigh = with_advantages(table, "two_chain", 1., targets=targets, aux=aux_targets or None)
     cached = [] if epochs > 1 else None
+    order = None
     rng = random.Random(seed) if seed is not None else random
     reports = []
 
-    for epoch in range(epochs):
-        seen = set()
-        if epoch == 0:
-            replay = stream(data, learner.vocabulary, stream_cfg, window_shards=window_shards, shuffle=True,
-                            weights=weights, include=set(table))
+    try:
+        for epoch in range(epochs):
+            seen = set()
+            if epoch == 0:
+                replay = stream(data, learner.vocabulary, stream_cfg, window_shards=window_shards, shuffle=True,
+                                weights=weights, include=set(table))
 
-            def logicals():
-                try:
-                    for batch in replay:
-                        items = [(s.run_id, s.index) for part, _ in batch for s in part]
-                        if (len(items) != pack_size or len(set(items)) != len(items)
-                            or seen.intersection(items) or not set(items).issubset(table)):
-                            raise ValueError("Incomplete or duplicate decision in PPO replay")
-                        seen.update(items)
-                        weighted = weigh(batch)[0]
-                        if cached is not None:
-                            cached.append(weighted)
-                        yield weighted
-                finally:
-                    replay.close()
-        else:
-            order = list(cached)
-            rng.shuffle(order)
+                def logicals():
+                    try:
+                        for batch in replay:
+                            items = [(s.run_id, s.index) for part, _ in batch for s in part]
+                            if (len(items) != pack_size or len(set(items)) != len(items)
+                                or seen.intersection(items) or not set(items).issubset(table)):
+                                raise ValueError("Incomplete or duplicate decision in PPO replay")
+                            seen.update(items)
+                            weighted = weigh(batch)[0]
+                            if cached is not None:
+                                cached.append(weighted)
+                            yield weighted
+                    finally:
+                        replay.close()
+            else:
+                order = list(cached)
+                rng.shuffle(order)
 
-            def logicals():
-                for batch in order:
-                    for part, _ in batch:
-                        seen.update((s.run_id, s.index) for s in part)
-                    yield batch
+                def logicals():
+                    for batch in order:
+                        for part, _ in batch:
+                            seen.update((s.run_id, s.index) for s in part)
+                        yield batch
 
-        updates = learner.updates
-        objective = Clipped(None, clip=clip, kl=0., joint=True)
-        report = learner.fit(logicals(), total=size, objective=objective, accumulate=step_size // pack_size)
-        skipped = int(report.get("nonfinite_skipped", 0))
-        if (
-            seen != table.keys()
-            or report["samples"] != size
-            or learner.updates + skipped != updates + steps
-            or learner.updates == updates
-        ):
-            raise ValueError("PPO epoch did not apply complete finite optimizer steps")
-        report["distinct_decisions"] = len(seen)
-        report["optimizer_steps"] = learner.updates - updates
-        report["entropy_by_phase"] = objective.summary()["entropy_by_phase"]
-        reports.append(report)
+            updates = learner.updates
+            objective = Clipped(None, clip=clip, kl=0., joint=True)
+            report = learner.fit(logicals(), total=size, objective=objective, accumulate=step_size // pack_size)
+            skipped = int(report.get("nonfinite_skipped", 0))
+            if (
+                seen != table.keys()
+                or report["samples"] != size
+                or learner.updates + skipped != updates + steps
+                or learner.updates == updates
+            ):
+                raise ValueError("PPO epoch did not apply complete finite optimizer steps")
+            summary = objective.summary()
+            approx_kl = summary["approx_kl"]
+            early_stopped = bool(target_kl is not None and target_kl > 0 and approx_kl > 1.5 * target_kl)
+            report["distinct_decisions"] = len(seen)
+            report["optimizer_steps"] = learner.updates - updates
+            report["entropy_by_phase"] = summary["entropy_by_phase"]
+            report["approx_kl"] = round(approx_kl, 6)
+            report["early_stopped"] = early_stopped
+            report["online_ev_by_phase"] = summary.get("online_ev_by_phase", {})
+            if "aux_combat" in summary:
+                report["aux_combat"] = summary["aux_combat"]
+            readout = learner.model.readout_weights() if hasattr(learner.model, "readout_weights") else None
+            if readout is not None:
+                report["readout_weights"] = readout
+            reports.append(report)
+            if early_stopped:
+                break
+    finally:
+        order = None
+        if cached is not None:
+            cached.clear()
+        _release_shared()
     return reports
 
 

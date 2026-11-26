@@ -182,8 +182,8 @@ def collect(learner, teachers, jobs, number, digest, workers, on_run, *, greedy_
     )
     workers = max(1, workers)
     processes = min(48, workers)
-    context = multiprocessing.get_context("forkserver")
-    context.set_forkserver_preload(["main.play.rollout", "main.play.sampling"])
+    from main.learn.loader import forkserver_context
+    context = forkserver_context("main.play.rollout", "main.play.sampling")
     backend = numeric_backend(learner.model)
     with ExitStack() as lanes:
         groups = []

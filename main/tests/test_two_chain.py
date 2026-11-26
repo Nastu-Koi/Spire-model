@@ -1354,13 +1354,89 @@ def test_phase_critic_cross_attention_and_aux_combat_head():
     assert aux.shape == (3, 2)
     assert torch.allclose(aux, torch.zeros_like(aux), atol=1e-6)
 
-    # After non-zero projection weights, gradients flow cleanly to Cross-Attention, aux head, and state without NaNs.
+    # After non-zero projection weights, gradients flow cleanly to 2-layer Critic tower, aux head, and public sequence without NaNs.
+    public = torch.randn(3, 5, 64, requires_grad=True)
+    public_valid = torch.tensor([
+        [True, True, True, False, False],
+        [True, True, False, False, False],
+        [True, True, True, True, True],
+    ])
     with torch.no_grad():
         critic.projection.weight.fill_(0.05)
-    val_priv2, aux2 = critic(state, in_combat, priv, with_aux=True)
+        critic.combat.output.weight.fill_(0.05)
+        critic.outside.output.weight.fill_(0.05)
+    val_priv2, aux2 = critic(state, in_combat, priv, public=public, public_valid=public_valid, with_aux=True)
     loss = (val_priv2 - 0.3).square().mean() + (aux2 - 0.5).square().mean()
     loss.backward()
     assert torch.isfinite(state.grad).all()
+    assert torch.isfinite(public.grad).all() and public.grad.abs().sum() > 0
+    assert critic.tower[0].q_proj.weight.grad is not None and torch.isfinite(critic.tower[0].q_proj.weight.grad).all()
     assert critic.q_proj.weight.grad is not None and torch.isfinite(critic.q_proj.weight.grad).all()
     assert critic.k_proj.weight.grad is not None and torch.isfinite(critic.k_proj.weight.grad).all()
     assert critic.aux_combat[-1].weight.grad is not None and critic.aux_combat[-1].weight.grad.abs().sum() > 0
+
+
+def test_multi_layer_readout_weights_and_phase_routing():
+    import torch
+    from main.network.config import ModelConfig
+    from main.network.model import PolicyNetwork
+
+    cfg = ModelConfig(hidden_size=64, num_heads=4, layers=8, ffn_size=128, local_size=32, local_heads=4, local_layers=1)
+    model = PolicyNetwork(cfg)
+    weights = model.readout_weights()
+    assert weights["layers"] == [2, 4, 6, 8]
+    assert abs(sum(weights["combat"]) - 1.0) < 1e-3
+    assert abs(sum(weights["outside"]) - 1.0) < 1e-3
+    assert weights["combat"][-1] > 0.8 and weights["outside"][-1] > 0.8
+
+    # _global_layers returns [2, B, L, D] stacked combat/outside readouts (CUDA-graph compatible).
+    h = torch.randn(2, 6, 64, requires_grad=True)
+    valid = torch.ones(2, 6, dtype=torch.bool)
+    biases = [torch.zeros(2, 4, 6, 6) for _ in range(8)]
+    stacked = model._global_layers(h, valid, biases)
+    assert stacked.shape == (2, 2, 6, 64)
+    (stacked[0].mean() + 2.0 * stacked[1].mean()).backward()
+    assert model.combat_readout.grad is not None and model.outside_readout.grad is not None
+
+
+def test_phase1_practice_sampling_uses_aux_win_probability():
+    from main.learn.practice import choose_starts
+
+    rows = [
+        {"path": f"/tmp/s{i}", "seed": i, "character": "Defect", "run_id": f"r{i}", "fight": 1,
+         "act": 1, "kind": "monster", "encounter": "e", "second_boss": False, "died": i % 2 == 0,
+         "public_value": 1.0 + 0.01 * i, "aux_p_win": 0.5 if i == 10 else 0.01}
+        for i in range(20)
+    ]
+    chosen = choose_starts(rows, 200, "phase1-aux-test", dense_mode=True)
+    hits_uncertain = sum(r["run_id"] == "r10" for r in chosen)
+    # p=0.5 has ~2,500x higher [p(1-p)]^2 weight than p=0.01, so it dominates the 80% weighted share.
+    assert hits_uncertain > 100
+
+
+def test_target_kl_early_stop_and_online_diagnostics(tmp_path):
+    from main.learn import gae
+    from main.learn.trainer import Learner
+    from main.network.config import ModelConfig, TrainConfig
+    from main.play.groups import WaveWriter
+    from main.play.rollout import RolloutRunner, SEGMENTS
+    from main.play.sampling import _handed
+    from main.tests.journeys import engine, learner as make_learner
+
+    agent = make_learner(ppo_batch_size=8, ppo_step_size=4, logical_batch_size=4, loader_workers=0)
+    runner = RolloutRunner(agent.model, agent.vocabulary, two_chain=True, value_boundaries=True)
+    wave = tmp_path / "wave"
+    writer = WaveWriter(wave, async_io=True)
+    try:
+        for idx in range(2):
+            with engine() as eng:
+                run = runner.run(eng, "Defect", f"kl-ep-{idx}", group=f"g{idx}", until_act=4, sample=True, combat_frames=True, packed=True)
+            writer.add(_handed(run, SEGMENTS))
+    finally:
+        writer.close_files()
+    gae.price({"wave": wave}, size=8, seed="kl", model=agent.model, vocabulary=agent.vocabulary)
+    # Extremely tiny target_kl forces early stop right after epoch 1.
+    reports = gae.fit_epochs(agent, {"wave": wave}, epochs=2, clip=0.2, window_shards=1, seed="kl", target_kl=1e-12)
+    assert len(reports) == 1
+    assert reports[0]["early_stopped"] is True
+    assert "approx_kl" in reports[0] and "online_ev_by_phase" in reports[0] and "readout_weights" in reports[0]

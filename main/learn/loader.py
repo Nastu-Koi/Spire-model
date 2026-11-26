@@ -380,6 +380,11 @@ def _feeders(preload=()):
     return context
 
 
+def forkserver_context(*preload):
+    """Return the shared forkserver context with the replay loader and shm manager preloaded."""
+    return _feeders(preload)
+
+
 def start_replay_server(*preload):
     """Start the shared server before a caller forks workers outside the loader."""
     _feeders(preload)

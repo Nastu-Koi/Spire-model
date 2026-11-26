@@ -57,23 +57,65 @@ def pack_private(frames):
     return pad_private([encode_private(frame.get("privileged", ())) for frame in frames])
 
 
+class _CriticCrossBlock(nn.Module):
+    """One layer of the privileged critic tower: private tokens cross-attend to the
+    public entity sequence, followed by a pre-norm feed-forward residual block."""
+
+    def __init__(self, width, heads):
+        super().__init__()
+        self.heads = heads
+        self.head_dim = width // heads
+        self.q_norm = nn.RMSNorm(width)
+        self.kv_norm = nn.RMSNorm(width)
+        self.q_proj = nn.Linear(width, width, bias=False)
+        self.k_proj = nn.Linear(width, width, bias=False)
+        self.v_proj = nn.Linear(width, width, bias=False)
+        self.out_proj = nn.Linear(width, width, bias=False)
+        self.ffn_norm = nn.RMSNorm(width)
+        self.ffn_in = nn.Linear(width, width * 2, bias=False)
+        self.ffn_out = nn.Linear(width * 2, width, bias=False)
+
+    def forward(self, priv, priv_valid, public, public_valid):
+        bsz, seq, width = priv.shape
+        pub_len = public.shape[1]
+        q = self.q_proj(self.q_norm(priv)).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
+        kv = self.kv_norm(public)
+        k = self.k_proj(kv).view(bsz, pub_len, self.heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(kv).view(bsz, pub_len, self.heads, self.head_dim).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if public_valid is not None:
+            pub_mask = public_valid[:, None, None, :]
+            weights = scores.masked_fill(~pub_mask, -1e9).softmax(-1) * pub_mask
+        else:
+            weights = scores.softmax(-1)
+        attn = torch.matmul(weights, v).transpose(1, 2).reshape(bsz, seq, width)
+        priv = (priv + self.out_proj(attn)) * priv_valid.unsqueeze(-1)
+        priv = (priv + self.ffn_out(torch.nn.functional.gelu(self.ffn_in(self.ffn_norm(priv))))) * priv_valid.unsqueeze(-1)
+        return priv
+
+
 class PhaseCritic(nn.Module):
     def __init__(self, width, head, *, outside_win_probability, dense_progress_rewards=False):
         super().__init__()
-        d = 128
-        self.heads = 4
-        self.head_dim = d // self.heads
-        self.symbol = nn.Embedding(len(private_symbols()) + 258, d, padding_idx=0)
-        self.kind = nn.Embedding(len(KINDS) + 1, d, padding_idx=0)
+        embed_dim = 128
+        self.heads = max(1, min(6, width // 64))
+        while width % self.heads:
+            self.heads -= 1
+        self.head_dim = width // self.heads
+        self.symbol = nn.Embedding(len(private_symbols()) + 258, embed_dim, padding_idx=0)
+        self.kind = nn.Embedding(len(KINDS) + 1, embed_dim, padding_idx=0)
         # Continuous order & act positional features: [1/sqrt(order), 1/order, 1/act, log1p(order)/4].
-        self.pos_proj = nn.Linear(4, d, bias=False)
+        self.pos_proj = nn.Linear(4, embed_dim, bias=False)
+        self.priv_in = nn.Linear(embed_dim, width, bias=False)
+        # 2-layer privileged critic tower: lets draw pile & upcoming rooms interact with full public sequence.
+        self.tower = nn.ModuleList([_CriticCrossBlock(width, self.heads) for _ in range(2)])
         self.q_norm = nn.RMSNorm(width)
-        self.k_norm = nn.RMSNorm(d)
-        self.q_proj = nn.Linear(width, d, bias=False)
-        self.k_proj = nn.Linear(d, d, bias=False)
-        self.v_proj = nn.Linear(d, d, bias=False)
+        self.k_norm = nn.RMSNorm(width)
+        self.q_proj = nn.Linear(width, width, bias=False)
+        self.k_proj = nn.Linear(width, width, bias=False)
+        self.v_proj = nn.Linear(width, width, bias=False)
         # Zero-initialized residual projection back to full backbone width (`width`).
-        self.projection = nn.Linear(d, width, bias=False)
+        self.projection = nn.Linear(width, width, bias=False)
         nn.init.zeros_(self.projection.weight)
         self.outside_win_probability = outside_win_probability
         self.dense_progress_rewards = dense_progress_rewards
@@ -89,7 +131,7 @@ class PhaseCritic(nn.Module):
         nn.init.zeros_(self.aux_combat[-1].weight)
         nn.init.zeros_(self.aux_combat[-1].bias)
 
-    def _fused(self, state, private=None):
+    def _fused(self, state, private=None, public=None, public_valid=None):
         state = state.float()
         if private is None or private.shape[1] == 0:
             return state
@@ -98,7 +140,12 @@ class PhaseCritic(nn.Module):
         ord_f = order.clamp_min(1).float()
         act_f = act.clamp_min(1).float()
         pos = torch.stack((torch.rsqrt(ord_f), 1.0 / ord_f, 1.0 / act_f, torch.log1p(ord_f) * 0.25), dim=-1)
-        kv = self.k_norm(self.symbol(sym) + self.kind(kind) + self.pos_proj(pos))
+        priv = self.priv_in(self.symbol(sym) + self.kind(kind) + self.pos_proj(pos)) * valid.unsqueeze(-1)
+        pub_seq = state.unsqueeze(1) if public is None else public.float()
+        pub_valid = None if public is None else public_valid
+        for block in self.tower:
+            priv = block(priv, valid, pub_seq, pub_valid)
+        kv = self.k_norm(priv)
         bsz, seq = sym.shape
         q = self.q_proj(self.q_norm(state)).view(bsz, self.heads, 1, self.head_dim)
         k = self.k_proj(kv).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
@@ -109,9 +156,9 @@ class PhaseCritic(nn.Module):
         attn = torch.matmul(weights, v).transpose(1, 2).reshape(bsz, -1)
         return state + self.projection(attn)
 
-    def forward(self, state, in_combat=None, private=None, *, with_aux=False):
+    def forward(self, state, in_combat=None, private=None, *, public=None, public_valid=None, with_aux=False):
         with torch.autocast(device_type=state.device.type, enabled=False):
-            inputs = self._fused(state, private)
+            inputs = self._fused(state, private, public, public_valid)
             if in_combat is None:
                 raise ValueError("Phase-specific values require a public combat flag")
             outside = self.outside(inputs)

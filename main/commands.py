@@ -322,9 +322,37 @@ def run_play_steam(args, runtime):
     )
 
 
+def run_warmup_value(args, runtime):
+    from main.learn.value import warmup_value_checkpoint
+
+    emit(
+        warmup_value_checkpoint(
+            args.checkpoint,
+            args.output,
+            device=args.device,
+            seed_root=args.seed_root,
+            characters=args.characters,
+            ascension=args.ascension,
+            target_decisions=args.target_decisions,
+            runs_per_wave=args.runs_per_wave,
+            held_runs=args.held_runs,
+            phase=args.phase,
+            reset_critic=args.reset_critic,
+            min_outside_ev=args.min_outside_ev,
+            min_combat_ev=args.min_combat_ev,
+            allow_low_value_ev=args.allow_low_value_ev,
+            workers=args.workers,
+            engine_root=args.engine_root,
+            exclude_seeds=args.exclude_seeds,
+            save_checkpoint_path=args.save_checkpoint,
+        )
+    )
+
+
 COMMANDS = {
     "iterate": run_iterate,
     "distill": run_distill,
+    "warmup-value": run_warmup_value,
     "evaluate": run_evaluate,
     "compare": run_compare,
     "fight-set": run_fight_set,

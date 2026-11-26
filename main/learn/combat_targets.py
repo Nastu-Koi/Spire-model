@@ -2,7 +2,6 @@
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack
 import math
-import multiprocessing
 import os
 import queue
 
@@ -12,6 +11,7 @@ from main.encoding.batch import collate
 from main.env.engine import AlphaEngine
 from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION, TWO_CHAIN_REWARD_VERSIONS, terminal_rewards
 from main.env.value_boundaries import VALUE_TARGET_VERSION, entry_map, map_frame
+from main.learn.loader import forkserver_context
 from main.network.critic import pack_private
 from main.network.policy import observer
 from main.play.rollout import precision_context
@@ -70,7 +70,7 @@ class FightTargets:
         chunk_size = min(VALUE_MAP_BATCH, max(32, math.ceil(len(frames) / max(1, workers))))
         chunks = [(frames[i : i + chunk_size], self.vocabulary) for i in range(0, len(frames), chunk_size)]
         if workers > 1 and len(chunks) > 1 and len(frames) > 32:
-            ctx = multiprocessing.get_context("forkserver")
+            ctx = forkserver_context()
             with ProcessPoolExecutor(max_workers=min(workers, len(chunks)), mp_context=ctx) as pool:
                 packed = list(pool.map(_collate_map_chunk, chunks))
         else:
@@ -83,8 +83,12 @@ class FightTargets:
             if batch.in_combat.any():
                 raise ValueError("Map valuation requires the outside head")
             with precision_context(self.model, precision):
-                states = self.model.hidden(batch)[:, 0]
-            part = self.model.value_from_state(states.float(), batch.in_combat, private).tolist()
+                hidden = self.model.hidden(batch)
+                states = hidden[:, 0]
+            public_valid = self.model._public_valid(hidden, batch.lengths)
+            part = self.model.value_from_state(
+                states.float(), batch.in_combat, private, public=hidden.float(), public_valid=public_valid
+            ).tolist()
             low, high = (0., math.inf) if self.reward_version == DENSE_REWARD_VERSION else (-1., 1.)
             if not all(math.isfinite(value) and low <= value <= high for value in part):
                 raise ValueError(f"Outside values must be finite and within the {self.reward_version} scale")
