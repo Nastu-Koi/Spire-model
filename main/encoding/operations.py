@@ -32,6 +32,8 @@ _PHRASES = (
     ("BLOCK", _phrase("gains?", r"(?:another )?(?:" + _AMOUNT + r" )?block")),
     ("BLOCK", _phrase("gives?", r"another player (?:" + _AMOUNT + r" )?block")),
     ("BLOCK", _phrase("gains?", r"(?P<rest>half that much) block")),
+    ("SHOOT_ARROW", re.compile(_SUBJECT + _NEGATION + r"(?P<verb>shoots?) (?P<amount>an?|one|@) arrows?(?= |$)")),
+    ("DISLODGE_ARROW", re.compile(_SUBJECT + _NEGATION + r"(?P<verb>dislodges?)(?: (?P<amount>an?|one|@) arrows?)?(?= |$)")),
 )
 # Quantified and passive event predicates only occur inside a guard. The
 # amount here counts observed cards, independently of the resulting effect.
@@ -40,6 +42,7 @@ _PREDICATES = _PHRASES + (
     ("DRAW", re.compile(_CARD_EVENT + r"(?P<verb>drawn|draw)\b")),
     ("DISCARD", re.compile(_CARD_EVENT + r"(?P<verb>discarded|discard)\b")),
     ("DAMAGE", re.compile(r"(?:an attack|attacks|their attacks) (?P<verb>deals?) " + _DAMAGE_OBJECT + r"\b")),
+    ("SHOOT_ARROW", re.compile(_SUBJECT + _NEGATION + r"(?P<verb>shoots?)(?: an? arrows?)?(?= |$)")),
 )
 # These paraphrases specify the recipient, the amount formula, or a prohibition.
 # Whole-clause matches keep "double your Block gain" and single-card Retain distinct.
@@ -256,6 +259,11 @@ class _Description:
         while start < end:
             if words[start] in ("then", "and"):
                 start += 1
+                continue
+            if words[start:start + 4] == ["shoot", "an", "arrow", "to"]:
+                self.emit(start, start + 3, guards, "apply", previous_damage)
+                guards = [*guards, (start, start + 3, "effect_condition", None)]
+                start += 4
                 continue
             stop = next((i for i in range(start, end) if words[i] in (",", "and")), end)
             if (stop < end and words[stop] == "," and words[stop + 1:stop + 2] not in (["then"], ["and"])

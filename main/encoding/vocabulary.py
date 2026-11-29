@@ -203,8 +203,9 @@ class Vocabulary:
         )
 
     @classmethod
-    def from_state(cls, state, config):
-        if state.get("shared_effects", 0) >= 3 and state.get("mechanism_catalog_sha256") != mechanisms.digest():
+    def from_state(cls, state, config, *, allow_catalog_mismatch=False):
+        if (not allow_catalog_mismatch and state.get("shared_effects", 0) >= 3
+                and state.get("mechanism_catalog_sha256") != mechanisms.digest()):
             raise ValueError("Checkpoint reviewed mechanism catalog changed")
         return cls(
             state["symbols"],

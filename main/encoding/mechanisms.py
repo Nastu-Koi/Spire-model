@@ -81,10 +81,14 @@ def clause_label(node, accepted):
     op, mode = node["op"], node["mode"]
     if mode == "apply":
         tag = {"DRAW": "operation.draw_cards", "BLOCK": "operation.gain_block",
-               "DAMAGE": "operation.deal_damage", "DISCARD": "operation.move_cards"}.get(op, "operation." + op.lower())
+               "DAMAGE": "operation.deal_damage", "DISCARD": "operation.move_cards",
+               "SHOOT_ARROW": "operation.shoot_arrow",
+               "DISLODGE_ARROW": "operation.dislodge_arrow"}.get(op, "operation." + op.lower())
     elif mode == "trigger":
         tag = {"DRAW": "trigger.card_drawn", "BLOCK": "trigger.block",
-               "DAMAGE": "trigger.hp_or_damage", "DISCARD": "trigger.card_moved_or_created"}.get(op)
+               "DAMAGE": "trigger.hp_or_damage", "DISCARD": "trigger.card_moved_or_created",
+               "SHOOT_ARROW": "trigger.shoot_arrow",
+               "DISLODGE_ARROW": "trigger.dislodge_arrow"}.get(op)
     elif mode == "prohibit" and op == "DRAW":
         tag = "operation.prevent_draw"
     elif mode == "prohibit" and op == "DISCARD" and node.get("quantity") == "hand" and node.get("timing") == "turn_end":

@@ -2,6 +2,8 @@
 
 import copy
 import hashlib
+import json
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -229,6 +231,7 @@ class Values:
         generator.manual_seed((self.steps * 1315423911 + count) & 0x7FFFFFFF)
         best_val = float("inf")
         best_snapshot = None
+        stale_epochs = 0
         steps = 0
         last_train_mse = 0.0
         epochs_run = 0
@@ -261,11 +264,11 @@ class Values:
                             loss = loss + (0.1 * (win_bce + hp_mse) * mask).sum() / mask.sum().clamp_min(1)
                     loss.backward()
                     if phase is not None:
-                        # AdamW also updates parameters with zero gradients. In the combat
-                        # stage the shared private embedding and outside teacher must stay fixed.
+                        # AdamW also updates parameters with zero gradients.
+                        # Outside uses public state only; combat trains combat/aux heads and the privileged tower.
                         for name, parameter in self.net.named_parameters():
-                            if (phase == "combat" and not name.startswith(("combat.", "aux_combat."))
-                                    or phase == "outside" and name.startswith(("combat.", "aux_combat."))):
+                            if (phase == "combat" and name.startswith("outside.")
+                                    or phase == "outside" and not name.startswith("outside.")):
                                 parameter.grad = None
                     torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0, error_if_nonfinite=True)
                     self.head.step()
@@ -291,6 +294,7 @@ class Values:
                     self.net.train()
                     if val_mse + 1e-6 < best_val:
                         best_val = val_mse
+                        stale_epochs = 0
                         best_snapshot = (
                             copy.deepcopy(self.net.state_dict()),
                             copy.deepcopy(self.head.state_dict()),
@@ -300,7 +304,9 @@ class Values:
                             epochs_run,
                         )
                     else:
-                        break
+                        stale_epochs += 1
+                        if stale_epochs >= 2:
+                            break
         finally:
             self.net.train(training)
 
@@ -532,6 +538,29 @@ def evaluate_aux(model, shards, vocabulary, config, aux_targets):
     return dict(decisions=total, win_accuracy=round(correct / total, 4), hp_mae=round(hp_err / total, 4))
 
 
+def _warmup_wave(pool, runner, directory, seeds, name, phase, characters):
+    from main.env.value_boundaries import value_target_version
+    from main.play.groups import start_jobs
+    from main.play.rollout import write_run
+    from main.ppo import _wave
+
+    seed_plan = json.dumps(seeds, sort_keys=True, separators=(",", ":")).encode()
+    identity = dict(wave=name, phase=phase, policy_digest=runner.digest,
+                    vocabulary_digest=runner.vocabulary.digest, ascension=runner.ascension,
+                    reward_version=runner.reward_version, value_target_version=value_target_version(runner.reward_version),
+                    temperatures=runner.temperatures, precision=runner.precision, characters=list(characters),
+                    seed_plan_digest=hashlib.sha256(seed_plan).hexdigest())
+    marker = directory / "sampling-identity.json"
+    if marker.is_file():
+        if json.loads(marker.read_text()) != identity:
+            raise ValueError(f"Warmup sampling identity changed in {directory}")
+    else:
+        if directory.exists() and any(p.name != marker.name + ".tmp" for p in directory.iterdir()):
+            raise ValueError(f"Missing warmup sampling identity in {directory}")
+        write_run(marker, identity)
+    return _wave(pool, runner, directory, start_jobs(seeds, 1, name, ("act", 4)), practice_mode=False)
+
+
 def warmup_value_checkpoint(
     checkpoint,
     output,
@@ -554,26 +583,29 @@ def warmup_value_checkpoint(
     save_checkpoint_path=None,
 ):
     """One-shot 32k six-character value head warmup with frozen policy backbone and hard EV gate."""
-    import json
     import math
     import time
     from main.env.engine import AlphaEngine
-    from main.env.seeds import excluded_seeds, round_seeds
+    from main.env.seeds import canonical, excluded_seeds, round_seeds
     from main.env.value_boundaries import value_target_version
     from main.learn.combat_targets import warmup_targets
     from main.learn.trainer import Learner
     from main.network.critic import PhaseCritic
     from main.network.model import ValueHead
-    from main.play.groups import start_jobs
-    from main.play.rollout import RolloutRunner
+    from main.play.rollout import RolloutRunner, policy_digest
     from main.play.sampling import Samplers, bias_budget
-    from main.ppo import _wave
 
     out_dir = Path(output)
     out_dir.mkdir(parents=True, exist_ok=True)
     save_path = Path(save_checkpoint_path) if save_checkpoint_path else out_dir / "calibrated"
 
     learner, _ = Learner.load(checkpoint, device, weights_only=True)
+    metadata = learner.checkpoint_metadata
+    for key in ("training_seeds", "validation_seeds"):
+        # Imported samples can already be SHA-256 split groups. Their lowercase
+        # spelling is how validate_evaluation_seeds recognizes them.
+        metadata[key] = sorted({s if re.fullmatch(r"[0-9a-f]{64}", s) else canonical(s)
+                                for s in map(str, metadata.get(key, ()))})
     model = learner.model
     dense = phase == "dense"
     want_config = replace(
@@ -589,18 +621,26 @@ def warmup_value_checkpoint(
         or model.config.outside_win_probability != (not dense)
     )
     model.config = want_config
+    train_config = replace(learner.config, ascension=ascension)
     if need_reset:
         d = want_config.hidden_size
-        model.value_head = PhaseCritic(
-            d,
-            lambda n: ValueHead(n, legacy=False),
-            outside_win_probability=want_config.outside_win_probability,
-            dense_progress_rewards=want_config.dense_progress_rewards,
-        ).to(device)
-        learner = Learner(model, learner.vocabulary, learner.config)
-        ema.reset(model)
+        # Collected runs include value predictions. Recreate the same head when
+        # resuming partial waves, without reseeding the subsequent sampler.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(int(policy_digest(model)[:16], 16))
+            model.value_head = PhaseCritic(
+                d,
+                lambda n: ValueHead(n, legacy=False),
+                outside_win_probability=want_config.outside_win_probability,
+                dense_progress_rewards=want_config.dense_progress_rewards,
+            ).to(device)
+        learner = Learner(model, learner.vocabulary, train_config)
+        learner.checkpoint_metadata = metadata
+    else:
+        learner.config = train_config
 
-    excluded = excluded_seeds(exclude_seeds) if exclude_seeds else set()
+    excluded = excluded_seeds(exclude_seeds, metadata["training_seeds"] + metadata["validation_seeds"])
+    training_seeds = set()
     runner = RolloutRunner(
         model,
         learner.vocabulary,
@@ -610,6 +650,7 @@ def warmup_value_checkpoint(
         temperatures=learner.config.temperatures,
         two_chain=True,
         value_boundaries=True,
+        reward_version=model.config.reward_version,
     )
     engine_factory = lambda: AlphaEngine(root=engine_root, privileged=True)
 
@@ -621,14 +662,16 @@ def warmup_value_checkpoint(
         while collected < target_decisions:
             slot += 1
             seeds = round_seeds(f"{seed_root}:warmup", slot, runs_per_wave, excluded, list(characters))
-            excluded.update(s for rows in seeds.values() for s in rows)
+            wave_seeds = {canonical(s) for rows in seeds.values() for s in rows}
+            excluded.update(wave_seeds)
+            training_seeds.update(wave_seeds)
             wdir = out_dir / f"warmup-wave-{slot:03d}"
-            n = _wave(pool, runner, wdir, start_jobs(seeds, 0, f"warmup-{slot:03d}", ("act", 4)), practice_mode=False)
+            n = _warmup_wave(pool, runner, wdir, seeds, f"warmup-{slot:03d}", phase, characters)
             wave_dirs.append(wdir)
             collected += n
         held_seeds = round_seeds(f"{seed_root}:warmup-held", 1, held_runs, excluded, list(characters))
         held_dir = out_dir / "warmup-held"
-        _wave(pool, runner, held_dir, start_jobs(held_seeds, 0, "warmup-held", ("act", 4)), practice_mode=False)
+        _warmup_wave(pool, runner, held_dir, held_seeds, "warmup-held", phase, characters)
     sample_seconds = time.monotonic() - t0
 
     t1 = time.monotonic()
@@ -694,5 +737,7 @@ def warmup_value_checkpoint(
             f"Value warmup gate failed: outside_ev={report['held']['outside_ev']} (min {min_outside_ev}), "
             f"combat_ev={report['held']['combat_ev']} (min {min_combat_ev})"
         )
-    learner.save(save_path, extra=dict(value_gate=report["gate"], warmup_report=report["held"]))
+    learner.save(save_path, extra=dict(value_gate=report["gate"], warmup_report=report["held"],
+                                       training_seeds=sorted(training_seeds),
+                                       validation_seeds=sorted({canonical(s) for rows in held_seeds.values() for s in rows})))
     return report

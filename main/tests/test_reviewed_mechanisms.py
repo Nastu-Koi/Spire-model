@@ -104,13 +104,38 @@ def test_reviewed_operations_bind_only_their_own_public_arguments():
 
 def test_positive_index_preserves_reviewed_empty_entries_and_unassigned_labels():
     data = mechanisms.catalog()
-    assert len(data["models"]) == 1487 and len(data["definitions"]) == 58
-    assert sum(map(len, data["models"].values())) == 3842
+    assert len(data["models"]) == 1663 and len(data["definitions"]) == 64
+    assert sum(map(len, data["models"].values())) == 4334
     assigned = set().union(*data["models"].values())
     assert data["definitions"].keys() - assigned == {"operation.lose_stars"}
     assert data["models"]["CARD.CLUMSY"] == []
     vocab = Vocabulary.from_frames([], ModelConfig.tiny())
-    assert len({vocab.lookup["mechanism=" + code] for code in data["definitions"]}) == 58
+    assert len({vocab.lookup["mechanism=" + code] for code in data["definitions"]}) == 64
+
+
+def test_fool_shoot_arrow_and_reviewed_mechanisms_structured_encoding():
+    from main.encoding import rules
+    from main.env.protocol import ALPHA_GAME
+
+    assert ALPHA_GAME in mechanisms.catalog()["assemblies"]
+    shot = {"entity_type": "card", "content_id": "CARD.TRICK_SHOT", "stats": {"Damage": 10, "Cards": 1}}
+    mechanisms.add_labels(shot)
+    assert {"operation.shoot_arrow", "operation.deal_damage", "operation.draw_cards"} <= set(shot["mechanism"])
+    prog = rules.program(shot, alpha=True)
+    ops = {}
+    for node in prog.nodes:
+        op = next((f.symbol for f in node if f.name == "op"), None)
+        if op:
+            ops[op] = {f.symbol for f in node}
+    assert "op=SHOOT_ARROW" in ops and "mechanism=operation.shoot_arrow" in ops["op=SHOOT_ARROW"]
+    assert "op=DAMAGE" in ops and "conditional=True" in ops["op=DAMAGE"]
+    assert "op=DRAW" in ops and "conditional=True" in ops["op=DRAW"]
+
+    serrated = {"entity_type": "card", "content_id": "CARD.SERRATED_ARROWS", "stats": {"SerratedArrowsPower": 50}}
+    prog_s = rules.program(serrated, alpha=True)
+    apply_nodes = [n for n in prog_s.nodes if any(f.symbol == "op=APPLY_POWER" for f in n)]
+    assert len(apply_nodes) == 1
+    assert any(f.symbol == "content_id=POWER.SERRATED_ARROWS_POWER" for f in apply_nodes[0])
 
 
 def test_build_and_checkpoint_choose_the_reviewed_catalog(tmp_path):

@@ -120,6 +120,8 @@ def parser():
     x.add_argument("--seed-root", required=True)
     x.add_argument("--exclude-seeds", nargs="*", default=EXCLUDED_SEEDS)
     x.add_argument("--held-runs", type=int, default=48)
+    x.add_argument("--eval-every", type=int, default=1,
+                   help="Run held-out student rollout evaluation every N rounds (always runs on final round)")
     x.add_argument(
         "--policy-only",
         action="store_true",

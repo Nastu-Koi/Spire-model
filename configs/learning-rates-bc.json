@@ -1,6 +1,6 @@
 {
     "muon": 0.001,
-    "backbone": 1e-05,
-    "embedding": 0.001,
-    "head": 3e-05
+    "backbone": 0.0003,
+    "embedding": 0.003,
+    "head": 0.0003
 }

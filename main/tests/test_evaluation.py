@@ -180,7 +180,7 @@ def test_compare_pairs_two_evaluations_seed_by_seed(tmp_path, capsys):
         for c in CHARACTERS:
             for i in range(3):
                 stops = [(1, 17), (2, 16), (3, 15)] if i in reached_act_3 else [(1, 17), (2, 5)]
-                run = climbing_run(c, stops, victory=i in won)
+                run = dict(climbing_run(c, stops, victory=i in won), seed=f"{c}-{i}", ascension=0)
                 if (c, i) in unfinished:
                     run = dict(run, status="unresolved", victory=None)
                 write_run(directory / f"{c}-{i}.json", run)
@@ -197,10 +197,11 @@ def test_compare_pairs_two_evaluations_seed_by_seed(tmp_path, capsys):
         act_pass_rates=[1.0, 1.0, 1.0], act_pass_wilson_95=[wilson_interval(6, 6)] * 3)
     paired = report["paired"]
     assert paired["pairs"] == 18 and paired["unpaired"] == {"first": 0, "second": 0}
-    assert paired["win"] == {"pairs": 18, "first": 6, "second": 12, "only_first": 0, "only_second": 6, "p_value": 0.03125}
-    # The unfinished run passed nothing: act 1 is lost there, act 2 gained on the other four thirds.
-    assert paired["act_1_passed"] == {"pairs": 18, "first": 18, "second": 17, "only_first": 1, "only_second": 0, "p_value": 1.0}
-    assert paired["act_2_passed"] == {"pairs": 18, "first": 12, "second": 17, "only_first": 0, "only_second": 5, "p_value": 0.0625}
+    assert paired["comparable_pairs"] == 17 and paired["infrastructure_failures"] == 1
+    assert paired["win"] == {"pairs": 17, "first": 6, "second": 12, "only_first": 0, "only_second": 6, "p_value": 0.03125}
+    # The unfinished run is excluded from comparable paired sign tests rather than counted as a paired loss.
+    assert paired["act_1_passed"] == {"pairs": 17, "first": 17, "second": 17, "only_first": 0, "only_second": 0, "p_value": 1.0}
+    assert paired["act_2_passed"] == {"pairs": 17, "first": 12, "second": 17, "only_first": 0, "only_second": 5, "p_value": 0.0625}
     assert paired["head"]["seeds_per_character"] == 1 and paired["head"]["win"]["pairs"] == 6
     assert paired["head"]["win"]["p_value"] == 1.0 and paired["head"]["act_2_passed"]["only_second"] == 0
     # One evaluation reports alone; a missing run is an error, not a silent gap.

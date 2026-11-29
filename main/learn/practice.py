@@ -75,8 +75,10 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode
     calibrate(choices)
     ordinary = [row for row in choices if not row["second_boss"]]
     if ordinary:
-        cutoff = sorted(row["p_win"] for row in ordinary)[int(.15 * len(ordinary))]
-        ordinary = [row for row in ordinary if row["p_win"] >= cutoff]
+        cutoff = min(0.05, sorted(row["p_win"] for row in ordinary)[int(.15 * len(ordinary))])
+        filtered = [row for row in ordinary if row["p_win"] >= cutoff]
+        if filtered:
+            ordinary = filtered
     second = defaultdict(list)
     for row in choices:
         if row["act"] == 3 and row["second_boss"]:

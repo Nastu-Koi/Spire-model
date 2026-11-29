@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 from main.env.protocol import CHARACTERS, FROZEN_CHARACTERS
+from main.env.seeds import canonical
 from main.play.rollout import climbed, stand
 
 
@@ -242,8 +243,13 @@ def paired_comparison(first, second):
     keys = sorted(set(first) & set(second))
     report = {"pairs": len(keys),
               "unpaired": {"first": len(first) - len(keys), "second": len(second) - len(keys)}}
+    for key in keys:
+        if first[key]["ascension"] != second[key]["ascension"]:
+            raise ValueError(f"Evaluation ascension mismatch for {key}")
+    comparable = [key for key in keys if first[key]["complete"] and second[key]["complete"]]
+    report.update(comparable_pairs=len(comparable), infrastructure_failures=len(keys) - len(comparable))
     for name, pick in PAIRED_OUTCOMES.items():
-        report[name] = sign_test([pick(first[key]) for key in keys], [pick(second[key]) for key in keys])
+        report[name] = sign_test([pick(first[key]) for key in comparable], [pick(second[key]) for key in comparable])
     return report
 
 
@@ -267,10 +273,16 @@ def summarize_evaluation(directory, head=60):
     whole, first = RunTally(), RunTally()
     outcomes = {}
     for character, index, seed, run in evaluation_runs(directory):
+        key = character, canonical(seed)
+        if (run.get("character") != character or run.get("seed") is None
+                or canonical(run["seed"]) != key[1] or type(run.get("ascension")) is not int):
+            raise ValueError(f"Evaluation run identity mismatch for {key} in {directory}")
+        if key in outcomes:
+            raise ValueError(f"Duplicate evaluation seed for {key} in {directory}")
         whole.add(run)
         if index < head:
             first.add(run)
-        outcomes[character, seed] = dict(outcome(run), index=index)
+        outcomes[key] = dict(outcome(run), index=index, ascension=run["ascension"])
     summary = {"directory": str(directory), "runs": len(outcomes), "report": whole.report(),
                "head": {"seeds_per_character": head, "report": first.report()}}
     return summary, outcomes
@@ -289,6 +301,8 @@ def compare_evaluations(directories, head=60):
     report = {"evaluations": summaries}
     if len(directories) == 2:
         first, second = outcomes
+        if first.keys() != second.keys():
+            raise ValueError("Evaluation character or seed assignments differ")
         report["paired"] = paired_comparison(first, second)
         report["paired"]["by_character"] = {
             character: paired_comparison(

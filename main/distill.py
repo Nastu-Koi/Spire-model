@@ -516,14 +516,23 @@ def win_target(output, first_round, target):
     return schedule
 
 
-def evaluate_student(learner, values, teachers, output, number, seeds, workers):
+def evaluate_student(learner, values, teachers, output, number, seeds, workers, *, policy_only=False):
     held = output / f"value-held-{number:04d}"
     began = time.monotonic()
     asymmetric = learner.model.config.asymmetric_value
     summary = sample_round(learner, teachers, seeds, held, number, workers=workers,
-                           student_only=True, greedy_fights=True, private_value=asymmetric, student_greedy=asymmetric)
+                           student_only=True, greedy_fights=True,
+                           private_value=asymmetric and not policy_only, student_greedy=asymmetric)
     rollout_seconds = time.monotonic() - began
     began = time.monotonic()
+    if policy_only:
+        gate = dict(explained=None, passed=True, policy_digest=policy_digest(learner.model), student=True,
+                    ascension=learner.config.ascension, seeds=seeds, skipped_value_ev="policy_only")
+        completed = summary["student_value"]
+        wins = completed["outcomes"].get("win", 0)
+        attempted = sum(map(len, seeds.values()))
+        result = dict(wins=wins, attempted=attempted, completed=completed["written"], win_rate=wins / attempted)
+        return gate, result, dict(student_rollout=rollout_seconds, student_value_read=0.0)
     shards = RunShards(held / "student-value")
     predictions = values.read(shards, learner.vocabulary)
 
@@ -806,14 +815,20 @@ def run(args):
         seconds["teacher_held"] = time.monotonic() - stage_started
         held_value_seeds = {}
         gate = student_evaluation = None
-        if schedule is None or (number >= schedule["first_round"]
-                                and (number - schedule["first_round"]) % schedule["interval"] == 0):
+        eval_every = max(1, int(getattr(args, "eval_every", 1) or 1))
+        should_eval = (
+            (number % eval_every == 0 or number == args.rounds)
+            if schedule is None
+            else (number >= schedule["first_round"] and (number - schedule["first_round"]) % schedule["interval"] == 0)
+        )
+        if should_eval:
             held_value_seeds = paired_seeds or round_seeds(
                 args.seed_root + ":held-value", number, args.held_runs,
                 excluded | {s for rows in seeds.values() for s in rows}, characters=args.characters,
             )
             gate, student_evaluation, elapsed = evaluate_student(
-                learner, values, teachers, output, number, held_value_seeds, args.workers
+                learner, values, teachers, output, number, held_value_seeds, args.workers,
+                **({"policy_only": True} if policy_only else {}),
             )
             seconds.update(elapsed)
             if paired_six:

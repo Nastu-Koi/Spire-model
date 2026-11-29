@@ -3,8 +3,9 @@ from main.env.protocol import ProtocolError
 from main.env.rewards import DENSE_REWARD_VERSION
 
 
-VALUE_TARGET_VERSION = "signed-win-resource-difference-v4"
-DENSE_VALUE_TARGET_VERSION = "dense-return-resource-difference-v2"
+# Older shards inferred a final combat from the second Act 3 boss alone.
+VALUE_TARGET_VERSION = "signed-win-resource-difference-v5"
+DENSE_VALUE_TARGET_VERSION = "dense-return-resource-difference-v3"
 PLAYER_RESOURCES = ("current_hp", "max_hp", "gold", "max_energy", "max_potion_slot_count",
                     "base_orb_slot_count", "potions", "deck", "relics")
 
@@ -22,11 +23,11 @@ class ValueBoundaries:
     def arrive(self, entry):
         self.open = entry
 
-    def finish(self, *, died, final_hp=None):
+    def finish(self, *, died, won_run, final_hp=None):
         if self.open is None:
             return
         entry, self.open = self.open, None
-        final = entry["kind"] == "boss" and entry["act"] == 3 and entry["second_boss"]
+        final = won_run and not died and entry["kind"] == "boss" and entry["act"] == 3
         native = self.engine.send({"cmd": "fight_value_boundary", "died": bool(died or final)})
         if native.get("type") != "fight_value_boundary":
             raise ProtocolError(f"Missing map valuation boundary: {native.get('message')}")

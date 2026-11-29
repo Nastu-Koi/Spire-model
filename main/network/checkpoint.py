@@ -7,6 +7,7 @@ import random
 import shutil
 import sys
 import uuid
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -204,11 +205,59 @@ def save_checkpoint(
         raise
 
 
+@contextmanager
+def checkpoint_files(path, *, model=False, ema=False, optimizer=False, runtime=False):
+    """Open all requested members of one publication before deserializing tensors.
+
+    The publisher unlinks the old members immediately after exchanging directories.
+    If it wins during acquisition, discard every handle and try the new generation.
+    Once opened, the files survive both the rename and the unlink.
+    """
+    path = Path(path)
+    while True:
+        with ExitStack() as stack:
+            if os.open in os.supports_dir_fd:
+                directory = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                stack.callback(os.close, directory)
+                generation = os.fstat(directory)
+
+                def opener(name, flags):
+                    return os.open(name, flags, dir_fd=directory)
+            else:
+                generation = path.stat()
+
+                def opener(name, flags):
+                    return os.open(path / name, flags)
+
+            try:
+                manifest_file = stack.enter_context(open("manifest.json", "rb", opener=opener))
+                manifest = json.load(manifest_file)
+                names = list(manifest.get("weights", ())) if model else []
+                if ema and manifest.get("ema"):
+                    names.append(manifest["ema"])
+                if optimizer and manifest.get("optimizer"):
+                    names.append(manifest["optimizer"])
+                if runtime:
+                    names.append("runtime.pt")
+                files = {name: stack.enter_context(open(name, "rb", opener=opener)) for name in names}
+            except FileNotFoundError:
+                if not os.path.samestat(generation, path.stat()):
+                    continue
+                raise
+            if os.open not in os.supports_dir_fd and not os.path.samestat(generation, path.stat()):
+                continue
+            yield manifest, files
+            return
+
+
 def load_model(path, device="cpu", *, allow_legacy_encoding=False, weights="raw"):
     if weights not in ("raw", "ema"):
         raise ValueError("weights must be raw or ema")
-    path = Path(path)
-    manifest = json.loads((path / "manifest.json").read_text())
+    with checkpoint_files(path, model=True, ema=weights == "ema") as (manifest, files):
+        return _load_model(manifest, files, device, allow_legacy_encoding, weights)
+
+
+def _load_model(manifest, files, device, allow_legacy_encoding, weights):
     if manifest.get("format") != 1:
         raise ValueError("Unsupported checkpoint format")
     require_history_version(manifest.get("public_history_version"))
@@ -242,7 +291,7 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False, weights="raw"
     expected = set(model.state_dict())
     loaded = set()
     for name in manifest["weights"]:
-        shard = torch.load(path / name, map_location=device, weights_only=True)
+        shard = torch.load(files[name], map_location=device, weights_only=True)
         if loaded & shard.keys() or not shard.keys() <= expected:
             raise ValueError("Duplicate or unexpected checkpoint tensors")
         model.load_state_dict(shard, strict=False)
@@ -253,7 +302,7 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False, weights="raw"
     if weights == "ema":
         if not manifest.get("ema"):
             raise ValueError("Checkpoint has no EMA weights")
-        model.load_state_dict(ema.read(path / manifest["ema"], model))
+        model.load_state_dict(ema_module.read(files[manifest["ema"]], model))
     # Public schema symbols added since the checkpoint was saved take spare rows; every old
     # ID stays. Every reader of the checkpoint (a resumed run, its KL reference, evaluation)
     # expands it the same way, so they share one table and its digest.
@@ -265,8 +314,11 @@ def load_model(path, device="cpu", *, allow_legacy_encoding=False, weights="raw"
 
 
 def restore_training(path, optimizer, scheduler=None):
-    path = Path(path)
-    manifest = json.loads((path / "manifest.json").read_text())
+    with checkpoint_files(path, optimizer=True, runtime=True) as (manifest, files):
+        return _restore_training(manifest, files, optimizer, scheduler)
+
+
+def _restore_training(manifest, files, optimizer, scheduler):
     if manifest.get("format") != 1 or "optimizer" not in manifest:
         raise ValueError("Checkpoint has no optimizer state")
     if manifest.get("training_version") != (PHASE_TRAINING_VERSION if manifest["model"].get("asymmetric_value") else TRAINING_VERSION):
@@ -278,13 +330,13 @@ def restore_training(path, optimizer, scheduler=None):
             "Checkpoint input encoding changed; load it with weights_only=True to start a new run from its weights"
         )
     require_history_version(manifest.get("public_history_version"))
-    runtime = torch.load(path / "runtime.pt", map_location="cpu", weights_only=True)
+    runtime = torch.load(files["runtime.pt"], map_location="cpu", weights_only=True)
     if runtime.get("training") != manifest["training"]:
         raise ValueError(
             "Checkpoint training configuration conflicts with saved runtime; load it with weights_only=True to start a new run from its weights"
         )
     restored = torch.load(
-        path / manifest["optimizer"], map_location="cpu", weights_only=True
+        files[manifest["optimizer"]], map_location="cpu", weights_only=True
     )
     current = optimizer.param_groups
     hybrid = set(restored) == {"adamw", "muon"}

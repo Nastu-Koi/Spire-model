@@ -41,6 +41,8 @@
     "ema_decay": 0.99,
     "combat_temperature": 1.0,
     "other_temperature": 1.0,
+    "combat_entropy": 0.001,
+    "outside_entropy": 0.001,
     "precision": "bf16",
     "token_buckets": [
       64,

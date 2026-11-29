@@ -214,3 +214,6 @@
 - 2026-11-25，Steam 更新会让同一轮的新宿主载入不同程序集，训练改为校验摘要后暂存本地副本。[99 Steam 程序集链接](99-steam-assembly-links.md)
 - 2026-11-25，将 `local_size=192` 的 `SharedEncoder` 放进 BF16 autocast 反而增加小分组转换核开销，使热态采样由 720 降至 608 决策/秒，已回退并保持局部编码器 FP32。[100 局部编码器 BF16](100-bf16-shared-encoder.md)
 - 2026-11-25，类别汇总的特权价值头提高合并 EV，存活战的资源差 EV 仍为负，改用公开局面查询特权序列的交叉注意力。[101 按类别汇总的特权价值头](101-pooled-privileged-critic.md)
+- 2026-11-27，新架构蒸馏沿用低 AdamW 学习率（`backbone=1e-5, head=3e-5`）、RL 高温采样（`T=1.0/1.0`）与 `1024` 批量，23 轮跨层读出仅位移 `0.002`、训练波胜率仅 `2.8%`、R20 评测 `7/240` 远低于教师 `37/240`；R24 起上调 BC 的 AdamW 学习率并启用 `--greedy-teacher-from-round 24`。[102 蒸馏收敛偏慢：低 AdamW 学习率、T=1.0 高温采样与 1024 批量叠加](102-distill-slow-convergence-lr-temp.md)
+- 2026-11-28，从 R40 起点在 A10 与 `T=1.0` 下跑 113 轮稠密进度奖励 RL，原五角色爬楼率升至 87% 过一幕、45% 过二幕但双 Boss 暴毙，A10 胜率由 `11.25%` 跌至 `3.8%`（A0 由 `77.8%` 跌至 `74.0%`）；同期修复了局外特权塔局级过拟合，并验证 R40 起点在 A0 愚者已有 `5%` 通关率，改走 A0 起步的纯终局 `±1` 难度课程。[103 A10 稠密进度奖励偏移与局外特权过拟合](103-a10-dense-progress-reward-hacking.md)
+- 2026-11-28，A0 纯终局 RL 沿用 `TrainConfig` 默认 `outside_entropy=0.05, combat_entropy=0.01`，39 轮内将局外熵由 `0.300` 推高至 `0.975`、原五采样胜率由 `67.5%` 跌至 `35.0%`（上一轮 A10 稠密 RL 局外熵亦由 `0.256` 涨至 `0.792`）；改为在 profile 显式下调至 `combat_entropy=0.001, outside_entropy=0.001` 并重启 A0 纯终局 RL。[104 局外熵正则系数过载（outside_entropy=0.05）导致策略退化](104-outside-entropy-coef-explosion.md)

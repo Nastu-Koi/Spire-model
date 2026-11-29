@@ -105,18 +105,29 @@ class ShardWriter:
             raise ValueError("Shard size must be a positive number of samples")
         self.directory, self.limit = Path(directory), shard_samples
         self.rows, self.shards, self.contracts = [], [], {}
-        if resume and (self.directory / INDEX).is_file():
+        self.flush = flush
+        path = self.directory / INDEX
+        append = resume and path.is_file()
+        if append:
             self.rows = read_index(self.directory)
             self.shards = sorted({row["shard"] for row in self.rows})
             (self.directory / "accepted").mkdir(exist_ok=True)
-            self.index = gzip.open(self.directory / INDEX, "at", encoding="utf-8")
         else:
             (self.directory / "accepted").mkdir()
-            self.index = gzip.open(self.directory / INDEX, "xt", encoding="utf-8")
-            self.index.write(json.dumps(HEADER) + "\n")
-        self.flush = flush
+        mode = "ab" if append else "xb"
+        self.index = path.open(mode) if flush else gzip.open(path, mode)
+        if not append:
+            self._index_row(HEADER)
         self.stream, self.filled = None, 0
         self.line = 0
+
+    def _index_row(self, row):
+        line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+        if self.flush:
+            self.index.write(gzip.compress(line))
+            self.index.flush()
+        else:
+            self.index.write(line)
 
     def write(self, member, row, samples, contract):
         """A run: its gzip member, its index row without shard and line, how many
@@ -132,11 +143,10 @@ class ShardWriter:
         self.stream.write(member)
         self.filled += samples
         self.contracts[row["contract"]] = contract
-        self.index.write(json.dumps(dict(row, shard=self.shards[-1], line=self.line), ensure_ascii=False) + "\n")
-        self.line += 1
         if self.flush:
             self.stream.flush()
-            self.index.flush()
+        self._index_row(dict(row, shard=self.shards[-1], line=self.line))
+        self.line += 1
 
     def close_shard(self):
         if self.stream is not None:

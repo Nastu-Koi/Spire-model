@@ -10,7 +10,7 @@ import torch
 from main.encoding.batch import collate
 from main.env.engine import AlphaEngine
 from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION, TWO_CHAIN_REWARD_VERSIONS, terminal_rewards
-from main.env.value_boundaries import VALUE_TARGET_VERSION, entry_map, map_frame
+from main.env.value_boundaries import VALUE_TARGET_VERSION, entry_map, map_frame, value_target_version
 from main.learn.loader import forkserver_context
 from main.network.critic import pack_private
 from main.network.policy import observer
@@ -155,6 +155,8 @@ class FightTargets:
 
 def warmup_targets(shards, model, vocabulary, *, combat):
     targets, groups = {}, {}
+    reward_version = model.config.reward_version
+    expected_target_version = value_target_version(reward_version)
     training = model.training
     model.eval()
     try:
@@ -164,13 +166,21 @@ def warmup_targets(shards, model, vocabulary, *, combat):
                 pending_records = []
                 pending_keys = []
                 for run in window:
-                    if (run.get("value_target_version") != VALUE_TARGET_VERSION or
-                            run["reward_version"] != GAE_REWARD_VERSION or run.get("victory") is None):
+                    if (run.get("value_target_version") != expected_target_version or
+                            run["reward_version"] != reward_version or run.get("victory") is None):
                         raise ValueError("Warmup requires complete native runs with matching combat boundaries")
                     if not combat:
-                        outcome = 1. if run["victory"] else -1.
-                        targets.update({(run["run_id"], i): outcome for i, macro in enumerate(run["macros"])
-                                        if macro.get("fight") is None})
+                        if reward_version == DENSE_REWARD_VERSION:
+                            remaining = 0.0
+                            for i in range(len(run["macros"]) - 1, -1, -1):
+                                macro = run["macros"][i]
+                                remaining += float(macro["reward"])
+                                if macro.get("fight") is None:
+                                    targets[(run["run_id"], i)] = remaining
+                        else:
+                            outcome = 1. if run["victory"] else -1.
+                            targets.update({(run["run_id"], i): outcome for i, macro in enumerate(run["macros"])
+                                            if macro.get("fight") is None})
                         continue
                     slots = {}
                     for i, macro in enumerate(run["macros"]):

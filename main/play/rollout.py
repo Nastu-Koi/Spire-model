@@ -403,10 +403,9 @@ class RolloutRunner:
 
         # A policy handed in draws its choices where the network runs; either is told
         # the temperature of each decision here, where the fight it belongs to is known.
-        def choose(frame, fight, *, sample, with_value):
+        def choose(frame, fight, temperature, *, with_value):
             if hasattr(policy, "set_fight"):
                 policy.set_fight(fight is not None)
-            temperature = self.temperature_for(frame, sample, fight, fights.kind)
             if temperature is None:
                 # A fight's decision with greedy fights: the most likely action, as a
                 # greedy run takes it, scored at 1.
@@ -500,7 +499,7 @@ class RolloutRunner:
                     if boundary == "terminal":
                         fights.finish(victory)
                         if boundaries:
-                            boundaries.finish(died=not victory, final_hp=vitals(frame)[0] if victory else None)
+                            boundaries.finish(died=not victory, won_run=victory, final_hp=vitals(frame)[0])
                         if log is not None:
                             log.ended(frame, victory)
                         trace.update(status="complete", victory=victory)
@@ -534,7 +533,7 @@ class RolloutRunner:
                             trace["initial_reward"] += defeat
                         fights.finish(False)
                         if boundaries:
-                            boundaries.finish(died=True)
+                            boundaries.finish(died=True, won_run=False)
                         if log is not None:
                             log.ended(frame, False)
                         trace.update(status="complete", victory=False, fight_cut=True)
@@ -546,7 +545,7 @@ class RolloutRunner:
                     if self.two_chain:
                         frame["episode_mode"] = "practice" if until_fight_end else "run"
                     if boundaries and fights.won:
-                        boundaries.finish(died=False, final_hp=vitals(frame)[0])
+                        boundaries.finish(died=False, won_run=ledger.outcome is True, final_hp=vitals(frame)[0])
                     act, floor, length = stand(frame)
                     if (until_act is not None and act is not None and act >= until_act
                             and (not self.two_chain or frame["public"]["phase"] == "map")):
@@ -631,7 +630,8 @@ class RolloutRunner:
                         current_segment, pending_steps, active_macro = key, [], None
                     with_value = (branching and active_macro is None and
                                   (self.two_chain or self.record_outside_values and sample and fight is None))
-                    choice = choose(frame, fight, sample=sample, with_value=with_value)
+                    temperature = self.temperature_for(frame, sample, fight, fights.kind)
+                    choice = choose(frame, fight, temperature, with_value=with_value)
                     if log is not None:
                         log.chose(frame, fight, choice.candidate_ref)
                     # A frame played inside a fight is kept only where every frame is.
@@ -655,9 +655,7 @@ class RolloutRunner:
                             active_macro = {
                                 "phase": frame["public"]["phase"],
                                 "fight": fight,
-                                "temperature": self.temperature_for(
-                                    frame, sample, fight
-                                ),
+                                "temperature": temperature,
                                 "old_log_prob": 0.0,
                                 "base_log_prob": 0.0,
                                 "reward": 0.0,

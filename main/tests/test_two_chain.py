@@ -1440,3 +1440,60 @@ def test_target_kl_early_stop_and_online_diagnostics(tmp_path):
     assert len(reports) == 1
     assert reports[0]["early_stopped"] is True
     assert "approx_kl" in reports[0] and "online_ev_by_phase" in reports[0] and "readout_weights" in reports[0]
+
+
+def test_practice_choose_starts_keeps_mid_winrate_bosses_at_high_normal_wr():
+    from main.learn.practice import choose_starts
+
+    # 90% easy normal fights (0% death) + 10% hard boss fights (50% death).
+    rows = [
+        dict(run_id=f"n{i}", fight=1, character="Fool", seed=f"s{i}", act=1, kind="normal",
+             second_boss=False, encounter="easy", died=False, public_value=0.9, path=f"p{i}")
+        for i in range(180)
+    ] + [
+        dict(run_id=f"b{i}", fight=15, character="Fool", seed=f"sb{i}", act=3, kind="boss",
+             second_boss=False, encounter="boss3", died=(i % 2 == 0), public_value=0.1, path=f"pb{i}")
+        for i in range(20)
+    ]
+    chosen = choose_starts(rows, 100, "boss-retention-test")
+    boss_hits = sum(r["kind"] == "boss" for r in chosen)
+    assert boss_hits > 60
+
+
+def test_normalize_centers_advantages_per_character_and_phase():
+    def m(phase, fight, reward, value):
+        return dict(act=1, phase=phase, fight=fight, reward=reward, sampled_value=value)
+
+    # Strong character underestimated by shared critic (+bias), weak character overestimated (-bias).
+    strong_win = trajectory(
+        [m("map", None, 0.0, 0.5), m("combat", 0, 0.0, 0.0), m("rewards", None, 1.0, 0.5)],
+        fight_targets={0: 0.2},
+        character="Defect",
+    )
+    strong_win2 = trajectory(
+        [m("map", None, 0.0, 0.5), m("combat", 0, 0.0, 0.0), m("rewards", None, 1.0, 0.6)],
+        fight_targets={0: 0.1},
+        character="Defect",
+    )
+    weak_loss = trajectory(
+        [m("map", None, 0.0, 0.5), m("combat", 0, 0.0, 0.0), m("rewards", None, -1.0, 0.5)],
+        fight_targets={0: -0.3},
+        character="Fool",
+    )
+    weak_win = trajectory(
+        [m("map", None, 0.0, 0.5), m("combat", 0, 0.0, 0.0), m("rewards", None, 0.0, 0.4)],
+        fight_targets={0: -0.1},
+        character="Fool",
+    )
+    runs = {"d1": strong_win, "d2": strong_win2, "f1": weak_loss, "f2": weak_win}
+    stats = normalize(runs)
+    for char in ("Defect", "Fool"):
+        for combat in (True, False):
+            vals = [r.advantage for rows in runs.values() for r in rows if r.character == char and r.combat == combat]
+            assert vals
+            assert sum(vals) / len(vals) == pytest.approx(0.0, abs=1e-6)
+    for combat in (True, False):
+        phase_vals = [r.advantage for rows in runs.values() for r in rows if r.combat == combat]
+        assert sum(x * x for x in phase_vals) == pytest.approx(len(phase_vals), rel=1e-5)
+    assert set(stats["phases"]["outside"]["character_means"]) == {"Defect", "Fool"}
+    assert set(stats["phases"]["combat"]["character_means"]) == {"Defect", "Fool"}

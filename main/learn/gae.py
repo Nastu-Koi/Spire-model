@@ -18,9 +18,10 @@ class Target:
     act: int
     last: bool = False
     tail_weight: float = 0.
+    character: str | None = None
 
 
-def trajectory(macros, *, bootstrap=0.0, lam=.95, practice=False, fight_targets=None):
+def trajectory(macros, *, bootstrap=0.0, lam=.95, practice=False, fight_targets=None, character=None):
     """Compute raw targets. A truncated segment supplies the next map's value."""
     if not math.isfinite(bootstrap) or not 0 <= lam <= 1:
         raise ValueError("Invalid segment bootstrap or GAE lambda")
@@ -56,7 +57,7 @@ def trajectory(macros, *, bootstrap=0.0, lam=.95, practice=False, fight_targets=
         weight = 0.
         if combat and not practice and fight_targets is None:
             weight = 1. if last else lam * rows[end].tail_weight
-        rows[i] = Target(values[i], adv, values[i] + adv, combat, macro["act"], last, weight)
+        rows[i] = Target(values[i], adv, values[i] + adv, combat, macro["act"], last, weight, character)
         if not combat:
             next_outside, outside_carry = i, adv
         if combat or macro["phase"] == "map":
@@ -65,7 +66,7 @@ def trajectory(macros, *, bootstrap=0.0, lam=.95, practice=False, fight_targets=
 
 
 def normalize(runs):
-    """Balance combat tails by act, then standardize each phase over the update."""
+    """Balance combat tails by act, then center per (character, phase) and scale by within-character std."""
     tails = defaultdict(list)
     phases = defaultdict(list)
     for rows in runs.values():
@@ -80,11 +81,21 @@ def normalize(runs):
             correction = row.tail_weight * offsets.get(row.act, 0.)
             row.advantage -= correction
             row.target -= correction
-        values = [r.advantage for r in rows]
-        mean, sd = fmean(values), pstdev(values)
-        stats["combat" if combat else "outside"] = dict(count=len(rows), mean=mean, std=sd)
-        for r, value in zip(rows, values):
-            r.advantage = (value - mean) / sd if sd > 1e-8 else 0.
+        by_char = defaultdict(list)
+        for row in rows:
+            by_char[row.character].append(row)
+        char_means = {char: fmean(r.advantage for r in group) for char, group in by_char.items()}
+        centered = [r.advantage - char_means[r.character] for r in rows]
+        mean = fmean(r.advantage for r in rows)
+        sd = pstdev(centered)
+        phase_name = "combat" if combat else "outside"
+        phase_stats = dict(count=len(rows), mean=mean, std=sd)
+        named = {char: char_means[char] for char in sorted(c for c in char_means if c is not None)}
+        if named:
+            phase_stats["character_means"] = named
+        stats[phase_name] = phase_stats
+        for r, value in zip(rows, centered):
+            r.advantage = value / sd if sd > 1e-8 else 0.
     return dict(last_combat_offset=offsets, phases=stats)
 
 
@@ -140,7 +151,7 @@ def _read_wave_shard(args):
         ]
         fights = sorted({m["fight"] for m in macros if m["fight"] is not None})
         boundaries = {f: run["value_boundaries"][str(f)] for f in fights}
-        out.append((key, macros, practice_mode, frame, boundaries))
+        out.append((key, run.get("character"), macros, practice_mode, frame, boundaries))
     return out
 
 
@@ -179,7 +190,7 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
     fight_outcomes = {}
     seen_keys = set()
     for (name, _, _), shard_runs in zip(jobs, decoded):
-        for key, macros, practice_mode, frame, boundaries in shard_runs:
+        for key, character, macros, practice_mode, frame, boundaries in shard_runs:
             if key in seen_keys:
                 raise ValueError(f"Duplicate episode or incompatible rewards in {key}")
             seen_keys.add(key)
@@ -194,7 +205,7 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
                 fight_items.append(rec)
                 outcomes[f] = _fight_outcome(rec)
             fight_outcomes[key] = {i: outcomes[m["fight"]] for i, m in enumerate(macros) if m["fight"] in outcomes}
-            wave_runs.append((key, macros, practice_mode, boot_slot, fight_slots))
+            wave_runs.append((key, character, macros, practice_mode, boot_slot, fight_slots))
             by_wave[name].append(key)
     boot_values = scorer.map_values(bootstraps) if bootstraps else []
     if fight_items:
@@ -205,10 +216,10 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
         )
     else:
         fight_values = []
-    for key, macros, practice_mode, boot_slot, fight_slots in wave_runs:
+    for key, character, macros, practice_mode, boot_slot, fight_slots in wave_runs:
         bootstrap = 0. if boot_slot is None else boot_values[boot_slot]
         labels = {f: fight_values[slot] for f, slot in fight_slots.items()}
-        runs[key] = trajectory(macros, bootstrap=bootstrap, fight_targets=labels, practice=practice_mode)
+        runs[key] = trajectory(macros, bootstrap=bootstrap, fight_targets=labels, practice=practice_mode, character=character)
     chosen = select_batch(runs, size, seed)
     stats = normalize({key: [row for i, row in enumerate(rows) if (key, i) in chosen]
                        for key, rows in runs.items()})

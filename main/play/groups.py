@@ -25,7 +25,7 @@ from main.data.index import ShardWriter, index_row
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS
 from main.play import digests
-from main.play.fights import FightWriter
+from main.play.fights import FILE as FIGHT_FILE, FightWriter
 
 FORMAT = "act-groups-v2"
 
@@ -68,7 +68,16 @@ class WaveWriter:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.shards = ShardWriter(self.directory, shard_samples, flush=True, resume=resume)
-        # Gone on with, a wave's digest keeps the lines of the segments that stand.
+        # Roll back an interrupted append before either auxiliary stream is read.
+        self.pending = self.directory / ".pending-auxiliary.json"
+        if resume and self.pending.exists():
+            pending = json.loads(self.pending.read_text())
+            if not self.shards.rows or self.shards.rows[-1]["run_id"] != pending["run_id"]:
+                for name in (digests.FILE, FIGHT_FILE):
+                    if name in pending["offsets"]:
+                        with (self.directory / name).open("r+b") as stream:
+                            stream.truncate(pending["offsets"][name])
+            self.pending.unlink()
         self.digests = (self.directory / digests.FILE).open("ab" if resume else "wb")
         self.outcomes, self.failed, self.phases = Counter(), Counter(), Counter()
         self.groups = set()
@@ -119,13 +128,23 @@ class WaveWriter:
             directory.mkdir(parents=True, exist_ok=True)
             for i, point in enumerate(maps):
                 (directory / f"{i:03d}.json.gz").write_bytes(point)
-        self.shards.write(member, row, stored_steps, contract)
-        # After the shard and its index: a digest line is never of a segment the index lacks.
+        offsets = {}
+        if digest_bytes is not None:
+            offsets[digests.FILE] = self.digests.tell()
+        if self.fights is not None and records:
+            offsets[FIGHT_FILE] = self.fights.stream.tell()
+        if offsets:
+            stage = self.pending.with_suffix(".tmp")
+            stage.write_text(json.dumps(dict(run_id=run_id, offsets=offsets)))
+            stage.replace(self.pending)
         if digest_bytes is not None:
             self.digests.write(digest_bytes)
             self.digests.flush()
         if self.fights is not None and records is not None:
             self.fights.add(records)
+        self.shards.write(member, row, stored_steps, contract)
+        if offsets:
+            self.pending.unlink()
 
     def _io_loop(self):
         while True:
