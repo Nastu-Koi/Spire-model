@@ -80,8 +80,9 @@ def round_seeds(root, iteration, count, excluded=(), characters=CHARACTERS):
     excluded = set(excluded) | {canonical(seed) for seed in excluded}
     seeds, taken = {}, set()
     for character in characters:
+        target = count[character] if isinstance(count, dict) else count
         chosen, number = [], 0
-        while len(chosen) < count:
+        while len(chosen) < target:
             seed = hashlib.sha256(f"{root}:{iteration}:{character}:{number}".encode()).hexdigest()[:16].upper()
             number += 1
             if seed not in taken and seed not in excluded and split_group(seed) not in excluded:

@@ -51,7 +51,16 @@ def run_iterate(args, runtime):
                   fight_groups=args.fight_groups if args.fight_groups is not None else saved.get("fight_groups", 64))
     if asymmetric or args.fresh_dense:
         from main import ppo
-        settings = ppo.Settings(**common, initial_seed=args.seed if args.fresh_dense else None)
+        character_runs = saved.get("character_runs")
+        if args.character_runs:
+            character_runs = {}
+            for spec in args.character_runs:
+                if "=" not in spec:
+                    raise ValueError(f"Expected Character=N in --character-runs, got {spec!r}")
+                name, count_text = spec.split("=", 1)
+                character_runs[name] = int(count_text)
+        settings = ppo.Settings(**common, initial_seed=args.seed if args.fresh_dense else None,
+                                character_runs=character_runs)
         state = ppo.run(args.output, settings, args.device, checkpoints, args.iterations, denoise=args.denoise)
     else:
         if args.forever:

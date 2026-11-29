@@ -47,12 +47,17 @@ class Settings:
     fight_groups: int
     dev_seeds: str
     initial_seed: int | None = None
+    character_runs: dict[str, int] | None = None
 
     def __post_init__(self):
         if min(self.runs_per_character, self.workers, self.window_shards, self.max_steps) < 1 or self.fight_groups < 0:
             raise ValueError("Invalid PPO collection or replay size")
         if self.processes is not None and self.processes < 1:
             raise ValueError("Sampling needs a positive process count")
+        if self.character_runs is not None:
+            unknown = set(self.character_runs) - set(self.characters)
+            if unknown or any(type(v) is not int or v < 1 for v in self.character_runs.values()):
+                raise ValueError("character_runs must map active characters to positive integers")
         if self.initial_seed is not None and (self.ascensions != [10, 10]
                 or sorted(self.characters) != sorted(CHARACTERS)):
             raise ValueError("Fresh dense PPO requires all six characters at A10")
@@ -131,6 +136,8 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
     recorded_settings = asdict(settings)
     if not fresh:
         recorded_settings.pop("initial_seed")
+    if settings.character_runs is None:
+        recorded_settings.pop("character_runs")
     legacy_settings = recorded_settings.copy()
     profile_content = Path(settings.config).read_bytes() if settings.config else None
     rate_content = Path(settings.learning_rates).read_bytes() if settings.learning_rates else None
@@ -277,8 +284,13 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
                 slot = len(waves)
                 name = f"runs-{slot:03d}"
                 per_char = min(settings.runs_per_character, max(16, 96 // max(len(settings.characters), 1)))
+                wave_counts = (
+                    {c: settings.character_runs.get(c, per_char) for c in settings.characters}
+                    if settings.character_runs
+                    else per_char
+                )
                 batch = round_seeds(f"{settings.seed_root}:full:{slot}", number,
-                                    per_char, exclude | seeds_used, settings.characters)
+                                    wave_counts, exclude | seeds_used, settings.characters)
                 seeds_used.update(seed for lst in batch.values() for seed in lst)
                 jobs = start_jobs(batch, 1, name, ("act", 4))
                 collected_macros += _wave(pool, runner, directory/name, jobs, practice_mode=False, timings=wave_timings)

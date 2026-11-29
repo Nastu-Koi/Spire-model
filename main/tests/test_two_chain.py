@@ -1497,3 +1497,23 @@ def test_normalize_centers_advantages_per_character_and_phase():
         assert sum(x * x for x in phase_vals) == pytest.approx(len(phase_vals), rel=1e-5)
     assert set(stats["phases"]["outside"]["character_means"]) == {"Defect", "Fool"}
     assert set(stats["phases"]["combat"]["character_means"]) == {"Defect", "Fool"}
+
+
+def test_normalize_isolates_practice_from_regular_combat_and_round_seeds_supports_per_char_counts():
+    from main.env.seeds import round_seeds
+
+    def m(phase, fight, reward, value):
+        return dict(act=1, phase=phase, fight=fight, reward=reward, sampled_value=value)
+
+    reg1 = trajectory([m("combat", 0, 0.0, 0.0)], fight_targets={0: -0.2}, character="Fool", practice=False)
+    reg2 = trajectory([m("combat", 0, 0.0, 0.0)], fight_targets={0: 0.0}, character="Fool", practice=False)
+    prac = trajectory([m("combat", 0, 0.0, 0.0)], fight_targets={0: 1.0}, character="Fool", practice=True)
+    runs = {"r1": reg1, "r2": reg2, "p1": prac}
+    normalize(runs)
+    reg_adv = [r.advantage for k in ("r1", "r2") for r in runs[k]]
+    prac_adv = [r.advantage for r in runs["p1"]]
+    assert sum(reg_adv) / len(reg_adv) == pytest.approx(0.0, abs=1e-6)
+    assert sum(prac_adv) / len(prac_adv) == pytest.approx(0.0, abs=1e-6)
+
+    batch = round_seeds("weighted-test", 1, {"Ironclad": 2, "Fool": 5}, characters=["Ironclad", "Fool"])
+    assert len(batch["Ironclad"]) == 2 and len(batch["Fool"]) == 5

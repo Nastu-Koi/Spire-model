@@ -58,6 +58,11 @@ def parser():
     x.add_argument("--seed-root", required=True)
     x.add_argument("--characters", nargs="+", choices=CHARACTERS, help="Default for a new run: all six")
     x.add_argument("--runs-per-character", type=int, help="Default for a new run: 320")
+    x.add_argument(
+        "--character-runs",
+        nargs="+",
+        help="Per-wave run counts by character for two-chain PPO, e.g. Fool=36 Ironclad=12",
+    )
     x.add_argument("--ascension", type=int, help="Default 10 for a new run, otherwise resume at the saved ascension")
     x.add_argument("--exclude-seeds", nargs="*", default=EXCLUDED_SEEDS)
     x.add_argument("--workers", type=int, default=64)

@@ -19,6 +19,7 @@ class Target:
     last: bool = False
     tail_weight: float = 0.
     character: str | None = None
+    practice: bool = False
 
 
 def trajectory(macros, *, bootstrap=0.0, lam=.95, practice=False, fight_targets=None, character=None):
@@ -57,7 +58,7 @@ def trajectory(macros, *, bootstrap=0.0, lam=.95, practice=False, fight_targets=
         weight = 0.
         if combat and not practice and fight_targets is None:
             weight = 1. if last else lam * rows[end].tail_weight
-        rows[i] = Target(values[i], adv, values[i] + adv, combat, macro["act"], last, weight, character)
+        rows[i] = Target(values[i], adv, values[i] + adv, combat, macro["act"], last, weight, character, practice)
         if not combat:
             next_outside, outside_carry = i, adv
         if combat or macro["phase"] == "map":
@@ -66,7 +67,7 @@ def trajectory(macros, *, bootstrap=0.0, lam=.95, practice=False, fight_targets=
 
 
 def normalize(runs):
-    """Balance combat tails by act, then center per (character, phase) and scale by within-character std."""
+    """Balance combat tails by act, then center per (character, phase, practice) and scale by within-group std."""
     tails = defaultdict(list)
     phases = defaultdict(list)
     for rows in runs.values():
@@ -81,16 +82,19 @@ def normalize(runs):
             correction = row.tail_weight * offsets.get(row.act, 0.)
             row.advantage -= correction
             row.target -= correction
-        by_char = defaultdict(list)
+        by_group = defaultdict(list)
         for row in rows:
-            by_char[row.character].append(row)
-        char_means = {char: fmean(r.advantage for r in group) for char, group in by_char.items()}
-        centered = [r.advantage - char_means[r.character] for r in rows]
+            by_group[(row.character, row.practice)].append(row)
+        group_means = {key: fmean(r.advantage for r in group) for key, group in by_group.items()}
+        centered = [r.advantage - group_means[(r.character, r.practice)] for r in rows]
         mean = fmean(r.advantage for r in rows)
         sd = pstdev(centered)
         phase_name = "combat" if combat else "outside"
         phase_stats = dict(count=len(rows), mean=mean, std=sd)
-        named = {char: char_means[char] for char in sorted(c for c in char_means if c is not None)}
+        named = {
+            char: group_means[(char, False)]
+            for char in sorted(c for c, prac in group_means if c is not None and not prac)
+        }
         if named:
             phase_stats["character_means"] = named
         stats[phase_name] = phase_stats
