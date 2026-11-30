@@ -25,7 +25,7 @@ A10 使用一个共享主干和战斗、局外两组动作头与价值头。蒸�
 | `main/play/` | 对局循环、多进程采样、整局轮、战斗组、战斗评估集、评估报告（[play](docs/implementation/play.md)） |
 | `main/learn/`、`main/iterate.py`、`main/distill.py` | 数据供给、训练器、价值头与 GAE、裁剪目标、战斗代价与战斗组优势、训练驱动、蒸馏（[learn](docs/implementation/learn.md)） |
 | `main/steam/` | 实机接管（[steam](docs/implementation/steam.md)） |
-| `spire_codex_data/` | 公开对局下载、来源审计、摘要锚点、入场存档的战斗求解；独立工具，训练不读它的产出（[demos](docs/implementation/demos.md)） |
+| `spire_codex_data/` | 公开对局下载、来源审计、摘要锚点、入场存档的战斗求解、愚者人类回放对齐；独立工具，训练不读它的产出（[demos](docs/implementation/demos.md)） |
 | `combat_solver_cli/` | CombatSolver worker 与客户端（[solver](docs/implementation/solver.md)） |
 | `public_history/` | 无头与 Steam 共用的公开历史状态机（[env](docs/implementation/env.md#公开历史c)） |
 | `steam_takeover/` | Steam Mod：实机接管的控制桥接（[steam](docs/implementation/steam.md)） |
@@ -181,6 +181,15 @@ python -m spire_codex_data.entry_battles run --selection data/<名字>/fights.js
 ## 示范生成与求解器
 
 `spire_codex_data`（下载公开对局、摘要锚点、入场存档的战斗）与 `combat_solver_cli` 是独立工具，命令见 [demos](docs/implementation/demos.md) 与 [solver](docs/implementation/solver.md)；训练不读它们的产出。
+
+愚者精英和 Boss 的人类回放可在 v0.114.0 Alpha 宿主里逐步重放。以下命令复用已审计的回放清单和玩家划分，输出按训练、验证分开的完整战斗决策。输入规格及隔离原因见 [人类战斗回放](docs/implementation/demos.md#愚者精英和-boss-的人类回放)。
+
+```bash
+python -m spire_codex_data.replay_align \
+  --manifest runs/a10-v7-redesign/fool-r219-teacher/human.json \
+  --raw data/fool-r219-spire-codex \
+  --output runs/a10-v7-redesign/fool-native-alignment --workers 4
+```
 
 ## Steam
 

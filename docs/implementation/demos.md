@@ -1,11 +1,12 @@
 # demos：示范生成（spire_codex_data）
 
-`spire_codex_data/` 是独立的示范生成管线，生成独立监督样本（导出成 `independent-training.jsonl.gz`）。它引用 `main` 的环境代码（控制分工、协议、公开历史、存档、种子分组），用 `combat_solver_cli` 求解战斗；`main` 不引用它，训练也不读它的产出（[架构](../architecture.md#执行缓存与恢复)）。主线里用到的只有一处：战斗评估集上求解器打的结果（`entry_battles run` 的输出），`fight-eval` 读它作对照。来源有两种：
+`spire_codex_data/` 是独立的示范生成管线，生成独立监督样本（导出成 `independent-training.jsonl.gz`）。它引用 `main` 的环境代码（控制分工、协议、公开历史、存档、种子分组），用 `combat_solver_cli` 求解战斗；`main` 不引用它，训练也不读它的产出（[架构](../architecture.md#执行缓存与恢复)）。主线里用到的只有一处：战斗评估集上求解器打的结果（`entry_battles run` 的输出），`fight-eval` 读它作对照。示范工具支持以下来源。
 
-- **摘要锚点**：从 Spire Codex 公开的 `v0.111.0 / 单人 / 标准 / 胜利` 对局里，只用对局摘要（`.run`）逐节点重建状态，每个决策在原生引擎里从对应的节点边界单独开始。操作回放只用来审计来源和核对结果，不参与生成。本文除最后一节外都讲这一种。
+- **摘要锚点**：从 Spire Codex 公开的 `v0.111.0 / 单人 / 标准 / 胜利` 对局里，只用对局摘要（`.run`）逐节点重建状态，每个决策在原生引擎里从对应的节点边界单独开始。操作回放只用来审计来源和核对结果，不参与生成。摘要锚点的各节说明这一流程。
 - **入场存档的战斗**：求解器重打策略打过的战斗，从这场战斗的入场存档进入（见[下文](#入场存档的战斗)）。
+- **愚者人类回放**使用 v0.114.0 的逐步日志和同局摘要，输出原生决策帧与玩家动作。见[下文](#愚者精英和-boss-的人类回放)。
 
-流程：`fetch` 下载 → `sources` 筛选来源 → `anchor run` 生成 → `anchor export` 导出；`anchor_audit` 和 `map_ambiguity` 用回放核对。
+摘要锚点流程：`fetch` 下载 → `sources` 筛选来源 → `anchor run` 生成 → `anchor export` 导出；`anchor_audit` 和 `map_ambiguity` 用回放核对。
 
 | 模块（`spire_codex_data/`） | 内容 |
 | --- | --- |
@@ -18,6 +19,7 @@
 | `rewards.py` | 奖励能否归到奖励界面、领取了什么，以及对应的隔离码 |
 | `shop_sequence.py` | 商店：商店随机流的位置、格位与购买顺序搜索 |
 | `anchor_audit.py`、`map_ambiguity.py` | 用回放核对样本；路线唯一性的测量 |
+| `replay_align.py`、`replay_entry.py`、`replay_combat.py` | 愚者人类回放的入场恢复、逐步匹配及复验 |
 | `entry_battles.py` | 入场存档的战斗：求解、复验、汇总与导出 |
 
 | 版本 | 当前值 |
@@ -230,3 +232,14 @@ python -m spire_codex_data.entry_battles export --output <目录>     # independ
 ```
 
 求解器按毫秒预算搜索，与 `anchor run` 一样要单独运行、固定并发数，不与采样或训练同时跑。
+
+## 愚者精英和 Boss 的人类回放
+
+`python -m spire_codex_data.replay_align` 接收已审计的清单 `--manifest`、输入目录 `--raw`、输出目录 `--output` 和并发局数 `--workers`。清单的 `runs` 数组每行给出 `key`（公开 run hash）、`seed`、`ascension`、`split`（`train` 或 `validation`）和解压后日志的 `sha256`。输入目录按 run hash 存放 `<key>.replay.jsonl.gz` 和同一局的 `<key>.run.json`。后者是 Spire Codex 的公开结算摘要。命令检查回放 v9、游戏 v0.114.0、愚者单人标准局、对局身份与日志摘要，并沿用清单的玩家划分。复跑示例见[仓库 README](../../README.md#示范生成与求解器)。
+
+1. 以同种子的原生存档为模板，用已走过的地图坐标、上一层末的 HP 和金币、最近的牌组快照、遗物和药水栏重建入场。读档时以新快照恢复资源。带持久状态的遗物只接受能从快照和已发生事件确定的字段。笔尖、双截棍和音叉的累计需要本机同版反编译目录 `build/alpha-native/decompiled/MegaCrit.Sts2.Core.Models.Cards` 提供卡牌类型，无法判定的牌会隔离。
+2. 用原生开战钩子测量进房消耗的随机数，从同种子回推各随机流到入场位置。再次进房后核对全部随机流计数和从种子推算的四个状态字。历史日志只提供计数。日志的洗牌实例编号用于离线核对，输出中只有游戏当时向玩家公开的抽牌信息。跨房间累计的掉落概率按原生宿主的未知值编码。
+3. 每个战斗输入都要对上原生候选。出牌按手牌顺序、实体编号、升级、附魔和目标匹配，同时核对玩家 HP、格挡、能量、金币、药水栏、箭槽、敌人 HP、格挡、日志最近显示的意图以及已支持的能力层数。孪生敌人按出场位置和实例编号区分。选牌取可唯一确定的候选，原生自动完成的选择只验证结果。结束回合可能先触发遗物，再写入清手记录，有明确回合末意图或能核对遗物触发条件和格挡量时，保留触发前的状态序号。生成牌的去向可用后续相同实例的出牌、清手或虚无消耗记录佐证。
+4. 检查原生胜利、回合数、战斗累计失血、出场 HP，并用结算摘要核对本层最终 HP（含战后奖励的生命变化）。另起原生进程重放全场，比较每步完整公开帧内容、合法候选及选择。任一步中断即隔离整场。重复入场、跨读档中断、不能还原的遗物字段和选择歧义都会留下原因。
+
+`train.jsonl.gz` 与 `validation.jsonl.gz` 每行是一条已完整复验战斗的原生步骤，含 `frame`、`candidate_ref`、`forced`、`run`、`combat_id`、`attempt_id`、`kind`、原日志的动作 `sequence` 与核对状态的 `state_sequence`。训练读取有策略选择的行（`forced=false`）。`report.json` 给出来源摘要、分组计数、导出文件校验值，以及每次入场的结果。拒绝项的 `matched_steps` 仅用于定位首次分歧。输入日志没有逐步记录原版的完整合法候选，候选集合来自复演的原生引擎。
