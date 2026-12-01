@@ -154,12 +154,13 @@ class Clipped:
         ratio = log_ratio.exp()
         bounded = ratio.clamp(1 - self.clip, 1 + self.clip)
         pushed = ratio * advantage
-        loss = -torch.minimum(pushed, bounded * advantage) + coefficient * kl.float()
+        pg = -torch.minimum(pushed, bounded * advantage)
         if self.joint:
             targets = given([item.value_target for item in micro], model.device)
             combat = torch.tensor([item.fight for item in micro], device=model.device)
+            pg_scale = torch.where(combat, 1.0, float(learner.config.outside_pg_scale))
             coefs = torch.where(combat, learner.config.combat_entropy, learner.config.outside_entropy)
-            loss = loss + .5 * (values.float() - targets).square() - coefs * entropy.float()
+            loss = pg_scale * pg + coefficient * kl.float() + .5 * (values.float() - targets).square() - coefs * entropy.float()
             with torch.no_grad():
                 v_det = values.detach().float()
                 err = targets - v_det
@@ -185,6 +186,8 @@ class Clipped:
             for phase, mask in (("combat", combat), ("outside", ~combat)):
                 sums = torch.stack((entropy.detach().masked_select(mask).sum(), accuracy[:, 1].masked_select(mask).sum()))
                 self.phase_tallies[phase] = self.phase_tallies.get(phase, 0) + sums
+        else:
+            loss = pg + coefficient * kl.float()
         with torch.no_grad():
             step_kl = ((ratio.detach() - 1.0) - log_ratio.detach()).sum().double()
             self.approx_kl_sum = step_kl if self.approx_kl_sum is None else self.approx_kl_sum + step_kl

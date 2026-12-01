@@ -89,8 +89,12 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode
         weights = [(r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2 for r in ordinary]
         floor_share = 0.2
     else:
-        weights = [(r["p_win"] * (1 - r["p_win"])) ** 3 for r in ordinary]
-        floor_share = 0.1
+        kind_boost = {"boss": 4.0, "elite": 2.0}
+        weights = [
+            ((r["p_win"] * (1 - r["p_win"])) ** 3) * kind_boost.get(r.get("kind"), 1.0)
+            for r in ordinary
+        ]
+        floor_share = 0.05
     total = sum(weights)
     if total > 0:
         normalized = [floor_share / len(weights) + (1.0 - floor_share) * w / total for w in weights]
