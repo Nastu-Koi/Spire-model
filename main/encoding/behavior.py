@@ -13,6 +13,7 @@ from main.encoding.programs import Effect
 CATALOG = Path(__file__).with_name('monster_behaviors.json')
 V113_RULES = CATALOG.with_name("monster_behaviors_v113.json")
 ALPHA_RULES = CATALOG.with_name("monster_behaviors_v114.json")
+ALPHA_DLL = Path(__file__).resolve().parents[2] / "build/alpha-game/sts2.dll"
 ALPHA_GAMES = {V113_GAME, ALPHA_GAME}
 RELATIONS = ('behavior_contains', 'behavior_within', 'behavior_fixed',
              'behavior_random', 'behavior_conditional', 'behavior_initial',
@@ -27,10 +28,10 @@ def catalog(revision=None):
     value=json.loads(CATALOG.read_text())
     if value['format']!='monster-behavior-rules-v1':
         raise ValueError('Unknown monster behavior catalog')
-    game = Path(__file__).resolve().parents[3] / 'Spire-teacher-frozen/sts2-cli/lib/sts2.dll'
-    if hashlib.sha256(game.read_bytes()).hexdigest() != value['game_sha256']:
-        raise ValueError('Monster behavior catalog does not match the installed game')
     if revision in ALPHA_GAMES:
+        if revision == ALPHA_GAME:
+            if hashlib.sha256(ALPHA_DLL.read_bytes()).hexdigest() != ALPHA_GAME:
+                raise ValueError('Monster behavior catalog does not match the installed alpha game')
         delta = json.loads((ALPHA_RULES if revision == ALPHA_GAME else V113_RULES).read_text())
         if delta["base"] != value["game_sha256"] or delta["game_sha256"] != revision:
             raise ValueError("Monster rule revision mismatch")

@@ -69,7 +69,7 @@ python -m pytest sts2-cli/tests -q
 
 主模型使用结构 7，默认宽 384、8 层、6 个注意力头、SwiGLU 中间宽度 1024。实体、敌人意图、路线摘要和合法动作从第 1 层共同参与注意力。结构 6 检查点按原配置加载。新建结构 7 策略后通过蒸馏或训练获得权重。[网络与检查点](docs/implementation/network.md)
 
-冻结备份已抽离至仓库外独立目录 `../Spire-teacher-frozen/`：包含五角色组合教师（`all-outside`、`all-fight`）与故障机器人教师（`defect-best`）、实际旧代码/资源、依赖清单、SHA256 及固定帧参考输出。读取方法见 [backup](docs/implementation/backup.md)。旧权重只由冻结服务读取。
+冻结教师包不再随默认路径捆绑（如仍需从外部冻结教师蒸馏，通过 `--teachers <教师包目录>` 显式指定）；读取协议见 [backup](docs/implementation/backup.md)。旧权重只由冻结服务读取。
 
 ## 扩展既有检查点的公开词表
 
@@ -83,7 +83,7 @@ python -m scripts.expand_checkpoint_vocabulary checkpoints/<源> checkpoints/<�
 
 ```bash
 python -m main --device cuda distill \
-  --teacher-transport parallel --ascension 10 --teachers ../Spire-teacher-frozen \
+  --teacher-transport parallel --ascension 10 --teachers <教师包目录> \
   --profile configs/rtxpro6000.json --output runs/<运行> \
   --checkpoints checkpoints/<运行> --seed-root <种子根> --rounds 20
 ```
@@ -203,7 +203,7 @@ python -m main --device cuda play-steam --checkpoint <检查点> --bridge-dir "$
 ## 固定帧性能检查
 
 ```bash
-python -m scripts.profile_pipeline --frames ../Spire-teacher-frozen/frames.json \
+python -m scripts.profile_pipeline --frames <帧JSON> \
   --device cuda --output .scratch/model-rebuild/profile-local.json
 ```
 

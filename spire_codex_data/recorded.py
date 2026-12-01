@@ -81,7 +81,7 @@ def expected_end(state):
 def renderings():
     """Every text a localization key stands for, in the languages installed with the engine."""
     texts = {}
-    for path in (Path(__file__).resolve().parents[2] / 'Spire-teacher-frozen/sts2-cli').glob('localization_*/*.json'):
+    for path in (Path(__file__).resolve().parents[1] / "build/alpha-game/res/localization").glob("*/*.json"):
         table = json.loads(path.read_text())
         if isinstance(table, dict):
             for key, text in table.items():

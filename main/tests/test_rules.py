@@ -387,13 +387,13 @@ def test_effect_roles_and_clause_scope():
 
 
 def test_damage_modifiers_and_symbolic_quantities():
-    (_, damage), = operation_rows("CARD.DAGGER_SPRAY", Damage=4)
+    (_, damage), = operation_rows("CARD.DAGGER_SPRAY", Damage=4, HitCount=2)
     assert damage["amount"].number[0] == 4 and damage["hits"].number[0] == 2
     assert damage["target_type"].symbol == "target_type=AllEnemies"
     (_, discard), (_, draw) = operation_rows("CARD.CALCULATED_GAMBLE")
     assert discard["quantity"].symbol == "quantity=hand"
     assert draw["quantity"].symbol == "quantity=previous_count" and "amount" not in draw
-    (hit, _), (modifier, change) = operation_rows("CARD.DISMANTLE", Damage=8)
+    (hit, _), (modifier, change) = operation_rows("CARD.DISMANTLE", Damage=8, HitCount=2)
     assert change["mode"].symbol == "mode=modify_hits" and change["hits"].number[0] == 2
     assert change["conditional"].symbol == "conditional=True"
     assert (hit, modifier, "effect_modifier") in rules.program({"content_id": "CARD.DISMANTLE"}).edges

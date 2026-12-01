@@ -25,12 +25,12 @@ ON_PLAY = re.compile(
 )
 
 
-def compile_catalog(source, cards):
+def compile_catalog(source, cards, *, lib_dir):
     review = json.loads(source)
     if review["schema"] != "autospire-reviewed-mechanism-tags-v1" or review["game_build"] != "24724944":
         raise ValueError("Unsupported mechanism review or game build")
     for name, expected in ASSEMBLIES.items():
-        if hashlib.sha256((ROOT.parent / "Spire-teacher-frozen/sts2-cli/lib" / name).read_bytes()).hexdigest() != expected:
+        if hashlib.sha256((Path(lib_dir) / name).read_bytes()).hexdigest() != expected:
             raise ValueError(f"Wrong game assembly for this review: {name}")
     labels = review["vocabulary"]["labels"]
     definitions = {x["code"]: x["definition"] for x in labels}
@@ -84,15 +84,16 @@ def compile_catalog(source, cards):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("review", type=Path)
+    parser.add_argument("--lib-dir", type=Path, required=True, help="Directory containing build 24724944 sts2.dll assemblies")
     parser.add_argument("--ilspycmd", default="ilspycmd", help="Path to ILSpy's command-line tool")
     parser.add_argument("--output", type=Path, default=ENCODING / "reviewed_mechanisms.json")
     args = parser.parse_args()
-    game = ROOT.parent / "Spire-teacher-frozen/sts2-cli/lib/sts2.dll"
+    game = args.lib_dir / "sts2.dll"
     with tempfile.TemporaryDirectory() as directory:
         subprocess.run([args.ilspycmd, "--disable-updatecheck", "-p", "--nested-directories", "-r",
                         str(game.parent), "-o", directory, str(game)], check=True)
         cards = Path(directory) / "MegaCrit/Sts2/Core/Models/Cards"
-        catalog = compile_catalog(args.review.read_bytes(), cards)
+        catalog = compile_catalog(args.review.read_bytes(), cards, lib_dir=args.lib_dir)
     # One reviewable row per content ID.
     rows = []
     for key, value in catalog.items():

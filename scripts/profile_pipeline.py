@@ -115,7 +115,7 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--frames", default="../Spire-teacher-frozen/frames.json"
+        "--frames", required=True, help="Path to reference decision frames JSON"
     )
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--repeat", type=int, default=7)

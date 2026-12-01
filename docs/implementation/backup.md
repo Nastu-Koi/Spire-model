@@ -1,6 +1,6 @@
 # 冻结策略备份
 
-冻结教师包已抽离至仓库外独立目录 `../Spire-teacher-frozen/`，包含实际旧版源码 `source/`、独立推理服务 `serve.py`、三份教师权重（`all-outside`、`all-fight`、`defect-best`）、参考帧及 SHA256 清单 `backup.json`。`host-runtime.json` 补充 .NET 运行时/SDK、GPU 与驱动信息。
+冻结教师包曾位于仓库外独立目录（已退役删除，主线编码与引擎不再依赖它）；如从外部归档恢复旧教师做蒸馏，通过 `--teachers <教师包目录>` 显式指定，包内约定包含实际旧版源码 `source/`、独立推理服务 `serve.py`、三份教师权重（`all-outside`、`all-fight`、`defect-best`）、参考帧及 SHA256 清单 `backup.json`。`host-runtime.json` 补充 .NET 运行时/SDK、GPU 与驱动信息。
 
 | 模型名 | 来源 |
 |---|---|

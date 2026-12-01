@@ -36,7 +36,7 @@ class CliEngine:
 
     def __init__(self, command=None, *, root=None, timeout=30.0, act_selection="game"):
         self.root = Path(
-            root or Path(__file__).resolve().parents[3] / "Spire-teacher-frozen/sts2-cli"
+            root or Path(__file__).resolve().parents[2]
         ).resolve()
         if timeout <= 0:
             raise ValueError("timeout must be positive")

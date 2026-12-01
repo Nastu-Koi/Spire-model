@@ -100,7 +100,7 @@ def parser():
     )
     x.add_argument("--output", required=True)
     x.add_argument("--checkpoints", required=True)
-    x.add_argument("--teachers", default="../Spire-teacher-frozen")
+    x.add_argument("--teachers", required=True, help="Directory of frozen teachers")
     x.add_argument(
         "--teacher-transport", choices=("legacy", "clean", "wire", "parallel"), default="legacy",
         help="Frozen adapter (parallel uses CPU rollout and encoding workers with GPU scoring)",

@@ -18,7 +18,7 @@ from main.encoding.fields import fields_of
 from main.encoding.programs import Effect
 
 ROOT = Path(__file__).resolve().parents[2]
-LOCALIZATION = ROOT.parent / "Spire-teacher-frozen" / "sts2-cli" / "localization_eng"
+LOCALIZATION = ROOT / "build" / "alpha-game" / "res" / "localization" / "eng"
 # Longest descriptions are far shorter; the limit only bounds a malformed entry.
 TOKEN_LIMIT = 128
 
