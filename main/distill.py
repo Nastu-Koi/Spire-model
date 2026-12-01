@@ -3,6 +3,7 @@
 import gzip
 import json
 import math
+import shutil
 from pathlib import Path
 from dataclasses import replace
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -33,6 +34,32 @@ from main.play.sampling import _handed
 from main.env.engine import AlphaEngine
 
 WAVE = "run"
+
+
+def prune_distill_round(output, completed_round, *, keep=1):
+    """Remove raw rollout/value shards from earlier completed distillation rounds,
+    keeping summary.json and sampling-identity.json."""
+    cutoff = completed_round - keep
+    if cutoff < 1:
+        return []
+    removed = []
+    for rdir in sorted(Path(output).glob("round-*")):
+        if not rdir.is_dir():
+            continue
+        try:
+            round_num = int(rdir.name.split("-", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if round_num > cutoff:
+            continue
+        for child in list(rdir.iterdir()):
+            if child.name not in ("summary.json", "sampling-identity.json", "report.json"):
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+                removed.append(child)
+    return removed
 
 
 def terms(logits, prepared):
@@ -898,6 +925,7 @@ def run(args):
         with (output / "rounds.jsonl").open("a") as f:
             f.write(json.dumps(row, allow_nan=False) + "\n")
         print(json.dumps(row, allow_nan=False), flush=True)
+        prune_distill_round(output, number)
         excluded |= set(train.seeds) | {
             s for rows in held_value_seeds.values() for s in rows
         }

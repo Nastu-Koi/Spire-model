@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import json
+import shutil
 import time
 import uuid
 from contextlib import ExitStack
@@ -112,6 +113,37 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
             except BlockingIOError:
                 raise ValueError(f"Another trainer is writing to {directory}") from None
         return _run(output, settings, device, checkpoints, iterations, denoise)
+
+
+KEEP_RAW_ROUNDS = 3
+
+
+def prune_round_artifacts(output, completed_round, *, keep=KEEP_RAW_ROUNDS):
+    """Remove raw trajectory/practice/fight shards older than the retained practice window,
+    keeping report.json and practice-starts.json for every round."""
+    cutoff = completed_round - keep
+    if cutoff < 1:
+        return []
+    removed = []
+    for rdir in sorted(Path(output).glob("round-*")):
+        if not rdir.is_dir():
+            continue
+        try:
+            round_num = int(rdir.name.split("-", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if round_num > cutoff:
+            continue
+        for child in list(rdir.iterdir()):
+            if (child.name.startswith("runs-")
+                    or child.name in ("practice", "fights", "accepted")
+                    or child.name.endswith(".jsonl.gz")):
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+                removed.append(child)
+    return removed
 
 
 def _config_digest(content):
@@ -332,6 +364,7 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
             if number == 10:
                 archive_checkpoint(current, final_checkpoint)
             write_run(directory/"report.json", report)
+            prune_round_artifacts(output, number)
             if iterations is not None:
                 history["iterations"][str(number)] = report
     if iterations is not None and iterations >= 10:
