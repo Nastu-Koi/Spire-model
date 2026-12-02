@@ -115,3 +115,40 @@ def test_legacy_resume_requires_matching_contract(experiment):
     experiment.run()
     assert "config_sha256" in json.loads(experiment.identity.read_text())["settings"]
     experiment.run()  # Upgraded identity with the still-legacy current.
+
+
+def test_sampling_summary_persists_full_run_win_rates(tmp_path):
+    import gzip
+    from main.data.index import HEADER, INDEX
+
+    def write_index(directory, rows):
+        directory.mkdir(parents=True, exist_ok=True)
+        with gzip.open(directory / INDEX, "wt", encoding="utf-8") as f:
+            f.write(json.dumps(HEADER) + "\n")
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+
+    write_index(tmp_path / "runs-000", [
+        {"character": "Ironclad", "victory": True, "outcome": "win"},
+        {"character": "Ironclad", "victory": False, "outcome": "loss"},
+        {"character": "Silent", "victory": False, "outcome": "loss"},
+    ])
+    write_index(tmp_path / "runs-001", [
+        {"character": "Silent", "victory": True, "outcome": "win"},
+    ])
+    write_index(tmp_path / "practice", [
+        {"character": "Ironclad", "victory": True, "outcome": "practice_win"},
+    ])
+
+    summary = ppo._sampling_summary({
+        "runs-000": tmp_path / "runs-000",
+        "runs-001": tmp_path / "runs-001",
+        "practice": tmp_path / "practice",
+    })
+    assert summary["sampling_runs"] == 4
+    assert summary["sampling_wins"] == 2
+    assert summary["sampling_win_rate"] == pytest.approx(0.5)
+    assert summary["sampling_by_character"] == {
+        "Ironclad": {"wins": 1, "runs": 2, "win_rate": 0.5},
+        "Silent": {"wins": 1, "runs": 2, "win_rate": 0.5},
+    }

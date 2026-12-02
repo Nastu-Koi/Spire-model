@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from itertools import count
 from pathlib import Path
 
-from main.data.index import read_index
+from main.data.index import INDEX, read_index
 from main.data.shards import RunShards
 from main.env.protocol import ALPHA_GAME, CHARACTERS
 from main.env.engine import AlphaEngine
@@ -148,6 +148,32 @@ def prune_round_artifacts(output, completed_round, *, keep=KEEP_RAW_ROUNDS):
 
 def _config_digest(content):
     return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _sampling_summary(waves):
+    runs = 0
+    wins = 0
+    by_character = {}
+    for name, directory in waves.items():
+        if name == "practice" or not (Path(directory) / INDEX).is_file():
+            continue
+        for row in read_index(directory):
+            character = row.get("character") or "unknown"
+            won = bool(row.get("victory")) or row.get("outcome") == "win"
+            runs += 1
+            wins += int(won)
+            entry = by_character.setdefault(character, [0, 0])
+            entry[0] += int(won)
+            entry[1] += 1
+    return dict(
+        sampling_runs=runs,
+        sampling_wins=wins,
+        sampling_win_rate=(wins / runs) if runs else None,
+        sampling_by_character={
+            character: dict(wins=w, runs=n, win_rate=w / n)
+            for character, (w, n) in sorted(by_character.items())
+        },
+    )
 
 
 def _run(output, settings, device, checkpoints, iterations, denoise):
@@ -357,7 +383,8 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
                           gae_seconds=priced - collected, ppo_epoch_seconds=epoch_seconds,
                           training_decisions_per_second=sum(m["samples"] for m in updates) / (finished-collected),
                           practice_p=[row["p_win"] for row in choices],
-                          practice_wins=sum(row.get("outcome") == "practice_win" for row in practiced))
+                          practice_wins=sum(row.get("outcome") == "practice_win" for row in practiced),
+                          **_sampling_summary(waves))
             extra = dict(run_identity_sha256=run_identity_sha256, ppo_round=number,
                          ppo_report=report, training_seeds=sorted(seeds_used))
             learner.save(current, extra=extra)
