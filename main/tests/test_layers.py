@@ -61,7 +61,7 @@ def test_only_the_top_reaches_outside_main():
         if unit(module) == "top":
             continue
         wrong += [f"{module} -> {target}" for target in imports(path)
-                  if target.split(".")[0] in ("spire_codex_data", "combat_solver_cli")]
+                  if target.split(".")[0] == "spire_codex_data"]
     assert not wrong, "\n".join(sorted(wrong))
 
 

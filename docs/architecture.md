@@ -74,4 +74,4 @@ A10 运行固定到 v0.114.0。蒸馏与 PPO 的恢复标记包含游戏程序�
 
 愚者的人类战斗监督可从 Spire Codex 回放与同局结算摘要离线生成。示范工具按原生引擎的决策边界执行玩家动作，整场通过步骤核对和独立进程复验后，按来源玩家划分导出公开观察与合法候选标签。用于核对的随机流、抽牌次序和结算摘要留在离线流程中。见[示范生成](implementation/demos.md#愚者精英和-boss-的人类回放)。
 
-模块依赖保持 env ← encoding ← data/network ← play ← learn ← 顶层；main不依赖示范工具或求解器。原生游戏引擎、Steam桥接和求解器只按公开接口需要适配。
+模块依赖保持 env ← encoding ← data/network ← play ← learn ← 顶层；main不依赖示范工具。原生游戏引擎与Steam桥接只按公开接口需要适配；战斗求解器与 MCTS 方向已解耦至独立 Rust 模拟器 `../Spire-simulator/`。

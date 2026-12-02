@@ -25,8 +25,7 @@ A10 使用一个共享主干和战斗、局外两组动作头与价值头。蒸�
 | `main/play/` | 对局循环、多进程采样、整局轮、战斗组、战斗评估集、评估报告（[play](docs/implementation/play.md)） |
 | `main/learn/`、`main/iterate.py`、`main/distill.py` | 数据供给、训练器、价值头与 GAE、裁剪目标、战斗代价与战斗组优势、训练驱动、蒸馏（[learn](docs/implementation/learn.md)） |
 | `main/steam/` | 实机接管（[steam](docs/implementation/steam.md)） |
-| `spire_codex_data/` | 公开对局下载、来源审计、摘要锚点、入场存档的战斗求解、愚者人类回放对齐；独立工具，训练不读它的产出（[demos](docs/implementation/demos.md)） |
-| `combat_solver_cli/` | CombatSolver worker 与客户端（[solver](docs/implementation/solver.md)） |
+| `spire_codex_data/` | 公开对局下载、来源审计与愚者人类回放对齐；独立工具，训练不读它的产出（[demos](docs/implementation/demos.md)） |
 | `public_history/` | 无头与 Steam 共用的公开历史状态机（[env](docs/implementation/env.md#公开历史c)） |
 | `steam_takeover/` | Steam Mod：实机接管的控制桥接（[steam](docs/implementation/steam.md)） |
 | `alpha_host/` | AlphaDefect v0.114.0 原生无头引擎适配宿主（由 `scripts/build_alpha_host.py` 构建） |
@@ -53,16 +52,16 @@ export GAME_DIR="$HOME/.local/share/Steam/steamapps/common/Slay the Spire 2"
 python scripts/build_alpha_host.py --game-dir "$GAME_DIR"
 ```
 
-求解器依赖按 [solver](docs/implementation/solver.md#配置) 配置；Steam Mod 按 [steam](docs/implementation/steam.md) 从游戏原始程序集单独构建。
+Steam Mod 按 [steam](docs/implementation/steam.md) 从游戏原始程序集单独构建。原 `combat_solver_cli/` 已退役删除，后续树搜索与 MCTS 求解方向归口至独立 Rust 模拟器 `../Spire-simulator/src/search.rs`。
 
 ## 测试
 
 ```bash
 python -m pytest -q -m 'not engine and not cuda'
-COMBAT_SOLVER_CONFIG=combat_solver_cli/lib/config.json python -m pytest -q -m engine
+python -m pytest -q -m engine
 ```
 
-`-m engine` 需要已配置的原生依赖；`test_native_potion_costs.py` 需要支持药水价格的求解器构建（见 [solver](docs/implementation/solver.md#已知的坑)）。测试通过不代表训练效果已验证。
+`-m engine` 需要已配置的原生依赖。测试通过不代表训练效果已验证。
 
 ## 备份与模型
 
@@ -177,9 +176,9 @@ python -m spire_codex_data.entry_battles run --selection data/<名字>/fights.js
 - 集的种子不能拿去采样：`iterate --exclude-seeds` 要连同默认列表一起列上它的 `seeds.json`。`fight-eval` 会核对集的种子不在检查点的训练种子里。
 - 格式与口径见 [play](docs/implementation/play.md#评估)。
 
-## 示范生成与求解器
+## 示范生成与搜索解耦
 
-`spire_codex_data`（下载公开对局、摘要锚点、入场存档的战斗）与 `combat_solver_cli` 是独立工具，命令见 [demos](docs/implementation/demos.md) 与 [solver](docs/implementation/solver.md)；训练不读它们的产出。
+`spire_codex_data`（下载公开对局与愚者人类回放对齐）是独立工具，命令见 [demos](docs/implementation/demos.md)；训练不读它的产出。旧 C# `combat_solver_cli/` 已从本仓库删除，后续战斗求解与 MCTS 方向归口至独立 Rust 模拟器 `../Spire-simulator/docs/search-and-mcts.md`。
 
 愚者精英和 Boss 的人类回放可在 v0.114.0 Alpha 宿主里逐步重放。以下命令复用已审计的回放清单和玩家划分，输出按训练、验证分开的完整战斗决策。输入规格及隔离原因见 [人类战斗回放](docs/implementation/demos.md#愚者精英和-boss-的人类回放)。
 

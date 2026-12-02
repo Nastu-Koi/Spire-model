@@ -35,7 +35,7 @@ from pathlib import Path
 import shutil
 import time
 
-from combat_solver_cli.client import DEFAULT_CONFIG
+DEFAULT_CONFIG = None
 from main.env.control import controller_for
 from main.env.saves import resume_fields
 from . import anchor

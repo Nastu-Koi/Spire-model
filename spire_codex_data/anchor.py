@@ -23,9 +23,18 @@ from pathlib import Path
 import random
 import time
 
-from combat_solver_cli.client import DEFAULT_CONFIG, SolverEngine
-from combat_solver_cli.search_support import player, preference, resolve, state_key
-from combat_solver_cli.trajectory import native_replay_error
+DEFAULT_CONFIG = None
+
+
+def _retired_solver(*_args, **_kwargs):
+    raise RuntimeError(
+        "combat_solver_cli has been retired from Spire-model; "
+        "search and MCTS solver work lives in ../Spire-simulator/src/search.rs"
+    )
+
+
+SolverEngine = _retired_solver
+player = preference = resolve = state_key = native_replay_error = _retired_solver
 from main.env.control import controller_for
 from main.env.protocol import CHARACTERS, action_semantics, execution_command, validate_frame
 from . import recorded, rewards, shop_sequence
