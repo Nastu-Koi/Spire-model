@@ -179,6 +179,8 @@ class SharedEncoder(nn.Module):
         self._compile_enabled = False
         self._compiled_fields = None
         self._compiled_local_stack = None
+        self._compiled_infer_fields = None
+        self._compiled_infer_local_stack = None
 
     def _local_stack(self, x, valid, bias):
         for block in self.local_blocks:
@@ -186,10 +188,15 @@ class SharedEncoder(nn.Module):
         return x
 
     def _call_fields(self, packed):
-        if self._compile_enabled and self.training and torch.is_grad_enabled() and packed.ids.is_cuda:
-            if self._compiled_fields is None:
-                self._compiled_fields = torch.compile(self.fields, dynamic=True)
-            return self._compiled_fields(packed)
+        if self._compile_enabled and packed.ids.is_cuda:
+            if self.training and torch.is_grad_enabled():
+                if self._compiled_fields is None:
+                    self._compiled_fields = torch.compile(self.fields, dynamic=True)
+                return self._compiled_fields(packed)
+            if not torch.is_grad_enabled():
+                if self._compiled_infer_fields is None:
+                    self._compiled_infer_fields = torch.compile(self.fields, dynamic=True)
+                return self._compiled_infer_fields(packed)
         return self.fields(packed)
 
     def fields(self, packed):
@@ -241,10 +248,17 @@ class SharedEncoder(nn.Module):
         if self.single_stack and length == 1:
             return x, valid
         bias = relation_bias(self.program_relation, group.edges, valid)
-        if self._compile_enabled and self.training and torch.is_grad_enabled() and x.is_cuda:
-            if self._compiled_local_stack is None:
-                self._compiled_local_stack = torch.compile(self._local_stack, dynamic=True)
-            x = self._compiled_local_stack(x, valid, bias)
+        if self._compile_enabled and x.is_cuda:
+            if self.training and torch.is_grad_enabled():
+                if self._compiled_local_stack is None:
+                    self._compiled_local_stack = torch.compile(self._local_stack, dynamic=True)
+                x = self._compiled_local_stack(x, valid, bias)
+            elif not torch.is_grad_enabled():
+                if self._compiled_infer_local_stack is None:
+                    self._compiled_infer_local_stack = torch.compile(self._local_stack, dynamic=True)
+                x = self._compiled_infer_local_stack(x, valid, bias)
+            else:
+                x = self._local_stack(x, valid, bias)
         else:
             x = self._local_stack(x, valid, bias)
         return x, valid
@@ -587,6 +601,7 @@ class PolicyNetwork(nn.Module):
         self._graphs = None
         self._compile_enabled = False
         self._compiled_global_layers = None
+        self._compiled_infer_global_layers = None
 
     def enable_phase_heads(self):
         """Hot-clone separate outside query/key heads from the shared action head with 0 drift."""
@@ -623,9 +638,12 @@ class PolicyNetwork(nn.Module):
         # A captured graph retains pointers to parameters on its original device.
         self._graphs = None
         self._compiled_global_layers = None
+        self._compiled_infer_global_layers = None
         if hasattr(self, "encoder"):
             self.encoder._compiled_fields = None
             self.encoder._compiled_local_stack = None
+            self.encoder._compiled_infer_fields = None
+            self.encoder._compiled_infer_local_stack = None
         return super()._apply(fn, recurse=recurse)
 
     def enable_compile(self, enabled=True):
@@ -634,8 +652,11 @@ class PolicyNetwork(nn.Module):
         self.encoder._compile_enabled = bool(enabled)
         if not enabled:
             self._compiled_global_layers = None
+            self._compiled_infer_global_layers = None
             self.encoder._compiled_fields = None
             self.encoder._compiled_local_stack = None
+            self.encoder._compiled_infer_fields = None
+            self.encoder._compiled_infer_local_stack = None
         return self
 
     def graphed(self, enabled=True):
@@ -727,6 +748,10 @@ class PolicyNetwork(nn.Module):
                 if self._compiled_global_layers is None:
                     self._compiled_global_layers = torch.compile(self._global_layers, dynamic=True)
                 out = self._compiled_global_layers(h, valid, biases)
+            elif self._compile_enabled and not torch.is_grad_enabled() and h.is_cuda:
+                if self._compiled_infer_global_layers is None:
+                    self._compiled_infer_global_layers = torch.compile(self._global_layers, dynamic=True)
+                out = self._compiled_infer_global_layers(h, valid, biases)
             else:
                 out = self._global_layers(h, valid, biases)
             if self.readout_norms is not None:

@@ -64,6 +64,9 @@ SILENCE_SECONDS = 60
 # While a pass runs on the GPU, how often the collecting process looks for decisions to
 # prepare the next one from, and whether the pass is done.
 POLL_SECONDS = 0.001
+# Short batch-coalescing window so compiled GPU passes reach ~28-32 decisions without stalling tail runs.
+INFER_WAIT_SECONDS = 0.002
+INFER_TARGET_BATCH = 32
 # What a round's decisions are counted under (`Samplers.channels`): the policy's network,
 # which takes every decision, inside fights and outside them.
 POLICY = "policy"
@@ -566,31 +569,57 @@ class Samplers:
                     raise RuntimeError(f"Sampling process {dead[0]} exited without finishing")
                 continue
             asked = []
-            for connection in ready:
-                index = next(i for i, c in active.items() if c is connection)
-                try:
-                    # A process has one batch of decisions out at a time; the runs its
-                    # engines finished meanwhile are read with it.
-                    while index in active and connection.poll():
-                        kind, value = connection.recv()
-                        if kind == "decisions":
-                            asked.append((connection, value))
-                        elif kind == "run":
-                            job, run = value
-                            completed += 1
-                            if on_run:
-                                on_run(job, run)
-                            # The shard line and the fights' saves went to `on_run`'s
-                            # writer; a round of thousands of segments is not held here whole.
-                            summaries[job] = {key: v for key, v in run.items() if key not in ("member", "fight_records")}
-                        elif kind == "error":
-                            raise RuntimeError("Sampling process failed:\n" + value)
-                        else:
-                            # Done with the round, with where its time went.
-                            timing.sampled(value)
-                            del active[index]
-                except EOFError:
-                    raise RuntimeError(f"Sampling process {index} exited without finishing") from None
+            seen_connections = set()
+
+            def _drain(conns):
+                nonlocal completed
+                for connection in conns:
+                    if connection in seen_connections:
+                        continue
+                    index = next((i for i, c in active.items() if c is connection), None)
+                    if index is None:
+                        continue
+                    try:
+                        # A process has one batch of decisions out at a time; the runs its
+                        # engines finished meanwhile are read with it.
+                        while index in active and connection.poll():
+                            kind, value = connection.recv()
+                            if kind == "decisions":
+                                asked.append((connection, value))
+                                seen_connections.add(connection)
+                            elif kind == "run":
+                                job, run = value
+                                completed += 1
+                                if on_run:
+                                    on_run(job, run)
+                                # The shard line and the fights' saves went to `on_run`'s
+                                # writer; a round of thousands of segments is not held here whole.
+                                summaries[job] = {key: v for key, v in run.items() if key not in ("member", "fight_records")}
+                            elif kind == "error":
+                                raise RuntimeError("Sampling process failed:\n" + value)
+                            else:
+                                # Done with the round, with where its time went.
+                                timing.sampled(value)
+                                del active[index]
+                    except EOFError:
+                        raise RuntimeError(f"Sampling process {index} exited without finishing") from None
+
+            _drain(ready)
+            if asked and self.model.device.type == "cuda":
+                target = min(INFER_TARGET_BATCH, len(active))
+                deadline = time.monotonic() + INFER_WAIT_SECONDS
+                while sum(len(entries) for _, entries in asked) < target:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    others = [c for c in active.values() if c not in seen_connections]
+                    if not others:
+                        break
+                    settle()
+                    more = wait(others, timeout=remaining)
+                    if not more:
+                        break
+                    _drain(more)
             if asked:
                 pending.extend(self._answer(runner, asked, sample))
             # Every pass but the one just launched is answered: by now the GPU has it done,
@@ -656,7 +685,7 @@ class Samplers:
             # `_finish` accounts its own time.
             self._settle()
             unpacked = time.monotonic()
-        with torch.no_grad(), precision_context(network, runner.precision):
+        with torch.inference_mode(), precision_context(network, runner.precision):
             temps = [entry[2] for entry in tagged]
             temperatures = 1.0 if all(t == 1.0 for t in temps) else on_device(torch.tensor(temps, dtype=torch.float32), network.device)
             requested = [row for row, entry in enumerate(tagged) if entry[3]]

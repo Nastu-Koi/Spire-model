@@ -90,3 +90,19 @@ def test_rtxpro6000_a9_v4_profile_and_critic_backbone_grad_scale():
         TrainConfig(critic_backbone_grad_scale=-0.1)
     with pytest.raises(ValueError):
         TrainConfig(critic_backbone_grad_scale=1.5)
+
+
+def test_rtxpro6000_a9_v5_profile_loads():
+    cfg = TrainConfig.from_profile("configs/rtxpro6000-a9-v5.json")
+    assert cfg.ascension == 9
+    assert cfg.combat_temperature == pytest.approx(1.0)
+    assert cfg.other_temperature == pytest.approx(1.0)
+    assert cfg.combat_entropy == pytest.approx(0.01)
+    assert cfg.outside_entropy == pytest.approx(0.05)
+    assert cfg.outside_pg_scale == pytest.approx(1.0)
+    assert cfg.ema_decay == pytest.approx(0.999)
+    assert cfg.muon_lr == pytest.approx(7.5e-5)
+    assert cfg.head_lr == pytest.approx(3.75e-5)
+    assert cfg.backbone_lr == pytest.approx(3.75e-5)
+    assert cfg.ppo_step_size == 16384
+    assert cfg.critic_backbone_grad_scale == pytest.approx(0.0)
