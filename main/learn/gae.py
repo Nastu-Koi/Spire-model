@@ -313,10 +313,10 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
     table = advantage.read(paths)
     targets = {key: value for path in paths for key, value in advantage.read_targets(path).items()}
     aux_targets = {key: value for path in paths for key, value in advantage.read_aux(path).items()}
-    size = cfg.ppo_batch_size
-    step_size = min(cfg.ppo_step_size, size)
+    step_size = min(cfg.ppo_step_size, cfg.ppo_batch_size)
+    size = len(table)
     if (
-        len(table) != size
+        size < cfg.ppo_batch_size
         or targets.keys() != table.keys()
         or size % step_size
         or step_size % cfg.logical_batch_size

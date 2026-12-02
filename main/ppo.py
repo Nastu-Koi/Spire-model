@@ -367,7 +367,10 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
                 waves["practice"] = directory/"practice"
             pool.clear_tables()
             collected = time.monotonic()
-            gae.price(waves, size=cfg.ppo_batch_size, seed=f"{settings.seed_root}:{number}:ppo",
+            counts = {k: RunShards(v).macros for k, v in waves.items()}
+            step_size = min(cfg.ppo_step_size, cfg.ppo_batch_size)
+            train_size = max(cfg.ppo_batch_size, (sum(counts.values()) // step_size) * step_size)
+            gae.price(waves, size=train_size, seed=f"{settings.seed_root}:{number}:ppo",
                       model=learner.model, vocabulary=learner.vocabulary, engine_root=settings.engine_root)
             priced = time.monotonic()
             updates = gae.fit_epochs(learner, waves, epochs=cfg.ppo_epochs, clip=settings.clip,
@@ -375,7 +378,6 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
                                      target_kl=cfg.target_kl)
             epoch_seconds = [m["duration_seconds"] for m in updates]
             finished = time.monotonic()
-            counts = {k: RunShards(v).macros for k,v in waves.items()}
             practiced = read_index(waves["practice"]) if "practice" in waves else []
             report = dict(complete=True, iteration=number, decisions=counts, updates=updates,
                           sampling_decisions_per_second=sum(w["new_decisions"] for w in wave_timings.values()) / (collected - t0),

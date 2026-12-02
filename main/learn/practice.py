@@ -35,7 +35,10 @@ def planned_starts(output, number, model, vocabulary, count, seed):
     chosen = choose_starts(values, count, seed, previous=previous, dense_mode=dense_mode)
     keys = ("path", "seed", "character", "run_id", "fight", "act", "kind", "encounter", "second_boss",
             "p_win", "public_value", "fresh_seed")
-    starts = [{key: row[key] for key in keys} for row in chosen]
+    starts = [
+        {key: row[key] for key in keys} | ({"aux_p_win": row["aux_p_win"]} if "aux_p_win" in row else {})
+        for row in chosen
+    ]
     write_run(plan, dict(round=number, seed=seed, requested=count, eligible=len(values), starts=starts))
     return starts
 
@@ -85,9 +88,13 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode
             second[row["encounter"]].append(row)
     if not ordinary:
         ordinary = choices
-    if dense_mode and all("aux_p_win" in r for r in ordinary):
-        weights = [(r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2 for r in ordinary]
-        floor_share = 0.2
+    if all("aux_p_win" in r for r in ordinary):
+        kind_boost = {} if dense_mode else {"boss": 2.0, "elite": 1.5}
+        weights = [
+            ((r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2) * kind_boost.get(r.get("kind"), 1.0)
+            for r in ordinary
+        ]
+        floor_share = 0.2 if dense_mode else 0.05
     else:
         kind_boost = {"boss": 4.0, "elite": 2.0}
         weights = [
@@ -162,7 +169,7 @@ def entry_values(model, vocabulary, rows, *, precision=None):
     workers = min(ENTRY_LOAD_WORKERS, os.cpu_count() or 1, len(chunks))
     model.eval()
     offset = 0
-    want_aux = bool(getattr(model.config, "asymmetric_value", False) and getattr(model.config, "dense_progress_rewards", False))
+    want_aux = bool(getattr(model.config, "asymmetric_value", False))
     with ExitStack() as loading, torch.inference_mode():
         if workers > 1 and len(paths) > 32:
             pool = loading.enter_context(process_pool(workers))
