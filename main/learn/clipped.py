@@ -129,7 +129,9 @@ class Clipped:
                     raise ValueError("Two-chain PPO uses the recorded sampling ratio and phase entropy")
                 want_aux = model.config.asymmetric_value and any(item.aux_target is not None for item in micro)
                 replayed = model.replay(
-                    prepared, with_accuracy=True, temperatures=temperatures, with_values=True, with_aux=want_aux)
+                    prepared, with_accuracy=True, temperatures=temperatures, with_values=True, with_aux=want_aux,
+                    critic_backbone_grad_scale=learner.config.critic_backbone_grad_scale,
+                )
                 if want_aux:
                     log_prob, entropy, accuracy, values, aux_pred = replayed
                 else:

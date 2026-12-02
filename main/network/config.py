@@ -220,6 +220,7 @@ class TrainConfig:
     combat_entropy: float = 0.01
     outside_entropy: float = 0.05
     outside_pg_scale: float = 1.0
+    critic_backbone_grad_scale: float = 1.0
     ppo_batch_size: int = 32768
     ppo_step_size: int = 4096
     ppo_epochs: int = 2
@@ -312,6 +313,12 @@ class TrainConfig:
             raise ValueError("Phase entropy coefficients must be finite and nonnegative")
         if type(self.outside_pg_scale) not in (int, float) or not math.isfinite(self.outside_pg_scale) or self.outside_pg_scale <= 0:
             raise ValueError("outside_pg_scale must be finite and positive")
+        if (
+            type(self.critic_backbone_grad_scale) not in (int, float)
+            or not math.isfinite(self.critic_backbone_grad_scale)
+            or not 0.0 <= self.critic_backbone_grad_scale <= 1.0
+        ):
+            raise ValueError("critic_backbone_grad_scale must lie in [0, 1]")
         if self.optimizer not in {"muon_adamw", "adamw"}:
             raise ValueError("Use muon_adamw or adamw")
         if (

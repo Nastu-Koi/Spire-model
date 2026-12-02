@@ -58,35 +58,35 @@ def test_practice_choose_starts_prioritizes_boss_and_elite_over_normal_at_equal_
     assert counts["boss"] > counts["elite"] > counts["normal"]
 
 
-def test_phase2_practice_uses_aux_p_win_and_kind_boost():
+def test_phase2_practice_stratified_calibration_focuses_on_hard_bosses():
+    # 200 easy normals (1% death) + 40 A3 bosses (50% death) sharing identical public_value.
+    # Old pooled calibration would drag boss p_win up to ~0.90; stratified calibration keeps boss p_win ~0.50.
     rows = [
-        dict(run_id=f"easy-{i}", fight=i, character="Defect", seed=f"e-{i}", act=1, kind="normal",
-             second_boss=False, encounter="easy", died=False, public_value=0.2, aux_p_win=0.98, path=f"pe-{i}")
+        dict(run_id=f"norm-{i}", fight=i, character="Defect", seed=f"n-{i}", act=1, kind="normal",
+             second_boss=False, encounter="easy", died=(i == 0), public_value=0.2, path=f"pn-{i}")
+        for i in range(200)
+    ] + [
+        dict(run_id=f"boss-{i}", fight=i, character="Defect", seed=f"b-{i}", act=3, kind="boss",
+             second_boss=False, encounter="boss", died=(i % 2 == 0), public_value=0.2, path=f"pb-{i}")
         for i in range(40)
-    ] + [
-        dict(run_id=f"hard-boss-{i}", fight=i, character="Defect", seed=f"hb-{i}", act=3, kind="boss",
-             second_boss=False, encounter="boss", died=False, public_value=0.2, aux_p_win=0.50, path=f"pb-{i}")
-        for i in range(10)
-    ] + [
-        dict(run_id=f"hard-elite-{i}", fight=i, character="Defect", seed=f"he-{i}", act=2, kind="elite",
-             second_boss=False, encounter="elite", died=False, public_value=0.2, aux_p_win=0.50, path=f"pl-{i}")
-        for i in range(10)
     ]
-    chosen = choose_starts(rows, 300, "phase2-aux-test", dense_mode=False)
+    chosen = choose_starts(rows, 200, "phase2-stratified-test", dense_mode=False)
     boss_hits = sum(r["kind"] == "boss" for r in chosen)
-    elite_hits = sum(r["kind"] == "elite" for r in chosen)
-    easy_hits = sum(r["kind"] == "normal" for r in chosen)
-    assert boss_hits > elite_hits > easy_hits
-    assert boss_hits + elite_hits > 250
+    assert boss_hits > 170
+    boss_ps = [r["p_win"] for r in chosen if r["kind"] == "boss"]
+    assert 0.40 <= sum(boss_ps) / len(boss_ps) <= 0.60
 
 
-def test_rtxpro6000_a9_v3_profile_loads():
-    cfg = TrainConfig.from_profile("configs/rtxpro6000-a9-v3.json")
+def test_rtxpro6000_a9_v4_profile_and_critic_backbone_grad_scale():
+    cfg = TrainConfig.from_profile("configs/rtxpro6000-a9-v4.json")
     assert cfg.ascension == 9
     assert cfg.ppo_batch_size == 65536
     assert cfg.ppo_step_size == 8192
     assert cfg.critic_lr == pytest.approx(5e-5)
     assert cfg.max_grad_norm == pytest.approx(2.5)
     assert cfg.outside_pg_scale == pytest.approx(2.0)
-    assert cfg.other_temperature == pytest.approx(0.75)
-    assert cfg.outside_entropy == pytest.approx(0.001)
+    assert cfg.critic_backbone_grad_scale == pytest.approx(0.0)
+    with pytest.raises(ValueError):
+        TrainConfig(critic_backbone_grad_scale=-0.1)
+    with pytest.raises(ValueError):
+        TrainConfig(critic_backbone_grad_scale=1.5)

@@ -43,8 +43,7 @@ def planned_starts(output, number, model, vocabulary, count, seed):
     return starts
 
 
-def calibrate(rows):
-    """Monotone empirical win rate by public entry value, with a Beta(1,1) prior per bin."""
+def _calibrate_group(rows):
     ordered = sorted(rows, key=lambda r: r["public_value"])
     bins = []
     size = max(12, math.ceil(len(ordered) / 16))
@@ -64,6 +63,29 @@ def calibrate(rows):
     for group, wins, total in bins:
         for row in group:
             row["p_win"] = wins / total
+
+
+def calibrate(rows):
+    """Monotone empirical win rate by public entry value, stratified by (act, kind) with kind fallback."""
+    if not rows:
+        return
+    by_act_kind = defaultdict(list)
+    for row in rows:
+        by_act_kind[(row.get("act"), row.get("kind"))].append(row)
+    small_by_kind = defaultdict(list)
+    for (_, kind), group in by_act_kind.items():
+        if len(group) >= 12:
+            _calibrate_group(group)
+        else:
+            small_by_kind[kind].extend(group)
+    leftover = []
+    for group in small_by_kind.values():
+        if len(group) >= 12:
+            _calibrate_group(group)
+        else:
+            leftover.extend(group)
+    if leftover:
+        _calibrate_group(leftover)
 
 
 def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode=False):
@@ -88,15 +110,11 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode
             second[row["encounter"]].append(row)
     if not ordinary:
         ordinary = choices
-    if all("aux_p_win" in r for r in ordinary):
-        kind_boost = {} if dense_mode else {"boss": 2.0, "elite": 1.5}
-        weights = [
-            ((r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2) * kind_boost.get(r.get("kind"), 1.0)
-            for r in ordinary
-        ]
-        floor_share = 0.2 if dense_mode else 0.05
+    if dense_mode and all("aux_p_win" in r for r in ordinary):
+        weights = [(r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2 for r in ordinary]
+        floor_share = 0.2
     else:
-        kind_boost = {"boss": 4.0, "elite": 2.0}
+        kind_boost = {"boss": 2.0, "elite": 1.5}
         weights = [
             ((r["p_win"] * (1 - r["p_win"])) ** 3) * kind_boost.get(r.get("kind"), 1.0)
             for r in ordinary
@@ -169,7 +187,7 @@ def entry_values(model, vocabulary, rows, *, precision=None):
     workers = min(ENTRY_LOAD_WORKERS, os.cpu_count() or 1, len(chunks))
     model.eval()
     offset = 0
-    want_aux = bool(getattr(model.config, "asymmetric_value", False))
+    want_aux = bool(getattr(model.config, "asymmetric_value", False) and getattr(model.config, "dense_progress_rewards", False))
     with ExitStack() as loading, torch.inference_mode():
         if workers > 1 and len(paths) > 32:
             pool = loading.enter_context(process_pool(workers))

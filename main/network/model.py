@@ -967,7 +967,7 @@ class PolicyNetwork(nn.Module):
             for index, encoded in enumerate(encoded_list)
         ]
 
-    def _replay_scores(self, prepared, *, with_values=False, with_aux=False):
+    def _replay_scores(self, prepared, *, with_values=False, with_aux=False, critic_backbone_grad_scale=1.0):
         batch = prepared.batch
         hidden = self.hidden(batch)
         self.decoder_calls += len(batch.lengths)
@@ -979,9 +979,17 @@ class PolicyNetwork(nn.Module):
         if with_values:
             first = prepared.first
             public = hidden.index_select(0, first)
+            val_state = state[first]
+            if critic_backbone_grad_scale == 0.0:
+                val_state = val_state.detach()
+                public = public.detach()
+            elif critic_backbone_grad_scale < 1.0:
+                scale = float(critic_backbone_grad_scale)
+                val_state = val_state * scale + val_state.detach() * (1.0 - scale)
+                public = public * scale + public.detach() * (1.0 - scale)
             public_valid = self._public_valid(public, batch.lengths.index_select(0, first))
             val_out = self.value_from_state(
-                state[first], in_combat[first], prepared.privileged,
+                val_state, in_combat[first], prepared.privileged,
                 public=public, public_valid=public_valid, with_aux=with_aux,
             )
             if with_aux and self.config.asymmetric_value:
@@ -1006,7 +1014,8 @@ class PolicyNetwork(nn.Module):
         return self._tempered(self._replay_scores(prepared), prepared, temperatures)
 
     def replay(
-        self, prepared, *, with_accuracy=False, temperatures=None, reference=None, with_values=False, with_aux=False
+        self, prepared, *, with_accuracy=False, temperatures=None, reference=None, with_values=False, with_aux=False,
+        critic_backbone_grad_scale=1.0,
     ):
         """Differentiable macro-action statistics of a prepared replay batch.
 
@@ -1021,7 +1030,10 @@ class PolicyNetwork(nn.Module):
         `decision_log_probs` of the same batch, at the same temperatures) the summed
         KL(this ‖ reference) of every macro-action's decisions comes last.
         """
-        scores = self._replay_scores(prepared, with_values=with_values, with_aux=with_aux)
+        scores = self._replay_scores(
+            prepared, with_values=with_values, with_aux=with_aux,
+            critic_backbone_grad_scale=critic_backbone_grad_scale,
+        )
         aux = None
         if with_values:
             if with_aux and self.config.asymmetric_value:
