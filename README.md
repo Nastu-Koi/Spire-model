@@ -29,8 +29,8 @@ A10 使用一个共享主干和战斗、局外两组动作头与价值头。蒸�
 | `combat_solver_cli/` | CombatSolver worker 与客户端（[solver](docs/implementation/solver.md)） |
 | `public_history/` | 无头与 Steam 共用的公开历史状态机（[env](docs/implementation/env.md#公开历史c)） |
 | `steam_takeover/` | Steam Mod：实机接管的控制桥接（[steam](docs/implementation/steam.md)） |
-| `sts2-cli/` | 基于 [wuhao21/sts2-cli](https://github.com/wuhao21/sts2-cli) 的无头引擎 |
-| `configs/` | 结构7模型与训练配置（`rtxpro6000.json`）及显式学习率文件 |
+| `alpha_host/` | AlphaDefect v0.114.0 原生无头引擎适配宿主（由 `scripts/build_alpha_host.py` 构建） |
+| `configs/` | 结构7模型与训练配置（`rtxpro6000.json`、`rtxpro6000-a0.json`、`rtxpro6000-a9.json`）及显式学习率文件 |
 
 源码、测试夹具、配置与文档入库；`data/`、`runs/`、`checkpoints/`、`build/` 和第三方 DLL 不入库。以下命令都在仓库根目录运行；`--device` 是 `python -m main` 的参数，要写在子命令前（默认 `cpu`）。
 
@@ -60,10 +60,9 @@ python scripts/build_alpha_host.py --game-dir "$GAME_DIR"
 ```bash
 python -m pytest -q -m 'not engine and not cuda'
 COMBAT_SOLVER_CONFIG=combat_solver_cli/lib/config.json python -m pytest -q -m engine
-python -m pytest sts2-cli/tests -q
 ```
 
-`-m engine` 与 `sts2-cli/tests` 需要已配置的原生依赖；`test_native_potion_costs.py` 需要支持药水价格的求解器构建（见 [solver](docs/implementation/solver.md#已知的坑)）。修改 `sts2-cli` 时另须遵守其 `CLAUDE.md` 的完整对局回归。测试通过不代表训练效果已验证。
+`-m engine` 需要已配置的原生依赖；`test_native_potion_costs.py` 需要支持药水价格的求解器构建（见 [solver](docs/implementation/solver.md#已知的坑)）。测试通过不代表训练效果已验证。
 
 ## 备份与模型
 
@@ -111,7 +110,7 @@ python -m main --device cuda iterate --distill-run runs/a10-six/distill \
   --output runs/a10-six/ppo --seed-root a10-six-ppo --iterations 10
 ```
 
-每轮以温度 1.0 运行六角色整局，从当前及前两轮真实存档选取换种子练习，并从本轮整局与练习中抽取 32,768 个不同宏决策。战斗与局外分别归一化优势。默认每轮按 4,096 决策步长训练 2 个 epoch（共 16 次优化步），维护衰减率 0.99 的 FP32 EMA 权重。第 10 轮后，蒸馏起点、第 10 轮实时权重及 EMA 分别在同一组 600 局上做 FP32 贪心评估。报告位于 `evaluation-0010/report.json`。
+每轮运行整局（支持 `--characters` 指定角色集与 `--character-runs Character=N` 按角色局数配比，A9 五角色可使用 `configs/rtxpro6000-a9.json` 及 `outside_pg_scale=3.0`），从当前及前两轮真实存档选取换种子练习，并从本轮整局与练习中抽取 32,768 个不同宏决策。战斗与局外按「角色 × 阶段 × 是否专项练习」分别归一化优势。默认每轮按 4,096 决策步长训练 2 个 epoch（共 16 次优化步），维护衰减率 0.99 的 FP32 EMA 权重；每轮结束后自动清理超出最近 3 轮窗口的历史轨迹分片，仅保留历轮 `report.json` 与 `practice-starts.json`。第 10 轮后，起点、第 10 轮实时权重及 EMA 分别在开发集上做 FP32 贪心评估，报告位于 `evaluation-0010/report.json`。
 
 ### 六角色稠密奖励实验
 

@@ -23,7 +23,7 @@
 | 模型输入编码 | 按检查点结构选择，主线为 `public-encoding-v7` |
 | 策略／控制器分工及索引 | `public-control-v1` |
 | 奖励 | A10 主线 `a10-terminal-outcome-v3`，旧路线 `outcome-v1` |
-| 战斗价值边界 | `signed-win-resource-difference-v4`、`dense-return-resource-difference-v2`（`main/env/value_boundaries.py`） |
+| 战斗价值边界 | `signed-win-resource-difference-v5`、`dense-return-resource-difference-v3`（`main/env/value_boundaries.py`） |
 | 对局记录 | `spire-trajectory-v1`（`main/env/protocol.py`） |
 | 控制器规则 | 宝箱 `treasure-open-take-leave-v1`、水晶球 `crystal-public-geometry-v3`、单选事件 `single-event-without-usable-potion-v1` |
 
@@ -80,7 +80,7 @@
 
 ## 引擎进程
 
-`CliEngine` 启动 `sts2-cli` 的无头引擎；工作目录是 `sts2-cli/`，传给引擎的文件路径必须是绝对路径。引擎在原进程里开下一局（先按游戏返回主菜单的方式结束上一局）；结束不了（停在战斗里、出过错）时换新进程；打满 `RUNS_PER_PROCESS` 局后换新，避免内存缓慢上涨。
+`AlphaEngine`（主线默认引擎）启动本仓库 `alpha_host/bin/Release/net9.0/AlphaHost.dll` 并加载 `build/alpha-game/` 中的固定 v0.114.0 游戏程序集，工作目录为仓库根；基类 `CliEngine` 默认 `root` 同样指向仓库根（传给引擎的文件路径须为绝对路径）。引擎在原进程里开下一局（先按游戏返回主菜单的方式结束上一局）；结束不了（停在战斗里、出过错）时换新进程；打满 `RUNS_PER_PROCESS` 局后换新，避免内存缓慢上涨。
 
 `CliEngine` 开局（`reset`）默认带 `act_selection: "game"`，引擎照真实游戏发幕（`RunSimulator.GameActs`）：以 `StringHelper.GetDeterministicHashCode(seed)` 和流名 `act_selection` 新建 `Rng`，每一幕在 `UnlockState.all` 下已解锁的版本里抽一个，与游戏 `StartRunLobby.BeginRunLocally` 在第一幕选随机、档案已解锁并见过全部幕时相同。第一幕约一半是 Underdocks，第二、三幕目前各只有一版。不带这个字段时引擎每一幕取第一个版本（`RunState.CreateForTest` 的 `ActModel.GetDefaultList`，第一幕永远是 Overgrowth）：2026-11-04 以前的局都是这样开的，按种子从头重放这些局要用 `CliEngine(act_selection=None)`；`SolverEngine` 为重放原生夹具也这样开局。从存档续打不受影响，存档里记着幕。
 
