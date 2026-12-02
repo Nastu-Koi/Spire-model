@@ -219,3 +219,4 @@
 - 2026-11-28，A0 纯终局 RL 沿用 `TrainConfig` 默认 `outside_entropy=0.05, combat_entropy=0.01`，39 轮内将局外熵由 `0.300` 推高至 `0.975`、原五采样胜率由 `67.5%` 跌至 `35.0%`（上一轮 A10 稠密 RL 局外熵亦由 `0.256` 涨至 `0.792`）；改为在 profile 显式下调至 `combat_entropy=0.001, outside_entropy=0.001` 并重启 A0 纯终局 RL。[104 局外熵正则系数过载（outside_entropy=0.05）导致策略退化](104-outside-entropy-coef-explosion.md)
 - 2026-11-30，在 R219 上用 Spire Codex 的愚者首战动作与精英、Boss 牌序做临时监督，409 个固定 A9 战斗入场少赢 7 场，保留 R219。[105 愚者回放出牌顺序监督](105-fool-spire-codex-combat-order.md)
 - 2026-11-30，用精英与 Boss 原生对齐的 833 个人类动作微调 R219，409 个固定 A9 战斗入场零翻胜、8 场失胜，其中 6 场单替换首次分歧动作就会输，保留 R219。[106 愚者精英与 Boss 原生逐步回放监督](106-fool-native-replay-supervision.md)
+- 2026-11-30，五角色 A9 每轮提速中，去掉价值头的设备同步让采集器快 15%，热引擎一波仍是 763–783 对 765 决策/秒：64 个采样进程每决策约 28 ms CPU 占满 16 个物理核；采样进程 nice、采集器独占核、改线程数与发送顺序、锁页暂存、调高 dynamo 重编上限、GAE 加进程与引擎都没有收益，`torch.save` 传结果被工人单线程取代。[107 五角色 A9 每轮提速里没收益的做法](107-round-speed-misses.md)

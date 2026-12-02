@@ -5,6 +5,7 @@ with what it holds frozen from its collector."""
 import gc
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 
 from main.learn import loader
@@ -34,11 +35,13 @@ class Vocabulary:
 HELD = []
 
 
-def seen_in_feeder(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False):
+def seen_in_feeder(connection, remainder, producers, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False):
     """Stands in for `_feed`: reports what it sees of the trainer's heap and its parent."""
     feeder, _ = windows
     os.setsid()
     prepared = SimpleNamespace(batch=SimpleNamespace(unregistered=()))
+    remainder.send([])
+    remainder.close()
     connection.send(("batch", [((list(HELD), os.getppid()), prepared)]))
     connection.send(("done", feeder))
     connection.close()
@@ -52,10 +55,222 @@ def test_feeders_are_forked_from_the_server_and_hold_nothing_of_the_trainer(monk
                 for part in logical]
     finally:
         HELD.clear()
+    # The remainders' process has nothing to pack.
     assert len(seen) == 2
     # Not the trainer's children, and none of its objects: the server's module state.
     assert all(held == [] and parent != os.getpid() for held, parent in seen)
     assert len({parent for _, parent in seen}) == 1
+
+
+@dataclass
+class Item:
+    run_id: str
+    index: int
+    macro: dict = None
+    _lengths: object = None
+
+
+WINDOWS = {"a": 5, "b": 6}
+
+
+def _window(shards, names, weights, include, exclude, combat=None):
+    return [Item(name, index, {"steps": []}) for name in names for index in range(WINDOWS[name])]
+
+
+def _packed(logical, start, vocabulary, config, skip=None, *, first_only=False, cleaned=False):
+    """Stands in for `pack`: one part naming its samples, and the packer that packed it."""
+    if any(item.run_id == "fails" for item in logical):
+        raise ValueError("cannot pack")
+    return [(list(range(start, start + len(logical))), ([(item.run_id, item.index) for item in logical], os.getpid()))]
+
+
+def _in_a_fork(target, *args):
+    """Run `target(*args)` in a process forked from this one (so with its patches); the
+    messages it wrote to each pipe it was handed, once it has exited."""
+    import multiprocessing
+
+    context = multiprocessing.get_context("fork")
+    pipes = [context.Pipe(duplex=False) for _ in range(target.__code__.co_argcount - len(args))]
+    process = context.Process(target=target, args=(*(sender for _, sender in pipes), *args))
+    process.start()
+    for _, sender in pipes:
+        sender.close()
+    told = []
+    for receiver, _ in pipes:
+        messages = []
+        while True:
+            try:
+                messages.append(receiver.recv())
+            except EOFError:
+                break
+        told.append(messages)
+    process.join(timeout=30)
+    assert process.exitcode == 0
+    return told
+
+
+def _feed_windows(connection, remainder, producers, names):
+    loader._feed(connection, remainder, producers, None, (3, [[name] for name in names]), None, Vocabulary(),
+                 Config(loader_workers=2, logical_batch_size=4), False, 0)
+
+
+def test_a_feeder_packs_its_windows_in_packers_of_its_own_and_sends_its_last_remainder(monkeypatch, tmp_path):
+    monkeypatch.setattr(loader, "_window_samples", _window)
+    monkeypatch.setattr(loader, "pack", _packed)
+    batches, remainder = _in_a_fork(_feed_windows, tmp_path, ["a", "b"])
+    assert batches[-1] == ("done", 3)
+    packed = [value for kind, value in batches if kind == "batch"]
+    assert len(packed) == 2
+    # Window a fills one batch and carries a4 into window b, which fills one and leaves three.
+    contents = {}
+    for (samples, (names, packer)), in packed:
+        # The trainer gets samples without their frames.
+        assert all(sample.macro is None for sample in samples)
+        assert [(sample.run_id, sample.index) for sample in samples] == names
+        contents[tuple(names)] = packer
+    assert sorted(contents) == [
+        (("a", 0), ("a", 1), ("a", 2), ("a", 3)),
+        (("a", 4), ("b", 0), ("b", 1), ("b", 2)),
+    ]
+    assert len(set(contents.values())) == 2
+    assert {int(path.name) for path in tmp_path.iterdir()} == set(contents.values())
+    assert [[(item.run_id, item.index) for item in items] for items in remainder] == [[("b", 3), ("b", 4), ("b", 5)]]
+    assert all(item.macro is not None for item in remainder[0])
+
+
+def test_a_packer_that_fails_fails_its_feeder(monkeypatch, tmp_path):
+    monkeypatch.setattr(loader, "_window_samples", _window)
+    monkeypatch.setattr(loader, "pack", _packed)
+    monkeypatch.setitem(WINDOWS, "fails", 4)
+    batches, remainder = _in_a_fork(_feed_windows, tmp_path, ["fails"])
+    errors = [value for kind, value in batches if kind == "error"]
+    assert len(errors) == 1 and "Loader packer failed" in errors[0] and "cannot pack" in errors[0]
+    assert batches[-1] == ("done", 3)
+    assert remainder == [[]]
+
+
+def _remainders_of_two(connection, producers, items):
+    """The remainders' process, sent the second feeder's remainder before the first's."""
+    import multiprocessing
+    import threading
+
+    pipes = [multiprocessing.Pipe(duplex=False) for _ in range(2)]
+
+    def feeders():
+        pipes[1][1].send(items[1])
+        pipes[0][1].send(items[0])
+
+    # The thread is gone before the remainders' process forks its packers.
+    thread = threading.Thread(target=feeders)
+    thread.start()
+    thread.join()
+    loader._pack_remainders(connection, [receiver for receiver, _ in pipes], producers, Vocabulary(),
+                            Config(loader_workers=2, logical_batch_size=4), None, False, False, 2)
+
+
+def test_the_remainders_are_packed_together_in_the_feeders_order(monkeypatch, tmp_path):
+    monkeypatch.setattr(loader, "pack", _packed)
+    items = [[Item("first", index, {}) for index in range(3)], [Item("second", index, {}) for index in range(3)]]
+    batches, = _in_a_fork(_remainders_of_two, tmp_path, items)
+    assert batches[-1] == ("done", 2)
+    packed = sorted(names for kind, value in batches if kind == "batch" for _, (names, _) in value)
+    assert packed == [
+        [("first", 0), ("first", 1), ("first", 2), ("second", 0)],
+        [("second", 1), ("second", 2)],
+    ]
+
+
+def test_stream_delivers_all_full_batches_before_a_ready_short_remainder(monkeypatch):
+    import multiprocessing
+
+    context = multiprocessing.get_context("fork")
+    received_short = context.Event()
+
+    class Reporting(Vocabulary):
+        def report(self, names):
+            if "short" in names:
+                received_short.set()
+
+    def pack(logical, start, vocabulary, config, *args, **kwargs):
+        full = len(logical) == config.logical_batch_size
+        if full:
+            assert received_short.wait(15)
+        batch = SimpleNamespace(unregistered=[] if full else ["short"])
+        return [(list(range(start, start + len(logical))), SimpleNamespace(batch=batch))]
+
+    monkeypatch.setattr(loader, "_feeders", lambda: context)
+    monkeypatch.setattr(loader, "_window_samples", _window)
+    monkeypatch.setattr(loader, "pack", pack)
+    monkeypatch.setitem(WINDOWS, "a", 7)
+    # Two full feeder batches. The remainders (3 + 2) give another full batch and a single.
+    replay = loader.stream(Shards(), Reporting(), Config(loader_workers=2), window_shards=2, shuffle=False)
+    batches = [[(s.run_id, s.index) for items, _ in parts for s in items] for parts in replay]
+    assert list(map(len, batches)) == [4, 4, 4, 1]
+    assert sorted(item for batch in batches for item in batch) == [
+        (name, i) for name in ("a", "b") for i in range(WINDOWS[name])
+    ]
+
+
+def test_early_close_releases_unread_tensors_after_their_packers_exit(monkeypatch, tmp_path):
+    import multiprocessing
+    import time
+    import torch
+
+    context = multiprocessing.get_context("fork")
+    consumed_first = context.Event()
+
+    def window(shards, names, *args):
+        if names == ["b"]:
+            assert consumed_first.wait(15)
+        return _window(shards, names, *args)
+
+    def pack(logical, start, *args, **kwargs):
+        (tmp_path / f"{logical[0].run_id}-{len(logical)}").write_text(str(os.getpid()))
+        prepared = SimpleNamespace(batch=SimpleNamespace(unregistered=[]), tensor=torch.ones(16))
+        return [(list(range(start, start + len(logical))), prepared)]
+
+    monkeypatch.setattr(loader, "_feeders", lambda: context)
+    monkeypatch.setattr(loader, "_window_samples", window)
+    monkeypatch.setattr(loader, "pack", pack)
+    monkeypatch.setitem(WINDOWS, "a", 4)
+    replay = loader.stream(Shards(), Vocabulary(), Config(), window_shards=2, shuffle=False)
+    try:
+        first, = next(replay)
+        consumed_first.set()
+        # Wait until the unread full batch and the short remainder have both been
+        # serialized and their packers reaped. A live-process scan cannot find them.
+        markers = [tmp_path / "b-4", tmp_path / "b-2"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if all(p.exists() and p.read_text() and not Path("/proc", p.read_text()).exists() for p in markers):
+                break
+            time.sleep(.01)
+        else:
+            raise AssertionError("Unread batches' packers did not exit")
+        shared_files = [p for marker in markers for p in Path(loader.SHARED).glob(f"torch_{marker.read_text()}_*")]
+        assert len(shared_files) == 2
+        replay.close()
+        assert not any(p.exists() for p in shared_files)
+        assert first[1].tensor.tolist() == [1.] * 16
+    finally:
+        consumed_first.set()
+        replay.close()
+        loader._release_shared(p.read_text() for p in tmp_path.iterdir())
+
+
+def test_deferred_shared_cleanup_only_unlinks_the_original_filename(monkeypatch, tmp_path):
+    import mmap
+
+    monkeypatch.setattr(loader, "SHARED", str(tmp_path))
+    monkeypatch.setattr(loader, "_PENDING_SHARED", set())
+    held = tmp_path / "torch_123_1_0"
+    held.write_bytes(b"x")
+    with held.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ):
+        assert loader._release_shared([123]) == 0 and held.exists()
+    reused_pid = tmp_path / "torch_123_2_0"
+    reused_pid.touch()
+    assert loader._release_shared() == 1
+    assert not held.exists() and reused_pid.exists()
 
 
 def test_packers_in_a_feeder_leave_what_it_inherited_frozen():
@@ -170,6 +385,19 @@ assert counts == [1, 1, 1], f"Expected 1 shared torch_shm_manager across rounds,
 """
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def _worker_threads(_):
+    import torch
+
+    return torch.get_num_threads()
+
+
+def test_pool_workers_run_one_intra_op_thread_each():
+    from main.learn import loader
+
+    with loader.process_pool(2) as pool:
+        assert list(pool.map(_worker_threads, range(4))) == [1, 1, 1, 1]
 
 
 def test_production_modules_do_not_bypass_forkserver_context():

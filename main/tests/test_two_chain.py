@@ -434,6 +434,172 @@ def test_common_map_replaces_only_resources_and_equal_resources_have_exactly_zer
         assert scored[4] < scored[0] < scored[3]
 
 
+def _boss_map(save):
+    hp = save["players"][0]["current_hp"]
+    return dict(contract={}, legal=dict(candidates=[]),
+                public=dict(phase="map", entities=[dict(ref="p", entity_type="player", hp=hp)],
+                            relations=[], decoder_bank=[]),
+                privileged=[dict(kind="boss", symbol="ENCOUNTER.TEST", order=0, act=3)])
+
+
+def _boundary(entry_hp, exit_hp, *, died=False, final=False):
+    context = dict(floor=9, players=[dict(current_hp=exit_hp, deck=["a"], state="exit")])
+    return dict(final=final, died=died, context=context, entry=dict(current_hp=entry_hp, deck=["a"]))
+
+
+def test_fight_values_read_a_parts_saves_before_the_next_part_and_equal_one_batch():
+    from contextlib import ExitStack
+    import threading
+    from main.learn.combat_targets import FightTargets
+    from main.tests.journeys import learner
+
+    policy = learner()
+    read = threading.Event()
+
+    class MapReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def value_map(self, save):
+            read.set()
+            return _boss_map(save)
+
+    first = [_boundary(30, 20), _boundary(30, 30), _boundary(25, 10, died=True)]
+    second = [_boundary(40, 5), _boundary(12, 12, final=True), _boundary(33, 31)]
+
+    def parts():
+        yield first
+        assert read.wait(10), "the first part's saves are read while the next part is still coming"
+        yield []
+        yield second
+
+    with ExitStack() as stack:
+        scorer = FightTargets(policy.model.eval(), policy.vocabulary, stack, engine_factory=MapReader, workers=2)
+        scored = scorer.score_parts(parts())
+        assert len(scorer.engines) == 2
+    with ExitStack() as stack:
+        scorer = FightTargets(policy.model.eval(), policy.vocabulary, stack, engine_factory=MapReader, workers=1)
+        assert scored == scorer.score_many(first + second)
+    assert scored[1] == 0. and len(scored) == 6
+
+
+def test_engines_started_ahead_are_taken_by_the_first_read_or_closed_with_the_stack():
+    from contextlib import ExitStack
+    import threading
+    from main.learn.combat_targets import FightTargets
+    from main.tests.journeys import learner
+
+    policy = learner()
+    entered, exited, lock = [], [], threading.Lock()
+    broken = []
+
+    class Engine:
+        def __enter__(self):
+            with lock:
+                if broken and len(entered) == broken[0]:
+                    broken.clear()
+                    raise RuntimeError("engine did not start")
+                entered.append(self)
+            return self
+
+        def __exit__(self, *_):
+            exited.append(self)
+            return False
+
+        def value_map(self, save):
+            return _boss_map(save)
+
+    def scorer(stack):
+        return FightTargets(policy.model.eval(), policy.vocabulary, stack, engine_factory=Engine, workers=3)
+
+    with ExitStack() as stack:
+        targets = scorer(stack)
+        unchanged = _boundary(30, 30)
+        assert targets.score(unchanged) == 0. and not entered
+        targets.score_many([unchanged, _boundary(30, 0, died=True), unchanged])
+        assert len(entered) == 1
+        targets.score(_boundary(30, 20))
+        assert len(entered) == 2
+        targets.score(_boundary(30, 30, final=True))
+        assert len(entered) == 2
+    assert sorted(map(id, exited)) == sorted(map(id, entered))
+
+    entered.clear(), exited.clear()
+    with ExitStack() as stack:
+        targets = scorer(stack)
+        targets.start()
+        targets.start()
+        assert len(targets.score_many([_boundary(30, 20)])) == 1
+        assert len(targets.engines) == 3 and len(entered) == 3 and not exited
+    assert sorted(map(id, exited)) == sorted(map(id, entered))
+
+    entered.clear(), exited.clear()
+    with ExitStack() as stack:
+        scorer(stack).start()
+    assert len(entered) == 3 and sorted(map(id, exited)) == sorted(map(id, entered))
+
+    entered.clear(), exited.clear()
+    broken.append(1)
+    with ExitStack() as stack:
+        targets = scorer(stack)
+        targets.start()
+        with pytest.raises(RuntimeError, match="did not start"):
+            targets.score_many([_boundary(30, 20)])
+        assert not targets.engines
+    assert len(entered) == 2 and sorted(map(id, exited)) == sorted(map(id, entered))
+
+
+def test_price_hands_the_fights_to_the_scorer_shard_by_shard_with_the_same_targets(tmp_path, monkeypatch):
+    from main.data.shards import RunShards
+    from main.env.rewards import GAE_REWARD_VERSION
+    from main.env.value_boundaries import VALUE_TARGET_VERSION
+    from main.learn import advantage, gae
+
+    def run(name, exit_hp):
+        record = dict(_boundary(40, exit_hp), exit_hp=exit_hp)
+        record["entry"]["max_hp"] = 50
+        return dict(run_id=name, victory=True, outcome="win", character="Defect", reward_version=GAE_REWARD_VERSION,
+                    value_target_version=VALUE_TARGET_VERSION, value_boundaries={"0": record},
+                    macros=[dict(phase="combat", act=1, fight=0, reward=0., sampled_value=.25),
+                            dict(phase="map", act=1, reward=1., sampled_value=.5)])
+
+    shards = {"one": [run("a", 30), run("b", 12)], "two": [run("c", 40)]}
+    monkeypatch.setattr(gae, "DECODE_WORKERS", 1)
+    monkeypatch.setattr("main.data.shards.read_index", lambda path: [])
+    monkeypatch.setattr(RunShards, "window_names", lambda *args, **kwargs: [["one"], ["two"]])
+    monkeypatch.setattr(RunShards, "runs", lambda self, names: iter(shards[names[0]]))
+
+    class Batch:
+        def score_many(self, records):
+            return [record["exit_hp"] / 100 for record in records]
+
+    class Parts(Batch):
+        started, sizes = False, []
+
+        def start(self):
+            self.started = True
+
+        def score_parts(self, parts):
+            assert self.started
+            values = []
+            for part in parts:
+                self.sizes.append(len(part))
+                values += self.score_many(part)
+            return values
+
+    priced = {}
+    for name, scorer in (("batch", Batch()), ("parts", Parts())):
+        directory = tmp_path / name
+        directory.mkdir()
+        gae._price({"wave": directory}, None, None, scorer)
+        priced[name] = advantage.read([directory]), advantage.read_targets(directory), advantage.read_aux(directory)
+    assert Parts.sizes == [2, 1]
+    assert priced["parts"] == priced["batch"] and len(priced["parts"][1]) == 6
+
+
 def test_relic_block_checks_and_separate_unblockable_hand_loss():
     from main.encoding.turn_preview import compute
 
@@ -1374,6 +1540,37 @@ def test_phase_critic_cross_attention_and_aux_combat_head():
     assert critic.q_proj.weight.grad is not None and torch.isfinite(critic.q_proj.weight.grad).all()
     assert critic.k_proj.weight.grad is not None and torch.isfinite(critic.k_proj.weight.grad).all()
     assert critic.aux_combat[-1].weight.grad is not None and critic.aux_combat[-1].weight.grad.abs().sum() > 0
+
+
+def test_phase_critic_told_whether_any_row_is_in_combat_does_not_ask(monkeypatch):
+    """`any_combat` from the host replaces `in_combat.any()`, which would make the host wait
+    for the device, and changes no value."""
+    import torch
+    from main.network.critic import PhaseCritic, pack_private
+    from main.network.model import ValueHead
+
+    torch.manual_seed(0)
+    critic = PhaseCritic(64, lambda w: ValueHead(w, legacy=False), outside_win_probability=True)
+    with torch.no_grad():
+        critic.projection.weight.fill_(0.05)
+        critic.combat.output.weight.fill_(0.05)
+        critic.outside.output.weight.fill_(0.05)
+    state = torch.randn(3, 64)
+    public = torch.randn(3, 5, 64)
+    public_valid = torch.arange(5)[None, :] < torch.tensor([3, 2, 5])[:, None]
+    priv = pack_private([{"privileged": [{"kind": "draw", "symbol": "CARD.STRIKE_DEFECT", "order": 0, "act": 0}]}] * 3)
+
+    def refused(*args, **kwargs):
+        raise AssertionError("asked the device whether a row is in combat")
+
+    for flags in ([False, False, False], [True, False, True], [True, True, True]):
+        in_combat = torch.tensor(flags)
+        with torch.no_grad():
+            expected = critic(state, in_combat, priv, public=public, public_valid=public_valid)
+            with monkeypatch.context() as patched:
+                patched.setattr(torch.Tensor, "any", refused)
+                told = critic(state, in_combat, priv, public=public, public_valid=public_valid, any_combat=any(flags))
+        assert torch.equal(told, expected)
 
 
 def test_multi_layer_readout_weights_and_phase_routing():

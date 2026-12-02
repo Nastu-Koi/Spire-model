@@ -417,11 +417,8 @@ def sample_pad_size(item, config):
     if item._lengths is None:
         item._lengths = sample_lengths(item)
     result = 0
-    for tokens, actions in item._lengths:
-        action_pad = bucket_size(actions, config.action_buckets)
-        result = max(
-            result, bucket_size(tokens - actions + action_pad, config.token_buckets)
-        )
+    for tokens, _actions in item._lengths:
+        result = max(result, bucket_size(tokens, config.token_buckets))
     return result
 
 

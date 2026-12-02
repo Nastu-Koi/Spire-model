@@ -2,11 +2,11 @@
 node carries the map reachable from it as a local program (`compress_map`,
 `map_relations`)."""
 
-import json
+import orjson
 from functools import lru_cache
 
 from main.env.protocol import ProtocolError
-from main.encoding.fields import fields_of
+from main.encoding.fields import FieldRow, fields_of
 from main.encoding.programs import Effect, referenced_entities
 
 
@@ -147,15 +147,16 @@ def _map_key(root, nodes, forward, steps, budget=None, *, summary=False):
         for target in steps[ref]
         if target not in forward[ref] and target in cost and (budget is None or cost[ref] < budget)
     )
-    return json.dumps(
-        [static, links, free, budget] if summary else [static, links, free], sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
+    return orjson.dumps(
+        [static, links, free, budget] if summary else [static, links, free],
+        option=orjson.OPT_SORT_KEYS,
+    ).decode()
 
 
 @lru_cache(maxsize=4096)
 def _map_program(encoded):
     """The reachable map as a program: a map is fixed for an act, so this is cached."""
-    static, links, free = json.loads(encoded)
+    static, links, free = orjson.loads(encoded)
     effect = Effect()
     base = static[0].get("floor")
     for node in static:
@@ -163,7 +164,7 @@ def _map_program(encoded):
         if all(type(x) in (int, float) for x in (base, floor)):
             # Distance ahead of the frontier node, in floors.
             node = dict(node, depth=floor - base)
-        effect.nodes.append(fields_of(node))
+        effect.nodes.append(FieldRow(fields_of(node)))
     effect.edges.extend(
         map_relations(len(static), [tuple(x) for x in links], [tuple(x) for x in free])
     )
@@ -173,13 +174,13 @@ def _map_program(encoded):
 @lru_cache(maxsize=4096)
 def _route_program(encoded):
     """Count distinct rooms by depth and public type, link only actual path orders."""
-    rooms, links, free, budget = json.loads(encoded)
+    rooms, links, free, budget = orjson.loads(encoded)
     root_floor = rooms[0].get("floor", 0)
     groups, totals, index = {}, [], []
     for room in rooms:
         data = {k: v for k, v in room.items() if k not in {"floor", "row", "col", "x", "y"}}
         data["depth"] = room.get("floor", root_floor) - root_floor
-        key = json.dumps(data, sort_keys=True)
+        key = orjson.dumps(data, option=orjson.OPT_SORT_KEYS)
         if key not in groups:
             groups[key] = len(totals)
             totals.append([data, 0])
@@ -219,7 +220,7 @@ def _route_program(encoded):
                 roles = "map_forward_indirect", "map_reverse_indirect"
             edges.add((index[i], index[j], roles[0]))
             edges.add((index[j], index[i], roles[1]))
-    return Effect(nodes=[fields_of(dict(data, count=count)) for data, count in totals], edges=sorted(edges))
+    return Effect(nodes=[FieldRow(fields_of(dict(data, count=count))) for data, count in totals], edges=sorted(edges))
 
 
 def map_relations(count, links, free=()):

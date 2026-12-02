@@ -156,7 +156,10 @@ class PhaseCritic(nn.Module):
         attn = torch.matmul(weights, v).transpose(1, 2).reshape(bsz, -1)
         return state + self.projection(attn)
 
-    def forward(self, state, in_combat=None, private=None, *, public=None, public_valid=None, with_aux=False):
+    def forward(self, state, in_combat=None, private=None, *, public=None, public_valid=None, with_aux=False,
+                any_combat=None):
+        """`any_combat`: whether any row is in combat, where the caller knows it on the host;
+        None asks the device, which makes the host wait for the pass so far."""
         with torch.autocast(device_type=state.device.type, enabled=False):
             if in_combat is None:
                 raise ValueError("Phase-specific values require a public combat flag")
@@ -166,7 +169,9 @@ class PhaseCritic(nn.Module):
                 outside = 2 * torch.sigmoid(outside) - 1
             elif self.dense_progress_rewards:
                 outside = torch.nn.functional.softplus(outside)
-            if not in_combat.any() and not with_aux:
+            if any_combat is None:
+                any_combat = bool(in_combat.any())
+            if not any_combat and not with_aux:
                 return outside
             inputs = self._fused(state_f, private, public, public_valid)
             values = torch.where(in_combat, self.combat(inputs), outside)

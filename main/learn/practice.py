@@ -114,7 +114,14 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode
 
 
 ENTRY_VALUE_BATCH = 256
+# The entries are cut into chunks as if for this many workers (at most ENTRY_VALUE_BATCH
+# each): a chunk is one forward pass, so the cut stays fixed whatever the number of
+# processes that load the chunks.
 ENTRY_VALUE_WORKERS = 8
+# Processes that load the chunks, one for each if there are not more than this: reading,
+# observing and collating a chunk takes a process about two seconds, and a round values
+# about 17 chunks, all of which then arrive together.
+ENTRY_LOAD_WORKERS = 24
 
 
 def _load_entry_chunk(args):
@@ -137,10 +144,10 @@ def _load_entry_chunk(args):
 
 
 def entry_values(model, vocabulary, rows, *, precision=None):
-    from concurrent.futures import ProcessPoolExecutor
+    from contextlib import ExitStack
     import os
     import torch
-    from main.learn.loader import forkserver_context
+    from main.learn.loader import process_pool
     from main.play.rollout import precision_context
 
     waiting = [r for r in rows if r.get("public_entry")]
@@ -152,17 +159,18 @@ def entry_values(model, vocabulary, rows, *, precision=None):
     paths = [r["public_entry"] for r in waiting]
     chunk_size = min(ENTRY_VALUE_BATCH, max(16, math.ceil(len(paths) / max(1, min(ENTRY_VALUE_WORKERS, os.cpu_count() or 1)))))
     chunks = [(paths[i : i + chunk_size], vocabulary) for i in range(0, len(paths), chunk_size)]
-    workers = min(ENTRY_VALUE_WORKERS, os.cpu_count() or 1, len(chunks))
-    if workers > 1 and len(paths) > 32:
-        ctx = forkserver_context()
-        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-            batches = list(pool.map(_load_entry_chunk, chunks))
-    else:
-        batches = [_load_entry_chunk(chunk) for chunk in chunks]
+    workers = min(ENTRY_LOAD_WORKERS, os.cpu_count() or 1, len(chunks))
     model.eval()
     offset = 0
     want_aux = bool(getattr(model.config, "asymmetric_value", False) and getattr(model.config, "dense_progress_rewards", False))
-    with torch.inference_mode():
+    with ExitStack() as loading, torch.inference_mode():
+        if workers > 1 and len(paths) > 32:
+            pool = loading.enter_context(process_pool(workers))
+            # In order, each as soon as it is loaded: the forward passes of the first
+            # chunks run while the later ones are still loading.
+            batches = pool.map(_load_entry_chunk, chunks)
+        else:
+            batches = map(_load_entry_chunk, chunks)
         for batch in batches:
             count = len(batch.lengths)
             batch = batch.to(model.device)

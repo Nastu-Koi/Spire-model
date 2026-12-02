@@ -152,6 +152,8 @@ class Batch(Packed):
     # [observations] boolean flag routing combat vs outside decision heads, plus host summary ("combat", "outside", "mixed").
     in_combat: torch.Tensor | None = dataclass_field(default=None, kw_only=True)
     phase_mode: str | None = dataclass_field(default=None, kw_only=True)
+    # `in_combat` on the host (numpy), where the batch was laid out from host flags.
+    host_in_combat: object = dataclass_field(default=None, kw_only=True)
 
 
 @dataclass

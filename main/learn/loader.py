@@ -5,9 +5,12 @@ without copying, and only build CPU tensors: the trainer's CUDA state is never
 touched. A worker prepares one logical batch at a time: it parses every frame
 once, splits the batch under the budgets and packs each part.
 
-Feeder processes read the sharded windows, each with workers of its own, and
-hand over packed batches: while one feeder decodes its next shards, the workers of
-the others pack. Only their bounded final remainders enter the trainer.
+Feeder processes read the sharded windows, each with packers of its own, and hand
+over packed batches: while a feeder decodes its next window, the packers of its last
+ones (`PACKING_WINDOWS`) pack them, and those of the other feeders theirs. The samples a
+feeder's last window leaves over, fewer than a logical batch, go to one remainder
+process, which packs them together as soon as every feeder's are in. Only packed
+batches enter the trainer.
 
 Feeders are not forked from the trainer but from a server process that imported this
 module and holds nothing else (multiprocessing's `forkserver`), their arguments
@@ -18,14 +21,16 @@ tables) have fragmented the trainer's heap, the more each of some fifty feeders 
 workers copied, iteration after iteration, whatever the heap's garbage collector was
 told.
 
-A feeder forks its next workers once per window, and a thread's lock copied
-mid-operation into a child can never be released there, so a feeder holds no
-thread when it forks. Packed tensors therefore cross process boundaries as named
-shared-memory files (torch's `file_system` strategy): the default descriptor
-passing serves every descriptor from a background thread of the sending process.
-Each feeder writes its messages to a pipe of its own, read by the trainer; a
-`multiprocessing.Queue` would write them from a thread too. The files are registered
-with one manager process, the feeder server's (`feeder_server`).
+A feeder forks a window's packers while it still reads those of the window before,
+and a thread's lock copied mid-operation into a child can never be released there, so
+neither a feeder nor a packer holds a thread. Packed tensors therefore cross process
+boundaries as named shared-memory files (torch's `file_system` strategy): the default
+descriptor passing serves every descriptor from a background thread of the sending
+process. Each packer writes its batches to a pipe of its own, read by its feeder, and
+each feeder to its own, read by the trainer; a `multiprocessing.Queue` (a
+`DataLoader`'s) would write from a thread. A packer pickles what it sends in full, and
+its feeder passes the bytes on unread. The files are registered with one manager
+process, the feeder server's (`feeder_server`).
 
 A named shared file is unlinked when every process that holds its tensor has let go.
 A producer that is ended (a pass that stops by its count of updates, as a round's does,
@@ -40,10 +45,14 @@ import gc
 import os
 import random
 import sys
+import tempfile
 import traceback
+from collections import deque
 from dataclasses import replace
 from multiprocessing import forkserver
 from multiprocessing.connection import wait
+from multiprocessing.reduction import ForkingPickler
+from pathlib import Path
 
 import torch
 import torch.multiprocessing as multiprocessing
@@ -126,13 +135,13 @@ def _same(value):
 
 
 SHARED = "/dev/shm"
-# Producers this process ended, whose files it may still hold tensors of.
-_ENDED = set()
+# Exact filenames still mapped by the trainer when their stream ended.
+_PENDING_SHARED = set()
 
 
-def _processes(members):
-    """The pids of the processes `members` keeps: those whose process group a pid of
-    `leaders` leads (a feeder's packers are in its group), or this process's children."""
+def _children():
+    """The direct children of this process."""
+    me = os.getpid()
     found = set()
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -144,29 +153,16 @@ def _processes(members):
             continue
         # After the command name in parentheses: state, parent, process group, session.
         fields = stat[stat.rindex(")") + 2:].split()
-        if members(int(fields[1]), int(fields[2])):
+        if int(fields[1]) == me:
             found.add(int(entry))
     return found
 
 
-def _group_members(leaders):
-    leaders = set(leaders)
-    return leaders | _processes(lambda parent, group: group in leaders)
-
-
-def _children():
-    me = os.getpid()
-    return _processes(lambda parent, group: parent == me)
-
-
 def _release_shared(pids=()):
-    """Unlink the shared-memory files of tensors created by `pids` and by every producer
-    ended before, except those this process has mapped. An ended producer never lets go
-    of what it held, so the sharing will not unlink these files on its own
-    (`file_system` sharing names a file after the process that created it); a file this
-    process still holds a tensor of must wait, as the sharing aborts when it finds the
-    name gone at the tensor's release. Returns how many files were removed."""
-    _ENDED.update(str(pid) for pid in pids)
+    """Unlink unread tensors of the ended producers. Keep any mapped file until the
+    trainer releases its tensor, tracking its filename because a PID can be reused.
+    Returns the number of files unlinked."""
+    producers = {str(pid) for pid in pids}
     try:
         names = os.listdir(SHARED)
         with open("/proc/self/maps") as stream:
@@ -174,15 +170,23 @@ def _release_shared(pids=()):
     except OSError:
         return 0
     removed = 0
+    _PENDING_SHARED.intersection_update(names)
     for name in names:
         parts = name.split("_")
+        if len(parts) >= 3 and parts[0] == "torch" and parts[1] in producers:
+            _PENDING_SHARED.add(name)
+    for name in _PENDING_SHARED.copy():
         path = os.path.join(SHARED, name)
-        if len(parts) >= 3 and parts[0] == "torch" and parts[1] in _ENDED and path not in mapped:
-            try:
-                os.unlink(path)
-                removed += 1
-            except OSError:
-                pass
+        if path in mapped:
+            continue
+        try:
+            os.unlink(path)
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        _PENDING_SHARED.discard(name)
     return removed
 
 
@@ -192,12 +196,11 @@ def _release_shared(pids=()):
 STALL_SECONDS = 180
 
 
-def _stream(dataset, workers, release=False, report=None):
+def _stream(dataset, workers, release=False):
     """The dataset's items in order, packed by `workers` processes. With `release` the
     consumer is this process: the shared files of results left unread when the
-    workers end are removed. A feeder streams to the trainer and must not: a result
-    it has sent on may still be in the pipe; it tells the trainer its packers' pids
-    through `report` instead, for the trainer to release what they left."""
+    workers end are removed. A feeder's packers are `_Packers`: the feeder passes their
+    results on to the trainer, which releases what they left."""
     workers = min(workers, len(dataset))
     if not workers:
         for index in range(len(dataset)):
@@ -228,8 +231,6 @@ def _stream(dataset, workers, release=False, report=None):
                 timeout=STALL_SECONDS,
             ))
             try:
-                if report is not None:
-                    report(sorted(_children()))
                 for value in iterator:
                     done += 1
                     yield value
@@ -296,52 +297,217 @@ def _window_samples(shards, names, weights, include, exclude, combat=None):
     return items
 
 
-def _feed(connection, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False, include=None, combat=None):
-    """Feeder process: the packed logical batches of its windows, then its number,
-    written to its own pipe. It holds no thread when it forks its workers; what it
-    sent stays mapped for the trainer by the shared files' own reference counts."""
-    feeder, windows = windows
+# Windows whose packers a feeder keeps at work while it decodes its next one. With two, a
+# feeder holds three windows at a time, about a gigabyte each in a PPO round; one instead
+# of two cost a round 15 epoch 3 s more (37 s against 34) for 4 GB less at its peak.
+PACKING_WINDOWS = 2
+
+# How long a packer that has sent its last batch is given to exit.
+EXIT_SECONDS = 10
+
+# Bytes of the logical batch's index ahead of what a packer sends.
+_INDEX = 8
+
+
+def _pack_into(connection, dataset, indices, producers):
+    """Packer process: the logical batches `indices` of `dataset`, each written to its own
+    pipe as it is packed, behind its index (a failure behind -1). What the trainer reads of
+    a sample fits in a few fields; its frames stay here. The message is pickled here, in
+    full, so that the feeder passes it on without reading it."""
     try:
-        # The feeder leads a process group with its workers, so that the trainer can
-        # end them together when it stops early; a worker whose feeder is gone would
-        # otherwise wait forever to finish writing a result to it. Its parent is the
-        # feeder server, which exits when the trainer does (`_feeders`).
-        server = os.getppid()
-        _forget_server()
-        os.setsid()
-        end_with(server)
-        # Forked from the server, not the trainer: the sharing strategy is set here.
-        _share_by_name()
-        # The parent's intra-op pool does not survive the fork; packing needs none.
-        torch.set_num_threads(1)
-        # The trainer's thread launches the kernels of every step; the feeders and their
-        # workers yield to it, or dozens of them compete with it for the cores.
-        os.nice(FEEDER_NICE)
+        # Register before creating shared tensors. This survives the packer's exit
+        # even when the trainer stops without reading another message.
+        (producers / str(os.getpid())).touch()
+        for index in indices:
+            message = ("batch", [
+                ([replace(dataset.items[position], macro=None, _lengths=None) for position in positions], prepared)
+                for positions, prepared in dataset[index]
+            ])
+            connection.send_bytes(index.to_bytes(_INDEX, "little", signed=True) + ForkingPickler.dumps(message))
+    except BaseException:
+        connection.send_bytes((-1).to_bytes(_INDEX, "little", signed=True) + traceback.format_exc().encode())
+    finally:
+        connection.close()
+
+
+class _Packers:
+    """The processes packing the logical batches of one window, forked from the process
+    that holds its samples, one share of the batches each. They hold no thread and write
+    to pipes of their own, so their parent may fork the next window's packers while
+    these still work, and decode in the meantime: a `DataLoader`'s queues would write
+    from threads of its own."""
+
+    def __init__(self, dataset, workers, producers):
+        self.dataset, self.workers = dataset, workers
+        self.producers = producers
+        self.owed = set(range(len(dataset)))
+        self.processes = {}
+        self._start()
+
+    def _start(self):
+        owed = sorted(self.owed)
+        count = min(self.workers, len(owed))
+        # A packer shares the samples only while it writes to none of them, and a garbage
+        # collection writes to every object it visits: what exists now is set aside from
+        # the collector, in this process and in the packers. Nothing is collected first:
+        # walking a window takes over a second, and what it would free is not what a
+        # packer reads. The samples hold no cycles, so what is dropped later is still freed.
+        gc.freeze()
+        context = multiprocessing.get_context("fork")
+        for start in range(count):
+            receiver, sender = context.Pipe(duplex=False)
+            process = context.Process(target=_pack_into, args=(sender, self.dataset, owed[start::count], self.producers))
+            process.start()
+            sender.close()
+            self.processes[receiver] = process
+
+    def forward(self, connection, timeout=0.):
+        """Pass on to `connection` what the packers have finished within `timeout` seconds
+        (`None`: until one has). Returns whether any packer was heard from."""
+        ready = wait(list(self.processes), timeout)
+        for receiver in ready:
+            try:
+                message = receiver.recv_bytes()
+            except EOFError:
+                self.processes.pop(receiver).join()
+                receiver.close()
+                continue
+            index = int.from_bytes(message[:_INDEX], "little", signed=True)
+            if index < 0:
+                raise RuntimeError("Loader packer failed:\n" + message[_INDEX:].decode())
+            self.owed.discard(index)
+            connection.send_bytes(message, _INDEX)
+        return bool(ready)
+
+    def drain(self, connection):
+        """Pass on whatever is finished, without waiting."""
+        while self.processes and self.forward(connection):
+            pass
+
+    def finish(self, connection):
+        """Pass on every batch of the window; the packers have exited when it returns."""
+        while self.owed:
+            if not self.processes:
+                raise RuntimeError("Loader packers exited without finishing")
+            if not self.forward(connection, STALL_SECONDS):
+                print(f"Loader packers stalled with {len(self.owed)} of {len(self.dataset)} batches owed; packing them again",
+                      file=sys.stderr, flush=True)
+                self.end()
+                self._start()
+        # A packer exits on its own after its last batch, and lets go of what it shared
+        # first: killed, it would leave the files to the trainer to remove.
+        self.end(EXIT_SECONDS)
+
+    def end(self, grace=0):
+        for receiver, process in self.processes.items():
+            if grace:
+                process.join(grace)
+            if process.is_alive():
+                process.kill()
+            process.join()
+            receiver.close()
+        self.processes.clear()
+
+
+def _feeder_process():
+    """Set up a process the trainer started from the feeder server."""
+    # It leads a process group with its packers, so that the trainer can end them
+    # together when it stops early; a packer whose feeder is gone would otherwise wait
+    # forever to finish writing a result to it. Its parent is the feeder server, which
+    # exits when the trainer does (`_feeders`).
+    server = os.getppid()
+    _forget_server()
+    os.setsid()
+    end_with(server)
+    # Forked from the server, not the trainer: the sharing strategy is set here.
+    _share_by_name()
+    # The parent's intra-op pool does not survive the fork; packing needs none.
+    torch.set_num_threads(1)
+    # The trainer's thread launches the kernels of every step; the feeders and their
+    # packers yield to it, or dozens of them compete with it for the cores.
+    os.nice(FEEDER_NICE)
+
+
+def _feed(connection, remainder, producers, shards, windows, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False, include=None, combat=None):
+    """Feeder process: the packed logical batches of its windows, then its number,
+    written to its own pipe; the samples of its last window that fill no logical batch
+    (fewer than one) written to `remainder`, as soon as that window is read. It decodes
+    a window while the packers of those before pack (`PACKING_WINDOWS`); what it sent
+    stays mapped for the trainer by the shared files' own reference counts."""
+    feeder, windows = windows
+    packing = deque()
+    try:
+        _feeder_process()
         random.seed(seed)
         carry = []
-        for names in windows:
+        for number, names in enumerate(windows):
             loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat)
             items = carry + loaded
+            del loaded
             if shuffle:
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
             carry, items = items[boundary:], items[:boundary]
-            for parts in _stream(_Logicals(items, vocabulary, config, None if first_only else skip, first_only=first_only, cleaned=hasattr(shards, "runs")),
-                                 config.loader_workers, report=lambda pids: connection.send(("packers", pids))):
-                # What the trainer reads of a sample fits in a few fields; its frames stay here.
-                connection.send(("batch", [
-                    ([replace(items[index], macro=None, _lengths=None) for index in positions], prepared)
-                    for positions, prepared in parts
-                ]))
+            if number == len(windows) - 1:
+                remainder.send(carry)
+                remainder.close()
+                remainder = None
+            while len(packing) >= PACKING_WINDOWS:
+                packing.popleft().finish(connection)
+            for packers in packing:
+                packers.drain(connection)
+            if items:
+                packing.append(_Packers(_Logicals(items, vocabulary, config, None if first_only else skip,
+                                                  first_only=first_only, cleaned=hasattr(shards, "runs")),
+                                        config.loader_workers, producers))
             del items
-        # At most B-1 raw samples per feeder. The parent combines these once,
-        # after all complete batches, so the epoch has only one short update.
-        if carry:
-            connection.send(("tail", (feeder, carry)))
+        while packing:
+            packing.popleft().finish(connection)
+        if remainder is not None:
+            remainder.send(carry)
     except BaseException:
         _send(connection, ("error", traceback.format_exc()))
     finally:
+        for packers in packing:
+            packers.end()
+        if remainder is not None:
+            remainder.close()
         _send(connection, ("done", feeder))
+        connection.close()
+
+
+def _pack_remainders(connection, remainders, producers, vocabulary, config, skip, first_only, cleaned, number):
+    """Remainder process: the samples the feeders' last windows left over, packed
+    together, in the feeders' order, as soon as every feeder has sent its own; written to
+    its own pipe like a feeder's batches. The feeders still pack meanwhile. A batch's
+    `unregistered` names those its packing process had not met before, so which batch
+    lists a name depends on the process; the vocabulary's report is their union."""
+    packers = None
+    try:
+        _feeder_process()
+        waiting = dict(enumerate(remainders))
+        carried = {}
+        while waiting:
+            for receiver in wait(list(waiting.values())):
+                feeder = next(index for index, value in waiting.items() if value is receiver)
+                try:
+                    carried[feeder] = receiver.recv()
+                except EOFError:
+                    raise RuntimeError(f"Loader feeder {feeder} exited without its remainder") from None
+                receiver.close()
+                del waiting[feeder]
+        items = [item for feeder in sorted(carried) for item in carried[feeder]]
+        del carried
+        if items:
+            packers = _Packers(_Logicals(items, vocabulary, config, None if first_only else skip,
+                                         first_only=first_only, cleaned=cleaned), config.loader_workers, producers)
+            packers.finish(connection)
+    except BaseException:
+        _send(connection, ("error", traceback.format_exc()))
+    finally:
+        if packers is not None:
+            packers.end()
+        _send(connection, ("done", number))
         connection.close()
 
 
@@ -383,6 +549,20 @@ def _feeders(preload=()):
 def forkserver_context(*preload):
     """Return the shared forkserver context with the replay loader and shm manager preloaded."""
     return _feeders(preload)
+
+
+def _one_thread():
+    torch.set_num_threads(1)
+
+
+def process_pool(workers):
+    """A pool of `workers` processes forked from the shared server, each with one
+    intra-op thread. A process forked from the server has one per core: a dozen
+    workers copying tensors at once, each with its whole pool spinning, took seconds
+    over what takes them milliseconds alone."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    return ProcessPoolExecutor(max_workers=workers, mp_context=forkserver_context(), initializer=_one_thread)
 
 
 def start_replay_server(*preload):
@@ -442,24 +622,38 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
     context = _feeders()
     windows = shards.window_names(max(1, window_shards // config.loader_feeders), shuffle)
     count = min(config.loader_feeders, len(windows))
+    # The feeders, then the process packing their remainders, each with the pipe it writes to.
     feeders, receivers = [], []
-    tails = {}
-    # Every process that packed for this stream: a packer that has exited may still have
-    # a result in flight, and only its pid names the result's files.
-    producers = set()
-    try:
-        for index in range(count):
-            # One pipe per feeder: a write blocks until the trainer reads, which bounds
-            # what is in flight to the workers' prefetch behind each feeder.
-            receiver, sender = context.Pipe(duplex=False)
-            process = context.Process(target=_feed, args=(
-                sender, shards, (index, windows[index::count]), weights, vocabulary, config,
-                shuffle, random.getrandbits(64), skip, first_only), kwargs={k: v for k, v in (("include", include), ("combat", combat)) if v is not None})
+
+    def start(target, *args, **kwargs):
+        # One pipe per process: a write blocks until the trainer reads, which bounds
+        # what is in flight to a result per packer behind each.
+        receiver, sender = context.Pipe(duplex=False)
+        receivers.append(receiver)
+        try:
+            process = context.Process(target=target, args=(sender, *args), kwargs=kwargs)
             process.start()
+        finally:
             sender.close()
-            feeders.append(process)
-            receivers.append(receiver)
+        feeders.append(process)
+
+    remainders = []
+    registry = tempfile.TemporaryDirectory(prefix="spire-loader-")
+    producers = Path(registry.name)
+    try:
+        remainders = [context.Pipe(duplex=False) for _ in range(count)]
+        for index in range(count):
+            start(_feed, remainders[index][1], producers, shards, (index, windows[index::count]), weights, vocabulary, config,
+                  shuffle, random.getrandbits(64), skip, first_only,
+                  **{k: v for k, v in (("include", include), ("combat", combat)) if v is not None})
+            remainders[index][1].close()
+        if count:
+            start(_pack_remainders, [receiver for receiver, _ in remainders], producers, vocabulary, config, skip, first_only,
+                  hasattr(shards, "runs"), count)
+        for receiver, _ in remainders:
+            receiver.close()
         active = dict(enumerate(receivers))
+        short_batch = None
         while active:
             ready = wait(list(active.values()), timeout=FEEDER_SILENCE_SECONDS)
             if not ready:
@@ -480,27 +674,23 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
                     del active[index]
                     receiver.close()
                     continue
-                if kind == "tail":
-                    feeder, items = value
-                    tails[feeder] = items
-                    continue
-                if kind == "packers":
-                    producers.update(value)
-                    continue
                 _report(vocabulary, value)
+                if index == count and sum(len(items) for items, _ in value) < config.logical_batch_size:
+                    short_batch = value
+                    continue
                 yield value
-        remainder = [item for index in sorted(tails) for item in tails[index]]
-        # Pack this bounded remainder in parallel when it spans multiple logical batches.
-        tail_config = config if len(remainder) > config.logical_batch_size else replace(config, loader_workers=0)
-        for logical in batches(remainder, vocabulary, tail_config, None if first_only else skip,
-                               first_only=first_only, cleaned=hasattr(shards, "runs")):
-            yield [([replace(item, macro=None, _lengths=None) for item in items], prepared)
-                   for items, prepared in logical]
+        if short_batch is not None:
+            yield short_batch
     finally:
         for receiver in receivers:
             receiver.close()
+        for receiver, sender in remainders:
+            receiver.close()
+            sender.close()
         # The feeders and their packers go together; what they still had in flight is
         # released with them.
-        producers |= _group_members(process.pid for process in feeders)
         end(feeders)
-        _release_shared(producers)
+        try:
+            _release_shared(entry.name for entry in producers.iterdir())
+        finally:
+            registry.cleanup()

@@ -515,6 +515,7 @@ def unpack(messages, tables):
         host_rules=host_rules,
         in_combat=field(GLOBAL.index("in_combat")).bool(),
         phase_mode=phase_mode,
+        host_in_combat=host_in_combat.astype(bool),
     )
     legal = _padded(slots, field(GLOBAL.index("legal")).bool())
     return Decisions(batch, legal), sorted(

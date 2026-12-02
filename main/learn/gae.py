@@ -1,6 +1,6 @@
 """Two decision clocks over the same native reward ledger."""
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 import math
 import random
@@ -126,37 +126,66 @@ def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None):
         return _price(waves, size, seed, scorer, reward_version=model.config.reward_version)
 
 
+# Processes that decode the waves' shards for their scalars: a round has about 20 shards,
+# a shard takes about 2 s, and each process holds one decoded shard at a time.
+DECODE_WORKERS = 16
+
+
+GAE_SCALARS_FILE = "gae-scalars.jsonl.gz"
+
+
+def _extract_run_scalars(run, reward_version):
+    key = run["run_id"]
+    if run["reward_version"] != reward_version:
+        raise ValueError(f"Duplicate episode or incompatible rewards in {key}")
+    if run.get("value_target_version") != value_target_version(reward_version):
+        raise ValueError("PPO combat labels and frozen outside critic must use the same target contract")
+    practice_mode = run.get("outcome") in ("practice_win", "practice_loss")
+    frame = None
+    if run.get("victory") is None and not practice_mode:
+        frame = run.get("bootstrap_frame")
+        if run.get("outcome") != "reached" or frame is None:
+            raise ValueError("A truncated trajectory needs the next map frame")
+    macros = [
+        dict(
+            act=m["act"],
+            phase=m.get("phase"),
+            fight=m.get("fight"),
+            reward=m["reward"],
+            sampled_value=m["sampled_value"],
+        )
+        for m in run["macros"]
+    ]
+    fights = sorted({m["fight"] for m in macros if m["fight"] is not None})
+    boundaries = {f: run["value_boundaries"][str(f)] for f in fights}
+    return key, run.get("character"), macros, practice_mode, frame, boundaries
+
+
 def _read_wave_shard(args):
     from main.data.shards import RunShards
     path, names, reward_version = args
     shards = RunShards(path)
-    out = []
-    for run in shards.runs(names):
-        key = run["run_id"]
-        if run["reward_version"] != reward_version:
-            raise ValueError(f"Duplicate episode or incompatible rewards in {key}")
-        if run.get("value_target_version") != value_target_version(reward_version):
-            raise ValueError("PPO combat labels and frozen outside critic must use the same target contract")
-        practice_mode = run.get("outcome") in ("practice_win", "practice_loss")
-        frame = None
-        if run.get("victory") is None and not practice_mode:
-            frame = run.get("bootstrap_frame")
-            if run.get("outcome") != "reached" or frame is None:
-                raise ValueError("A truncated trajectory needs the next map frame")
-        macros = [
-            dict(
-                act=m["act"],
-                phase=m.get("phase"),
-                fight=m.get("fight"),
-                reward=m["reward"],
-                sampled_value=m["sampled_value"],
-            )
-            for m in run["macros"]
-        ]
-        fights = sorted({m["fight"] for m in macros if m["fight"] is not None})
-        boundaries = {f: run["value_boundaries"][str(f)] for f in fights}
-        out.append((key, run.get("character"), macros, practice_mode, frame, boundaries))
-    return out
+    return [_extract_run_scalars(run, reward_version) for run in shards.runs(names)]
+
+
+def _read_wave_scalars(path, expected_ids, reward_version):
+    """Fast path: read compact GAE scalar summaries written alongside shards when complete."""
+    import gzip
+    from pathlib import Path
+    import orjson
+
+    scalar_path = Path(path) / GAE_SCALARS_FILE
+    if not scalar_path.is_file() or scalar_path.stat().st_size == 0:
+        return None
+    by_id = {}
+    with gzip.open(scalar_path, "rb") as stream:
+        for line in stream:
+            if line:
+                row = orjson.loads(line)
+                by_id[row["run_id"]] = row
+    if len(by_id) < len(expected_ids) or not all(rid in by_id for rid in expected_ids):
+        return None
+    return [_extract_run_scalars(by_id[rid], reward_version) for rid in expected_ids]
 
 
 def _fight_outcome(record):
@@ -168,24 +197,27 @@ def _fight_outcome(record):
 
 def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
     """Targets remain on their native reward scale across all waves in an update."""
-    from concurrent.futures import ProcessPoolExecutor
     import os
     from main.data.shards import RunShards
     from main.learn.advantage import write
-    from main.learn.loader import forkserver_context
+    from main.learn.loader import process_pool
 
     jobs = []
+    fast_waves = []
     for name, path in waves.items():
-        for names in RunShards(path).window_names(shards=1):
-            jobs.append((name, path, names))
-    workers = min(8, os.cpu_count() or 1, len(jobs))
+        run_shards = RunShards(path)
+        expected_ids = [row["run_id"] for row in run_shards.rows]
+        fast = _read_wave_scalars(path, expected_ids, reward_version) if expected_ids else None
+        if fast is not None:
+            fast_waves.append((name, fast))
+        else:
+            for names in run_shards.window_names(shards=1):
+                jobs.append((name, path, names))
+    workers = min(DECODE_WORKERS, os.cpu_count() or 1, len(jobs))
     shards = [(p, n, reward_version) for _, p, n in jobs]
-    if workers > 1:
-        ctx = forkserver_context()
-        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-            decoded = list(pool.map(_read_wave_shard, shards))
-    else:
-        decoded = [_read_wave_shard(shard) for shard in shards]
+    if hasattr(scorer, "start"):
+        # The engines start while the shards are decoded.
+        scorer.start()
 
     runs, by_wave = {}, {name: [] for name in waves}
     wave_runs = []
@@ -193,7 +225,9 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
     fight_items = []
     fight_outcomes = {}
     seen_keys = set()
-    for (name, _, _), shard_runs in zip(jobs, decoded):
+
+    def _consume(name, shard_runs):
+        first = len(fight_items)
         for key, character, macros, practice_mode, frame, boundaries in shard_runs:
             if key in seen_keys:
                 raise ValueError(f"Duplicate episode or incompatible rewards in {key}")
@@ -211,15 +245,36 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
             fight_outcomes[key] = {i: outcomes[m["fight"]] for i, m in enumerate(macros) if m["fight"] in outcomes}
             wave_runs.append((key, character, macros, practice_mode, boot_slot, fight_slots))
             by_wave[name].append(key)
+        return fight_items[first:]
+
+    def parts():
+        """The fight records of each shard in order, as soon as it is decoded."""
+        for name, shard_runs in fast_waves:
+            yield _consume(name, shard_runs)
+        if not jobs:
+            return
+        with ExitStack() as decoding:
+            if workers > 1:
+                pool = decoding.enter_context(process_pool(workers))
+                decoded = pool.map(_read_wave_shard, shards)
+            else:
+                decoded = map(_read_wave_shard, shards)
+            for (name, _, _), shard_runs in zip(jobs, decoded):
+                yield _consume(name, shard_runs)
+
+    with closing(parts()) as decoded:
+        if hasattr(scorer, "score_parts"):
+            # The fights' map saves are read while the later shards are still being decoded.
+            fight_values = scorer.score_parts(decoded)
+        else:
+            for _ in decoded:
+                pass
+            fight_values = (
+                scorer.score_many(fight_items)
+                if hasattr(scorer, "score_many")
+                else [scorer.score(rec) for rec in fight_items]
+            ) if fight_items else []
     boot_values = scorer.map_values(bootstraps) if bootstraps else []
-    if fight_items:
-        fight_values = (
-            scorer.score_many(fight_items)
-            if hasattr(scorer, "score_many")
-            else [scorer.score(rec) for rec in fight_items]
-        )
-    else:
-        fight_values = []
     for key, character, macros, practice_mode, boot_slot, fight_slots in wave_runs:
         bootstrap = 0. if boot_slot is None else boot_values[boot_slot]
         labels = {f: fight_values[slot] for f, slot in fight_slots.items()}

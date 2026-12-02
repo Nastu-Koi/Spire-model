@@ -13,10 +13,12 @@ the round a second time.
 
 import gzip
 import json
+import orjson
 
 from main.env.protocol import fingerprint
 
 FILE = "decisions.jsonl.gz"
+GAE_FILE = "gae-scalars.jsonl.gz"
 # The trailing sampled_value is present only for valued outside decisions.
 FIELDS = ("index", "key", "action", "act", "floor", "hp", "max_hp", "gold", "deck", "relics", "potions",
           "fight", "phase", "sampled_value")
@@ -110,3 +112,45 @@ def entries(path):
     on with after it was cut off) has two lines: the later is the one that stands."""
     with gzip.open(path, "rt", encoding="utf-8") as stream:
         yield from map(json.loads, stream)
+
+
+def gae_line(run):
+    """Compact scalar summary of a sampled run for GAE pricing, avoiding full-frame decoding."""
+    if run.get("value_boundaries") is None or "reward_version" not in run:
+        return None
+    raw_macros = run.get("macros", ())
+    if not all("act" in m and "reward" in m and "sampled_value" in m for m in raw_macros):
+        return None
+    macros = [
+        dict(
+            act=m["act"],
+            phase=m.get("phase"),
+            fight=m.get("fight"),
+            reward=m["reward"],
+            sampled_value=m["sampled_value"],
+        )
+        for m in raw_macros
+    ]
+    fights = sorted({m["fight"] for m in macros if m["fight"] is not None})
+    boundaries = {str(f): run["value_boundaries"][str(f)] for f in fights if str(f) in run["value_boundaries"]}
+    payload = dict(
+        run_id=run["run_id"],
+        character=run.get("character"),
+        reward_version=run.get("reward_version"),
+        value_target_version=run.get("value_target_version"),
+        outcome=run.get("outcome"),
+        victory=run.get("victory"),
+        bootstrap_frame=run.get("bootstrap_frame"),
+        macros=macros,
+        value_boundaries=boundaries,
+    )
+    raw = orjson.dumps(payload) + b"\n"
+    return gzip.compress(raw, compresslevel=1, mtime=0)
+
+
+def gae_entries(path):
+    """Read compact GAE scalar summaries written alongside a wave's shards."""
+    with gzip.open(path, "rb") as stream:
+        for line in stream:
+            if line:
+                yield orjson.loads(line)

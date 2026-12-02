@@ -839,10 +839,12 @@ class PolicyNetwork(nn.Module):
             return checkpoint(block, h, valid, bias, use_reentrant=False)
         return block(h, valid, bias)
 
-    def value_from_state(self, state, in_combat, private=None, *, public=None, public_valid=None, with_aux=False):
+    def value_from_state(self, state, in_combat, private=None, *, public=None, public_valid=None, with_aux=False,
+                         any_combat=None):
         if self.config.asymmetric_value:
             return self.value_head(
-                state, in_combat, private, public=public, public_valid=public_valid, with_aux=with_aux
+                state, in_combat, private, public=public, public_valid=public_valid, with_aux=with_aux,
+                any_combat=any_combat,
             )
         return self.value_head(state)
 
@@ -1062,7 +1064,8 @@ class PolicyNetwork(nn.Module):
                 result.append(aux)
         return tuple(result)
 
-    def choose(self, decisions, *, sample=True, temperature=1.0, distributions=False, value_rows=None, value_private=None):
+    def choose(self, decisions, *, sample=True, temperature=1.0, distributions=False, value_rows=None, value_private=None,
+               value_any_combat=None):
         """One action for every decision of a packed batch, in a single pass.
 
         Returns the chosen slot, its log-probability and its log-probability at
@@ -1070,7 +1073,9 @@ class PolicyNetwork(nn.Module):
         log-probability at the decision's temperature [decisions, slots] (−inf off its
         legal slots): drawn from the scores divided by
         `temperature` (one number, or one per decision), or the most likely slot
-        when not sampling. With value_rows, append the values of those rows in order.
+        when not sampling. With value_rows, append the values of those rows in order;
+        `value_any_combat` says on the host whether any of them is in combat (else the
+        batch's `phase_mode` when it settles it, else the critic asks the device).
         """
         batch = decisions.batch
         hidden = self.hidden(batch)
@@ -1106,9 +1111,11 @@ class PolicyNetwork(nn.Module):
         if value_rows is not None:
             public = hidden.index_select(0, value_rows)
             public_valid = self._public_valid(public, batch.lengths.index_select(0, value_rows))
+            if value_any_combat is None:
+                value_any_combat = {"combat": True, "outside": False}.get(phase_mode)
             chosen += (self.value_from_state(
                 state.index_select(0, value_rows), batch.in_combat.index_select(0, value_rows),
-                value_private, public=public, public_valid=public_valid,
+                value_private, public=public, public_valid=public_valid, any_combat=value_any_combat,
             ),)
         laps("network_heads")
         return chosen

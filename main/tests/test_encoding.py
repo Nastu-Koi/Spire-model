@@ -130,6 +130,35 @@ def test_adjacent_large_numbers_stay_distinct():
     assert (a - b).abs().max() > 1e-3
 
 
+def test_field_tensors_pad_each_row_with_its_own_fields_in_order():
+    from main.encoding.fields import NUMBER_WIDTH, attributes, field_tensors
+
+    rows = [fields_of(x) for x in ({"entity_type": "enemy", "hp": 12, "block": 40, "hit_ratio": 1 / 3},
+                                   {},
+                                   {"entity_type": "player", "gold": 2 ** 25 + 1, "max_hp": 80})]
+    vocabulary = row_vocabulary(rows)
+
+    def nested(rows, width):
+        # Row by row, as nested lists: what the packed tensors must equal.
+        pad = [width - len(row) for row in rows]
+        return (
+            torch.tensor([[vocabulary.encode(f.symbol) for f in row] + [0] * p for row, p in zip(rows, pad)],
+                         dtype=torch.long).reshape(len(rows), width),
+            torch.tensor([[vocabulary.fields.encode(f.name) for f in row] + [0] * p for row, p in zip(rows, pad)],
+                         dtype=torch.long).reshape(len(rows), width),
+            torch.tensor([[attributes(f) for f in row] + [(0,) * NUMBER_WIDTH] * p for row, p in zip(rows, pad)],
+                         dtype=torch.float32).reshape(len(rows), width, NUMBER_WIDTH),
+            torch.tensor([[True] * len(row) + [False] * p for row, p in zip(rows, pad)],
+                         dtype=torch.bool).reshape(len(rows), width),
+        )
+
+    for subset, width in ((rows, None), (rows, 9), (rows[1:2], None), ([], None), ([], 4)):
+        expected = nested(subset, max(map(len, subset), default=1) if width is None else width)
+        packed = field_tensors(subset, vocabulary, width)
+        for got, want in zip(packed, expected):
+            assert got.dtype == want.dtype and got.shape == want.shape and torch.equal(got, want)
+
+
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_field_input_matches_eager_bits():

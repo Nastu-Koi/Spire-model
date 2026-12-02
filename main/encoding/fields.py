@@ -6,12 +6,15 @@ and rows packed into tensors (`field_tensors`)."""
 import math
 from functools import lru_cache
 from dataclasses import dataclass
+from itertools import chain
+
+import numpy as np
 
 from main.env.protocol import ProtocolError
 from main.encoding.frames import CARD_PLAY_COUNTERS, COMBAT_COUNTERS, REFERENCE_FIELDS, RELIC_FLASH_COUNTERS, TARGET_HIT_COUNTERS
 
 
-@dataclass
+@dataclass(slots=True)
 class Field:
     name: str
     symbol: str
@@ -37,57 +40,65 @@ _SKIP_FIELDS = frozenset(
 
 def fields_of(value, prefix=""):
     fields = []
-    known = value.get("known_masks", {}) if isinstance(value, dict) else {}
-    applicable = value.get("applicable_masks", {}) if isinstance(value, dict) else {}
-    if isinstance(value, dict):
+    if type(value) is dict or isinstance(value, dict):
+        known = value.get("known_masks")
+        applicable = value.get("applicable_masks")
+        has_masks = bool(known or applicable)
         for key in sorted(value):
             if key in _SKIP_FIELDS:
                 continue
             item = value[key]
             name = f"{prefix}.{key}" if prefix else key
-            if known.get(key) is False:
-                item = {"known": False, "applicable": applicable.get(key, True)}
-            if applicable.get(key) is False:
-                item = {"known": False, "applicable": False}
-            if isinstance(item, dict) and (
-                "value" in item
-                or item.get("known") is False
-                or item.get("applicable") is False
-            ):
-                fields.append(
-                    scalar_field(
-                        name,
-                        item.get("value"),
-                        item.get("known", True),
-                        item.get("applicable", True),
+            if has_masks:
+                if known and known.get(key) is False:
+                    item = {"known": False, "applicable": applicable.get(key, True) if applicable else True}
+                if applicable and applicable.get(key) is False:
+                    item = {"known": False, "applicable": False}
+            t = type(item)
+            if t is dict:
+                if (
+                    "value" in item
+                    or item.get("known") is False
+                    or item.get("applicable") is False
+                ):
+                    fields.append(
+                        scalar_field(
+                            name,
+                            item.get("value"),
+                            item.get("known", True),
+                            item.get("applicable", True),
+                        )
                     )
-                )
-            elif isinstance(item, (dict, list)):
+                else:
+                    fields.extend(fields_of(item, name))
+            elif t is list or isinstance(item, (dict, list)):
                 fields.extend(fields_of(item, name))
             else:
                 fields.append(scalar_field(name, item))
-        for key in sorted((known.keys() | applicable.keys()) - value.keys()):
-            # Unknown references must differ from roles which do not apply.
-            name = f"{prefix}.{key}" if prefix else key
-            fields.append(
-                scalar_field(
-                    name,
-                    True if known.get(key) else None,
-                    known.get(key, False),
-                    applicable.get(key, True),
-                )
-            )
-    elif isinstance(value, list):
-        for (
-            item
-        ) in (
-            value
-        ):  # Unordered repeated fields retain multiplicity, no index embedding.
-            fields.extend(
-                fields_of(item, prefix)
-                if isinstance(item, (dict, list))
-                else [scalar_field(prefix, item)]
-            )
+        if has_masks:
+            missing = (set(known) if known else set()) | (set(applicable) if applicable else set())
+            missing -= value.keys()
+            if missing:
+                k_dict = known or {}
+                a_dict = applicable or {}
+                for key in sorted(missing):
+                    # Unknown references must differ from roles which do not apply.
+                    name = f"{prefix}.{key}" if prefix else key
+                    fields.append(
+                        scalar_field(
+                            name,
+                            True if k_dict.get(key) else None,
+                            k_dict.get(key, False),
+                            a_dict.get(key, True),
+                        )
+                    )
+    elif type(value) is list or isinstance(value, list):
+        for item in value:
+            # Unordered repeated fields retain multiplicity, no index embedding.
+            if type(item) is dict or type(item) is list or isinstance(item, (dict, list)):
+                fields.extend(fields_of(item, prefix))
+            else:
+                fields.append(scalar_field(prefix, item))
     return fields or [scalar_field(prefix or "empty", None)]
 
 
@@ -114,7 +125,7 @@ class FieldRow(list):
     beside them (`row_digest`): a row is shared by every frame of a run that shows the
     entity, so its digest is taken once."""
 
-    __slots__ = ("digest",)
+    __slots__ = ("digest", "_encoded")
 
 
 class ContentKey:
@@ -239,27 +250,76 @@ def _attributes(path, number):
 NUMBER_WIDTH = 8
 
 
+def _encode_row(row, vocabulary):
+    m = len(row)
+    sym_lookup = vocabulary.lookup
+    fld_lookup = vocabulary.fields.lookup
+    ids = np.empty(m, dtype=np.int64)
+    kinds = np.empty(m, dtype=np.int64)
+    nums = np.empty((m, NUMBER_WIDTH), dtype=np.float32)
+    unk_syms = None
+    unk_flds = None
+    for j, f in enumerate(row):
+        sid = sym_lookup.get(f.symbol)
+        if sid is None:
+            sid = vocabulary.encode(f.symbol)
+            if unk_syms is None:
+                unk_syms = []
+            unk_syms.append("symbol:" + f.symbol)
+        ids[j] = sid
+        kid = fld_lookup.get(f.name)
+        if kid is None:
+            kid = vocabulary.fields.encode(f.name)
+            if unk_flds is None:
+                unk_flds = []
+            unk_flds.append(f.name)
+        kinds[j] = kid
+        nums[j] = _attributes(f.name, f.number)
+    return ids, kinds, nums, tuple(unk_syms) if unk_syms else (), tuple(unk_flds) if unk_flds else ()
+
+
 def field_tensors(rows, vocabulary, width=None):
     """Pack field rows into (symbol ids, field-name ids, numbers, mask) on the CPU,
     padded to `width` (the longest row's, unless told)."""
     import torch
 
-    width = max(map(len, rows), default=1) if width is None else width
-    raw_ids, raw_kinds, raw_nums, raw_mask = [], [], [], []
-    symbol, name = vocabulary.encode, vocabulary.fields.encode
-    for row in rows:
-        pad = width - len(row)
-        raw_ids.append([symbol(f.symbol) for f in row] + [0] * pad)
-        raw_kinds.append([name(f.name) for f in row] + [0] * pad)
-        raw_nums.append([attributes(f) for f in row] + [(0,) * NUMBER_WIDTH] * pad)
-        raw_mask.append([True] * len(row) + [False] * pad)
     n = len(rows)
-    return (
-        torch.tensor(raw_ids, dtype=torch.long).reshape(n, width),
-        torch.tensor(raw_kinds, dtype=torch.long).reshape(n, width),
-        torch.tensor(raw_nums, dtype=torch.float32).reshape(n, width, NUMBER_WIDTH),
-        torch.tensor(raw_mask, dtype=torch.bool).reshape(n, width),
-    )
+    if width is None:
+        width = max(map(len, rows), default=1)
+    ids = np.zeros((n, width), dtype=np.int64)
+    kinds = np.zeros((n, width), dtype=np.int64)
+    numbers = np.zeros((n, width, NUMBER_WIDTH), dtype=np.float32)
+    mask = np.zeros((n, width), dtype=bool)
+    vdigest = vocabulary.digest
+    unk_sym_set = vocabulary._unknown_symbols
+    fld_encode = vocabulary.fields.encode
+    for i, row in enumerate(rows):
+        m = len(row)
+        if not m:
+            continue
+        if type(row) is FieldRow:
+            cache = getattr(row, "_encoded", None)
+            if cache is None:
+                cache = {}
+                row._encoded = cache
+            entry = cache.get(vdigest)
+            if entry is None:
+                entry = _encode_row(row, vocabulary)
+                cache[vdigest] = entry
+            else:
+                if entry[3]:
+                    unk_sym_set.update(entry[3])
+                if entry[4]:
+                    for name in entry[4]:
+                        fld_encode(name)
+            r_ids, r_kinds, r_nums = entry[0], entry[1], entry[2]
+        else:
+            r_ids, r_kinds, r_nums, _, _ = _encode_row(row, vocabulary)
+        ids[i, :m] = r_ids
+        kinds[i, :m] = r_kinds
+        numbers[i, :m] = r_nums
+        mask[i, :m] = True
+    return torch.from_numpy(ids), torch.from_numpy(kinds), torch.from_numpy(numbers), torch.from_numpy(mask)
 
 
 def forget():

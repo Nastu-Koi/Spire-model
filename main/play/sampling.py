@@ -230,6 +230,7 @@ def _shard_line(run):
     with_steps = steps if len(steps) == sum(bool(m.get("steps")) for m in run["macros"]) else None
     return dict(member=line, phases=phases,
                 digest=None if unreadable else digests.line(run, decisions, steps=with_steps),
+                gae_scalars=digests.gae_line(run),
                 stored_steps=sum(len(macro["steps"]) for macro in run["macros"] if "steps" in macro))
 
 
@@ -661,8 +662,13 @@ class Samplers:
             requested = [row for row, entry in enumerate(tagged) if entry[3]]
             value_rows = on_device(torch.tensor(requested), network.device) if requested else None
             private = pad_private([tagged[i][4] for i in requested])
+            # Whether a value row is in combat, from the host's flags: asking the device would
+            # make the host wait for the pass so far (one decision a message, so rows are entries).
+            host_in_combat = decisions.batch.host_in_combat
+            value_any_combat = bool(host_in_combat[requested].any()) if requested and host_in_combat is not None else None
             chosen = network.choose(decisions, sample=sample, distributions=sample, temperature=temperatures,
-                                    value_rows=value_rows, value_private=on_device(private, network.device) if private is not None else None)
+                                    value_rows=value_rows, value_private=on_device(private, network.device) if private is not None else None,
+                                    value_any_combat=value_any_combat)
             # One transfer for the whole pass: chosen slot, drawn/base log-probabilities,
             # optional baseline, then the distribution for PPO's KL.
             columns = [column.float().unsqueeze(1) for column in chosen[:3]]

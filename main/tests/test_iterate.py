@@ -253,3 +253,14 @@ def test_split_phase_heads_clones_with_zero_drift_and_routes_gradients():
         eager_out = cloned.choose(dec_eager, sample=False, distributions=True)
         wire_out = cloned.choose(unpacked, sample=False, distributions=True)
     torch.testing.assert_close(wire_out[3], eager_out[3], rtol=1e-5, atol=1e-5)
+
+    # The host keeps the combat flags, so a pass's values need not ask the device whether
+    # any of their rows is in combat; told so, the critic gives the same values.
+    assert unpacked.batch.host_in_combat.tolist() == [False, True]
+    rows = torch.tensor([0, 1])
+    with torch.no_grad():
+        asked = cloned.choose(unpacked, sample=False, value_rows=rows)[-1]
+        told = cloned.choose(unpacked, sample=False, value_rows=rows, value_any_combat=True)[-1]
+        outside = cloned.choose(unpacked, sample=False, value_rows=rows[:1], value_any_combat=False)[-1]
+    assert torch.equal(told, asked)
+    torch.testing.assert_close(outside, asked[:1])

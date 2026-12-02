@@ -137,7 +137,7 @@ def test_the_time_an_update_waits_for_its_batch_is_told_apart_from_its_duration(
     assert metrics["wait_seconds"] <= metrics["duration_seconds"]
 
 
-def test_the_loaders_feeders_yield_the_processor_to_the_trainer():
+def test_the_loaders_feeders_yield_the_processor_to_the_trainer(tmp_path):
     """A feeder (and so the workers it forks) runs at a higher niceness than the
     trainer, whose thread launching the step's kernels competes with dozens of them."""
     import multiprocessing
@@ -148,18 +148,22 @@ def test_the_loaders_feeders_yield_the_processor_to_the_trainer():
 
     context = multiprocessing.get_context("fork")
     receiver, sender = context.Pipe(duplex=False)
+    remains, remaining = context.Pipe(duplex=False)
     told, telling = context.Pipe(duplex=False)
 
-    def report(connection, back):
-        # No windows: the feeder sets itself up, says it is done and returns.
-        loader._feed(connection, None, (0, []), None, None, TrainConfig(), False, 0)
+    def report(connection, remainder, back):
+        # No windows: the feeder sets itself up, sends its empty remainder, says it is
+        # done and returns.
+        loader._feed(connection, remainder, tmp_path, None, (0, []), None, None, TrainConfig(), False, 0)
         back.send(os.getpriority(os.PRIO_PROCESS, 0))
 
-    process = context.Process(target=report, args=(sender, telling))
+    process = context.Process(target=report, args=(sender, remaining, telling))
     process.start()
     sender.close()
+    remaining.close()
     telling.close()
     assert receiver.recv() == ("done", 0)
+    assert remains.recv() == []
     niceness = told.recv()
     process.join(timeout=30)
     assert process.exitcode == 0

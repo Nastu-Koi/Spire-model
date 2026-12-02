@@ -114,6 +114,62 @@ def forget():
     _RULE_CHANNELS.clear()
 
 
+_SKIP_COMPONENT_KEYS = frozenset(
+    {"semantic_program", "program", "known_masks", "applicable_masks"}
+)
+
+
+def _extract_components(container, owner_entity, entity_index, additions, added_effects, empty, prefix=""):
+    to_modify = None
+    for key, value in container.items():
+        t = type(value)
+        if t is not dict and t is not list:
+            continue
+        if key in _SKIP_COMPONENT_KEYS or key.endswith("_refs"):
+            continue
+        if t is dict:
+            if "value" not in value and value.get("known") is not False:
+                if to_modify is None:
+                    to_modify = []
+                to_modify.append((key, True, value))
+        elif value:
+            for x in value:
+                if type(x) is dict or isinstance(x, dict):
+                    if to_modify is None:
+                        to_modify = []
+                    to_modify.append((key, False, value))
+                    break
+    if not to_modify:
+        return
+    for key, is_dict, value in to_modify:
+        path = f"{prefix}.{key}" if prefix else key
+        if is_dict:
+            copied = dict(value)
+            container[key] = copied
+            _extract_components(copied, owner_entity, entity_index, additions, added_effects, empty, path)
+        else:
+            scalars = [x for x in value if not isinstance(x, dict)]
+            if scalars:
+                container[key] = scalars
+            else:
+                container.pop(key)
+            owner = owner_entity.setdefault("ref", f"encoding-owner:{entity_index}")
+            for child in value:
+                if isinstance(child, dict):
+                    child = dict(child)
+                    if "entity_type" in child:
+                        child["component_type"] = child.pop("entity_type")
+                    child.update(
+                        entity_type="entity_component",
+                        component_kind=path,
+                        owner_ref=owner,
+                        ref=f"encoding-child:{len(additions)}",
+                    )
+                    additions.append(child)
+                    added_effects.append(empty)
+                    _extract_components(child, owner_entity, entity_index, additions, added_effects, empty, path)
+
+
 def enrich(
     entities,
     effects,
@@ -181,48 +237,7 @@ def enrich(
                 else {"known": False}
             )
 
-        def components(container, prefix=""):
-            for key, value in list(container.items()):
-                path = f"{prefix}.{key}" if prefix else key
-                if key in {
-                    "semantic_program",
-                    "program",
-                    "known_masks",
-                    "applicable_masks",
-                } or key.endswith("_refs"):
-                    continue
-                if (
-                    isinstance(value, dict)
-                    and "value" not in value
-                    and value.get("known") is not False
-                ):
-                    container[key] = dict(value)
-                    components(container[key], path)
-                elif isinstance(value, list) and any(
-                    isinstance(x, dict) for x in value
-                ):
-                    scalars = [x for x in value if not isinstance(x, dict)]
-                    if scalars:
-                        container[key] = scalars
-                    else:
-                        container.pop(key)
-                    owner = e.setdefault("ref", f"encoding-owner:{i}")
-                    for child in value:
-                        if isinstance(child, dict):
-                            child = dict(child)
-                            if "entity_type" in child:
-                                child["component_type"] = child.pop("entity_type")
-                            child.update(
-                                entity_type="entity_component",
-                                component_kind=path,
-                                owner_ref=owner,
-                                ref=f"encoding-child:{len(additions)}",
-                            )
-                            additions.append(child)
-                            added_effects.append(empty)
-                            components(child, path)
-
-        components(e)
+        _extract_components(e, e, i, additions, added_effects, empty)
         program = effects[i]
         own_program = e.get("semantic_program") or e.get("program")
         channel = (

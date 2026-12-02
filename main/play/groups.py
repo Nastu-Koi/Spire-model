@@ -73,12 +73,13 @@ class WaveWriter:
         if resume and self.pending.exists():
             pending = json.loads(self.pending.read_text())
             if not self.shards.rows or self.shards.rows[-1]["run_id"] != pending["run_id"]:
-                for name in (digests.FILE, FIGHT_FILE):
+                for name in (digests.FILE, digests.GAE_FILE, FIGHT_FILE):
                     if name in pending["offsets"]:
                         with (self.directory / name).open("r+b") as stream:
                             stream.truncate(pending["offsets"][name])
             self.pending.unlink()
         self.digests = (self.directory / digests.FILE).open("ab" if resume else "wb")
+        self.gae_scalars = (self.directory / digests.GAE_FILE).open("ab" if resume else "wb")
         self.outcomes, self.failed, self.phases = Counter(), Counter(), Counter()
         self.groups = set()
         # Each ascension's finished segments and their outcomes.
@@ -122,7 +123,7 @@ class WaveWriter:
             directory.mkdir(exist_ok=True)
             (directory / (run_id.replace(":", "-") + ".json.gz")).write_bytes(member)
             return
-        _, run_id, maps, member, row, stored_steps, contract, digest_bytes, records = task
+        _, run_id, maps, member, row, stored_steps, contract, digest_bytes, gae_bytes, records = task
         if maps:
             directory = self.directory / "maps" / run_id.replace(":", "-")
             directory.mkdir(parents=True, exist_ok=True)
@@ -131,6 +132,8 @@ class WaveWriter:
         offsets = {}
         if digest_bytes is not None:
             offsets[digests.FILE] = self.digests.tell()
+        if gae_bytes is not None:
+            offsets[digests.GAE_FILE] = self.gae_scalars.tell()
         if self.fights is not None and records:
             offsets[FIGHT_FILE] = self.fights.stream.tell()
         if offsets:
@@ -140,6 +143,9 @@ class WaveWriter:
         if digest_bytes is not None:
             self.digests.write(digest_bytes)
             self.digests.flush()
+        if gae_bytes is not None:
+            self.gae_scalars.write(gae_bytes)
+            self.gae_scalars.flush()
         if self.fights is not None and records is not None:
             self.fights.add(records)
         self.shards.write(member, row, stored_steps, contract)
@@ -182,6 +188,7 @@ class WaveWriter:
             run["stored_steps"],
             run["contract"],
             run.get("digest"),
+            run.get("gae_scalars"),
             records,
         )
         if self._queue is not None:
@@ -207,6 +214,7 @@ class WaveWriter:
         finally:
             self.shards.close()
             self.digests.close()
+            self.gae_scalars.close()
             if self.fights is not None:
                 self.fights.close()
 

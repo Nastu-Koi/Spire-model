@@ -39,11 +39,22 @@ def symbols():
 
 
 def visible_id(entity, field="content_id"):
-    if (any(entity.get(flag) is False for flag in ("known", "revealed", "applicable"))
-            or any((entity.get(mask) or {}).get(field) is False for mask in ("known_masks", "applicable_masks"))):
-        return None
     value = entity.get(field)
-    return value if isinstance(value, str) else None
+    if type(value) is not str:
+        return None
+    if (
+        entity.get("known") is False
+        or entity.get("revealed") is False
+        or entity.get("applicable") is False
+    ):
+        return None
+    km = entity.get("known_masks")
+    if km and km.get(field) is False:
+        return None
+    am = entity.get("applicable_masks")
+    if am and am.get(field) is False:
+        return None
+    return value
 
 
 def add_labels(entity):

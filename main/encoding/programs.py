@@ -2,12 +2,12 @@
 parsed into typed nodes and edges (`Effect`, `effect_tree`, `entity_program`) and
 cached by content."""
 
-import json
+import orjson
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 
 from main.encoding import operations
-from main.encoding.fields import ContentKey, Field, content_digest, fields_of
+from main.encoding.fields import ContentKey, Field, FieldRow, content_digest, fields_of
 
 
 @dataclass
@@ -49,15 +49,15 @@ class Effect:
 
 def effect_tree(program):
     """Return a bounded cached parse tree; callers treat Effect as immutable."""
-    encoded = json.dumps(
-        program, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
+    if not program:
+        return _EMPTY_EFFECT
+    encoded = orjson.dumps(program, option=orjson.OPT_SORT_KEYS)
     return _effect_tree_cached(encoded)
 
 
 @lru_cache(maxsize=8192)
 def _effect_tree_cached(encoded):
-    program = json.loads(encoded)
+    program = orjson.loads(encoded)
     effect = Effect()
 
     def visit(obj, path, parent=None, scope=None):
@@ -81,7 +81,7 @@ def _effect_tree_cached(encoded):
             # Variable names are resolved as program-local identities, not vocab tokens.
             own["variable"] = True
         own["program_role"] = path
-        effect.nodes.append(fields_of(own))
+        effect.nodes.append(FieldRow(fields_of(own)))
         if parent is not None:
             effect.edges.append((parent, index, "program_child"))
             effect.edges.append((index, parent, "program_parent"))
@@ -118,6 +118,9 @@ def _effect_tree_cached(encoded):
             for j in refs:
                 effect.edges.append((i, j, "same_variable"))
     return effect
+
+
+_EMPTY_EFFECT = _effect_tree_cached(b"null")
 
 
 def entity_program(entity, *, shared_effects=operations.VERSION, compact=False, alpha=False):
