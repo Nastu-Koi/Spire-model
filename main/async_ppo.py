@@ -256,6 +256,7 @@ def run_actor(output, settings, device, iterations, *, ipc_dir, max_lag: int = 1
                 if new_ver > policy_version:
                     policy_version = new_ver
                     actor_weight_round = new_round
+                    pool.clear_tables()
 
                 directory = output / f"round-{number:04d}"
                 if dist_ctx.is_main:
@@ -327,7 +328,6 @@ def run_actor(output, settings, device, iterations, *, ipc_dir, max_lag: int = 1
                         )
                     _wave(pool, runner, directory / "practice", jobs, practice_mode=True, timings=wave_timings, dist_ctx=dist_ctx)
                     waves["practice"] = directory / "practice"
-                pool.clear_tables()
                 collected = time.monotonic()
                 barrier(dist_ctx)
                 if dist_ctx.is_main:

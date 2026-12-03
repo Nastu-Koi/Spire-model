@@ -635,6 +635,21 @@ def test_the_shard_line_of_a_run_goes_to_on_run_and_is_not_kept(tmp_path):
     assert all(run["status"] == "complete" and "member" not in run for run in played)
 
 
+def test_clear_tables_resets_worker_sent_table_with_same_policy_digest(tmp_path):
+    from main.play.rollout import assign
+
+    _, runner, seeds = setup_round()
+    jobs = assign(seeds, tmp_path / "round")
+    with samplers(runner, engines=4, processes=2) as pool:
+        first = pool.collect(runner, jobs, sample=True,
+                             layout=dict(trajectory=False, journal=False, combat_frames=False))
+        pool.clear_tables()
+        second = pool.collect(runner, jobs, sample=True,
+                              layout=dict(trajectory=False, journal=False, combat_frames=False))
+    assert all(run["status"] == "complete" for run in first)
+    assert all(run["status"] == "complete" for run in second)
+
+
 
 
 

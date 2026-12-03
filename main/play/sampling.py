@@ -295,15 +295,15 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
                 release_memory()
                 send(("rested", None))
                 continue
-            settings, digest, jobs, sample, layout = message
+            settings, digest, tables_epoch, jobs, sample, layout = message
             # Where this process's time goes in the round (`_Timing`).
             began = clock.totals()
             runner = RolloutRunner(model, vocabulary, **settings)
             # Hashed once by the collecting process, not here from weights that are
             # not this process's to read.
             runner._digest = digest
-            # Reuse the encoder tables across waves that share the same policy weights and precision.
-            key = (digest, settings["precision"])
+            # Reuse the encoder tables across waves that share the same policy weights, precision and table epoch.
+            key = (digest, settings["precision"], tables_epoch)
             if sent is None or sent_key != key:
                 sent, sent_key = Sent(process), key
             waiting = _Waiting(connection, send, vocabulary, runner, sent,
@@ -440,6 +440,7 @@ class Samplers:
         # The encoder's output for what the processes have sent, during a round (`wire`).
         self._tables = None
         self._tables_key = None
+        self._tables_epoch = 0
         self._unpack_pool = None
         processes = min(processes, engines)
         context = multiprocessing.get_context("fork")
@@ -498,6 +499,7 @@ class Samplers:
     def clear_tables(self):
         """Release cached device encoder tables between rounds while keeping engines warm."""
         self._tables = self._tables_key = None
+        self._tables_epoch += 1
 
     def close(self):
         """End the processes and their engines."""
@@ -543,8 +545,8 @@ class Samplers:
         self.taken.value = 0
         self.channels.clear()
         self.split.clear()
-        # Reuse encoder tables across waves with the same policy digest and precision.
-        key = (runner.digest, runner.precision)
+        # Reuse encoder tables across waves with the same policy digest, precision and table epoch.
+        key = (runner.digest, runner.precision, self._tables_epoch)
         if self._tables is None or self._tables_key != key:
             self._tables = tables(self.model, len(self.samplers))
             self._tables_key = key
@@ -552,7 +554,7 @@ class Samplers:
             "precision", "version", "max_steps", "max_fight_steps", "timeout", "ascension", "temperatures",
             "greedy_fights", "record_outside_values", "two_chain", "value_boundaries", "reward_version", "iteration")}
         for connection in self.connections:
-            connection.send((settings, runner.digest, jobs, sample, layout))
+            connection.send((settings, runner.digest, self._tables_epoch, jobs, sample, layout))
         active = dict(enumerate(self.connections))
         completed = 0
         summaries = [None] * len(jobs)
