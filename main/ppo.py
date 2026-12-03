@@ -14,6 +14,8 @@ from pathlib import Path
 import torch
 
 from main.data.index import INDEX, read_index
+from main.data.replay_cache import remove_cache
+from main.encoding.representation import encoding_version
 from main.data.shards import RunShards
 from main.env.protocol import ALPHA_GAME, CHARACTERS
 from main.env.engine import AlphaEngine
@@ -91,13 +93,14 @@ def _first_wave_size(directory, settings, ppo_batch_size):
 
 def _wave(pool, runner, directory, jobs, *, practice_mode, timings=None):
     started = time.monotonic()
-    writer = WaveWriter(directory, resume=True, fight_entries=True)
+    writer = WaveWriter(directory, resume=True, fight_entries=True, replay_cache=(
+        runner.vocabulary.digest, encoding_version(runner.model.config.architecture_version)))
     resumed = sum(writer.phases.values())
     todo = [job for job in jobs if job[1]["run_id"] not in writer.done]
     try:
         if todo:
             pool.collect(runner, todo, sample=True, on_run=lambda _, run: writer.add(run),
-                         layout=dict(SEGMENTS, combat_frames=True, fight_entries=True, entry_saves=not practice_mode))
+                         layout=dict(SEGMENTS, replay_cache=True, combat_frames=True, fight_entries=True, entry_saves=not practice_mode))
     finally:
         writer.close_files()
     if writer.failed:
@@ -189,8 +192,6 @@ def prune_round_artifacts(output, completed_round, *, keep=KEEP_RAW_ROUNDS):
     """Remove raw trajectory/practice/fight shards older than the retained practice window,
     keeping report.json and practice-starts.json for every round."""
     cutoff = completed_round - keep
-    if cutoff < 1:
-        return []
     removed = []
     for rdir in sorted(Path(output).glob("round-*")):
         if not rdir.is_dir():
@@ -199,6 +200,9 @@ def prune_round_artifacts(output, completed_round, *, keep=KEEP_RAW_ROUNDS):
             round_num = int(rdir.name.split("-", 1)[1])
         except (IndexError, ValueError):
             continue
+        if round_num <= completed_round:
+            for cache in rdir.glob("*/replay-cache"):
+                remove_cache(cache.parent)
         if round_num > cutoff:
             continue
         for child in list(rdir.iterdir()):
@@ -471,9 +475,13 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
                 training_resumed = time.monotonic()
 
             can_prefetch = cfg.async_collection and (iterations is None or number < iterations)
-            updates = gae.fit_epochs(learner, waves, epochs=cfg.ppo_epochs, clip=settings.clip,
-                                     window_shards=settings.window_shards, seed=f"{settings.seed_root}:{number}:epochs",
-                                     target_kl=cfg.target_kl, **({"on_epoch_end": start_prefetch} if can_prefetch else {}))
+            try:
+                updates = gae.fit_epochs(learner, waves, epochs=cfg.ppo_epochs, clip=settings.clip,
+                                         window_shards=settings.window_shards, seed=f"{settings.seed_root}:{number}:epochs",
+                                         target_kl=cfg.target_kl, **({"on_epoch_end": start_prefetch} if can_prefetch else {}))
+            finally:
+                for wave in waves.values():
+                    remove_cache(wave)
             training_finished = time.monotonic()
             epoch_seconds = [m["duration_seconds"] for m in updates]
             finished = time.monotonic()

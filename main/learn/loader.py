@@ -58,11 +58,12 @@ import torch
 import torch.multiprocessing as multiprocessing
 from torch.utils.data import DataLoader, Dataset, Subset
 
-from main.data.shards import batch_pad_size, microbatches, sample_lengths, samples
+from main.data.replay_cache import read_shard_cache
+from main.data.shards import cached_samples, batch_pad_size, microbatches, sample_lengths, samples
 from main.network.policy import prepare_replay
 from main.env.control import is_policy_frame
 from main.env.processes import end, end_with
-from main.encoding.representation import observation
+from main.encoding.representation import encoding_version, observation
 
 def pack(logical, start, vocabulary, config, skip=None, *, first_only=False, cleaned=False):
     """The parts of one logical batch, each as (positions of its samples, Replay). The samples
@@ -98,7 +99,8 @@ def pack(logical, start, vocabulary, config, skip=None, *, first_only=False, cle
             [position[id(item)] for item in micro],
             prepare_replay(
                 vocabulary,
-                [item.macro["steps"] for item in micro],
+                [item.macro.get("replay_steps", item.macro.get("steps")) for item in micro],
+                privileged_rows=[item.macro.get("privileged_row") for item in micro],
                 pad_to=batch_pad_size(micro, config),
                 observe=observe,
             ),
@@ -284,10 +286,32 @@ def _send(connection, message):
 FEEDER_NICE = 5
 
 
-def _window_samples(shards, names, weights, include, exclude, combat=None):
+def _window_samples(shards, names, weights, include, exclude, combat=None, vocabulary=None):
     run_ids = {run_id for run_id, _ in include} if include is not None else None
-    runs = shards.read(names, run_ids=run_ids) if run_ids is not None and hasattr(shards, "runs") else shards.read(names)
-    items = samples(runs, weights=weights, validated=True)
+    if vocabulary is None:
+        runs = shards.read(names, run_ids=run_ids) if run_ids is not None and hasattr(shards, "runs") else shards.read(names)
+        items = samples(runs, weights=weights, validated=True)
+    else:
+        keys = [shards._key(name) for name in names]
+        selected = {key: [] for key in keys}
+        for row in shards.rows:
+            key = (row.get("root", 0), row["shard"])
+            if key in selected and (run_ids is None or row["run_id"] in run_ids):
+                selected[key].append((row["line"], row["run_id"]))
+        version = encoding_version(7 if vocabulary.single_stack else 6)
+        items = []
+        for root, name in keys:
+            ids = [run_id for _, run_id in sorted(selected[root, name])]
+            if not ids:
+                continue
+            records = read_shard_cache(shards.directories[root], name, vocabulary_digest=vocabulary.digest,
+                                       encoding_version=version, expected_run_ids=ids)
+            if records is None:
+                runs = shards.read([(root, name)], run_ids=set(ids))
+                items.extend(samples(runs, weights=weights, validated=True))
+            else:
+                for run_id in ids:
+                    items.extend(cached_samples(records[run_id], weights))
     if combat is not None:
         items = [item for item in items if item.fight == combat]
     if include is not None:
@@ -434,6 +458,7 @@ def _feed(connection, remainder, producers, shards, windows, weights, vocabulary
     (fewer than one) written to `remainder`, as soon as that window is read. It decodes
     a window while the packers of those before pack (`PACKING_WINDOWS`); what it sent
     stays mapped for the trainer by the shared files' own reference counts."""
+    cache_args = {"vocabulary": vocabulary} if not first_only and hasattr(shards, "runs") else {}
     feeder, windows = windows
     packing = deque()
     try:
@@ -441,7 +466,7 @@ def _feed(connection, remainder, producers, shards, windows, weights, vocabulary
         random.seed(seed)
         carry = []
         for number, names in enumerate(windows):
-            loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat)
+            loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat, **cache_args)
             items = carry + loaded
             del loaded
             # Give separate logical batches to packers forked from the same feeder.
@@ -588,6 +613,7 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
     if type(window_shards) is not int or window_shards < 1:
         raise ValueError("Window shard count must be positive")
     weights = shards.weights if weights is None else weights
+    cache_args = {"vocabulary": vocabulary} if not first_only and hasattr(shards, "runs") else {}
     small = (
         shards.macros <= min(INLINE_MACROS, config.logical_batch_size)
         and len(shards.window_names(INLINE_SHARDS, False)) <= 1
@@ -600,7 +626,7 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
             randomizer = random.Random(random.getrandbits(64))
             carry = []
             for names in windows[index::count]:
-                loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat)
+                loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat, **cache_args)
                 carry += loaded
                 if shuffle:
                     randomizer.shuffle(carry)
@@ -614,7 +640,7 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
         carry = []
         cleaned = hasattr(shards, "runs")
         for names in shards.window_names(window_shards, shuffle):
-            loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat)
+            loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat, **cache_args)
             items = carry + loaded
             if shuffle:
                 random.shuffle(items)

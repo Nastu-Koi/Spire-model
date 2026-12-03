@@ -366,10 +366,17 @@ class Sample:
 
 
 def _sample(run, macro, weight, source, index):
-    branches = sum(is_policy_frame(step["frame"]) for step in macro["steps"])
+    branches = (len(macro["replay_steps"]) if "replay_steps" in macro else
+                sum(is_policy_frame(step["frame"]) for step in macro["steps"]))
     return Sample(macro, run["character"], run["run_id"], weight, macro["phase"], branches,
                   run.get("ascension"), source, index, macro.get("old_log_prob"), macro.get("temperature"),
                   fight=macro.get("fight") is not None)
+
+
+def cached_samples(run, weights):
+    source = sample_source(run)
+    return [_sample(run, macro, weights[run["character"], macro["phase"], source], source, index)
+            for index, macro in enumerate(run["macros"]) if macro["replay_steps"]]
 
 
 def samples(runs, *, weights=None, validated=False):
@@ -401,6 +408,8 @@ def bucket_size(length, buckets):
 
 def sample_lengths(item, observe=None):
     """(tokens, action slots) of every branching decision of a sample."""
+    if "replay_steps" in item.macro:
+        return tuple((obs.capacity_tokens, len(obs.slot_refs)) for obs, *_ in item.macro["replay_steps"])
     if observe is None:
         from main.encoding.representation import observation as observe
 

@@ -1,3 +1,6 @@
+from dataclasses import fields, is_dataclass, replace
+from unittest.mock import patch
+
 import gzip
 import json
 import pickle
@@ -8,7 +11,10 @@ import pytest
 import torch
 
 from main.data.replay_cache import ReplayCacheWriter, read_shard_cache, remove_cache
-from main.encoding.representation import observation
+from main.data.shards import RunShards
+from main.encoding.representation import encoding_version, observation
+from main.learn import loader
+from main.play import sampling
 from main.network.critic import encode_private
 from main.network.policy import prepare_replay
 from main.play.groups import WaveWriter
@@ -93,3 +99,63 @@ def test_worker_replay_matches_shard_after_rotation(tmp_path, sample):
                     assert torch.equal(torch.tensor(drawn), replay.reference[i, :len(mask)])
                 else:
                     assert drawn is replay.reference is None
+
+def assert_replay_equal(actual, expected):
+    if isinstance(expected, torch.Tensor):
+        assert actual.dtype == expected.dtype and torch.equal(actual, expected)
+    elif isinstance(expected, np.ndarray):
+        np.testing.assert_array_equal(actual, expected)
+    elif is_dataclass(expected):
+        for field in fields(expected):
+            if field.name != "unregistered":  # vocabulary reports new names once per process
+                assert_replay_equal(getattr(actual, field.name), getattr(expected, field.name))
+    elif isinstance(expected, (tuple, list)):
+        for a, b in zip(actual, expected, strict=True):
+            assert_replay_equal(a, b)
+    else:
+        assert actual == expected
+
+
+def test_stream_cache_matches_gzip_across_waves(tmp_path):
+    learner, runner, _ = setup_round()
+    vocab = runner.vocabulary
+    paths = [tmp_path / name for name in ("runs-000", "practice")]
+    with samplers(runner, PrivateEngine, engines=1, processes=1) as pool:
+        for i, path in enumerate(paths):
+            writer = WaveWriter(path, replay_cache=(vocab.digest, encoding_version(runner.model.config.architecture_version)))
+            jobs = [("Ironclad", dict(seed=str(i), until_act=99, run_id=f"run-{i}", group="g"), None)]
+            try:
+                pool.collect(runner, jobs, sample=True, layout=dict(SEGMENTS, replay_cache=True),
+                             on_run=lambda _, run: writer.add(run))
+            finally:
+                writer.close_files()
+    shards = RunShards(paths)
+    config = replace(learner.config, microbatch_size=2)
+
+    def read():
+        return [[([replace(item, macro=None, _lengths=None) for item in items], replay)
+                 for items, replay in logical] for logical in
+                loader.stream(shards, vocab, config, window_shards=2, shuffle=False)]
+
+    with patch.object(loader, "observation", side_effect=AssertionError("parsed a frame")), \
+         patch.object(shards, "read", side_effect=AssertionError("opened gzip")), \
+         patch("main.network.critic.encode_private", side_effect=AssertionError("encoded private row")):
+        cached = read()
+    assert sum(map(len, cached)) > 1
+    remove_cache(paths[0])
+    mixed = read()
+    remove_cache(paths[1])
+    with patch.object(loader, "observation", wraps=loader.observation) as observe:
+        canonical = read()
+    assert observe.call_count > 0
+    assert_replay_equal(cached, canonical)
+    assert_replay_equal(mixed, canonical)
+
+
+def test_teacher_distribution_uses_canonical_shard(monkeypatch):
+    run = dict(status="complete", run_id="teacher", macros=[dict(phase="map", steps=[
+        dict(forced=False, teacher_log_probs=[-0.5, -0.9])])], _replay_macros=[[]])
+    monkeypatch.setattr(sampling, "_shard_line", lambda run: dict(member=b"canonical"))
+    handed = sampling._handed(run, dict(trajectory=False, replay_cache=True))
+    assert handed["member"] == b"canonical"
+    assert "replay_cache" not in handed

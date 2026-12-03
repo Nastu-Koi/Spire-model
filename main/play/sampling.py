@@ -216,7 +216,8 @@ def _handed(run, layout):
     if records is not None:
         handed["fight_records"] = handed_records(records)
     if not layout["trajectory"]:
-        if layout.get("replay_cache") and replay_macros is not None and run["status"] == "complete":
+        if (layout.get("replay_cache") and replay_macros is not None and run["status"] == "complete"
+                and not any("teacher_log_probs" in step for macro in run["macros"] for step in macro.get("steps", ()))):
             handed["replay_cache"] = encode_run_cache(run, replay_macros)
         handed.update(_shard_line(run))
     return handed

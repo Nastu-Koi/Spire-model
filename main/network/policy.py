@@ -273,16 +273,31 @@ class Replay(Packed):
     privileged: torch.Tensor | None = None
 
 
-def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
+def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None, privileged_rows=None):
     """Pack policy decisions; forced and controller steps carry no label.
     `observe` parses a frame: a caller that has parsed the frames passes its results.
     Where every decision kept the distribution it was drawn from, it is packed too."""
     observe = observe or observer(vocabulary)
     owners, observations, masks, labels, first, drawn = [], [], [], [], [], []
-    from main.network.critic import pack_private
-    first_frames = []
+    from main.network.critic import encode_private, pad_private
+    private = []
     teacher_rows = []
     for macro, steps in enumerate(list_of_steps):
+        if steps and isinstance(steps[0], tuple):
+            first.append(len(observations))
+            row = privileged_rows[macro] if privileged_rows is not None else None
+            private.append(row if row is not None else np.empty((0, 4), dtype=np.int64))
+            teacher_rows = None
+            for obs, mask, label, distribution in steps:
+                owners.append(macro)
+                observations.append(obs)
+                masks.append(mask)
+                labels.append(label)
+                if drawn is not None and distribution is not None:
+                    drawn.append(distribution)
+                else:
+                    drawn = None
+            continue
         segment = None
         for step in steps:
             frame = step["frame"]
@@ -303,7 +318,7 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
             indices, members = obs.candidate_layout(candidates)
             if len(first) == macro:
                 first.append(len(observations))
-                first_frames.append(frame)
+                private.append(encode_private(frame.get("privileged", ())))
             owners.append(macro)
             observations.append(obs)
             masks.append([bool(group) for group in members])
@@ -340,7 +355,7 @@ def prepare_replay(vocabulary, list_of_steps, *, pad_to=None, observe=None):
                 [row + [-math.inf] * (width - len(row)) for row in teacher_rows]
             )
         ),
-        privileged=pack_private(first_frames),
+        privileged=pad_private(private),
     )
 
 
