@@ -72,6 +72,6 @@
     "pair_budget": 251658240,
     "loader_workers": 4,
     "loader_feeders": 4,
-    "compile_model": true
+    "compile_model": false
   }
 }
