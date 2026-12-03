@@ -109,3 +109,24 @@ def test_wave_identity(tmp_path, monkeypatch, name):
     with pytest.raises(ValueError, match="identity"):
         wave(["a", "b"])
     assert sample.call_count == 2
+
+
+def test_load_model_ema_weights(tmp_path):
+    from main.network import ema
+
+    path = tmp_path / "ckpt"
+    config = ModelConfig.tiny()
+    model = PolicyNetwork(config)
+    vocab = vocabulary_for([], config)
+    ema.reset(model)
+    name, param = next(model.named_parameters())
+    shadow_value = param.detach().clone()
+    with torch.no_grad():
+        param.add_(1.0)
+    raw_value = param.detach().clone()
+    checkpoint.save_checkpoint(path, model, vocab, progress={}, training=TrainConfig(precision="no"))
+
+    raw_loaded, _, _ = checkpoint.load_model(path, weights="raw")
+    ema_loaded, _, _ = checkpoint.load_model(path, weights="ema")
+    assert torch.equal(dict(raw_loaded.named_parameters())[name], raw_value)
+    assert torch.equal(dict(ema_loaded.named_parameters())[name], shadow_value)

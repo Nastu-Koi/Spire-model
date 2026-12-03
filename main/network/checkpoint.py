@@ -302,7 +302,7 @@ def _load_model(manifest, files, device, allow_legacy_encoding, weights):
     if weights == "ema":
         if not manifest.get("ema"):
             raise ValueError("Checkpoint has no EMA weights")
-        model.load_state_dict(ema_module.read(files[manifest["ema"]], model))
+        model.load_state_dict(ema.read(files[manifest["ema"]], model))
     # Public schema symbols added since the checkpoint was saved take spare rows; every old
     # ID stays. Every reader of the checkpoint (a resumed run, its KL reference, evaluation)
     # expands it the same way, so they share one table and its digest.
