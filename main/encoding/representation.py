@@ -188,7 +188,7 @@ def _merge_cards(entities, effects, edges, action_start, *, protect=False):
             row_digest(row),
             id(effect),
             tuple(effect.bindings),
-            tuple(sorted(map(repr, neighbours[index]))),
+            tuple(sorted((d, role, isinstance(target, int), target) for d, role, target in neighbours[index])),
         )
         groups.setdefault(key, []).append(index)
     representative = list(range(len(entities)))
@@ -317,6 +317,7 @@ def observation(
     frame,
     *,
     cleaned=False,
+    mutate: bool = False,
     merge_cards=True,
     monster_behavior=True,
     complex_threshold=32,
@@ -327,12 +328,19 @@ def observation(
 ):
     """The observation of a frame. A frame that `clean_frame` returned (`cleaned`) is
     not cleaned again: cleaning changes nothing of it (it is idempotent), and a
-    sampling process would clean every frame twice. `merge_cards` merges the cards
+    sampling process would clean every frame twice. With `mutate=True`, encoding
+    may enrich entity dictionaries of a freshly cleaned frame in place. `merge_cards` merges the cards
     that read alike (`_merge_cards`), as structure version 4 reads frames."""
     from main.encoding.behavior import ALPHA_GAMES, V113_GAME
     game = frame.get("contract", {}).get("game_assembly_sha256")
     alpha = game if game == V113_GAME else game in ALPHA_GAMES
-    public = _writable(frame["public"]) if cleaned else clean_public(frame["public"], alpha=alpha)
+    public = frame["public"]
+    if cleaned and mutate:
+        public = dict(public, entities=list(public.get("entities", [])), memory=list(public.get("memory", [])))
+    elif cleaned:
+        public = _writable(public)
+    else:
+        public = clean_public(public, alpha=alpha)
     from main.env.public_history import HISTORY_KINDS, unknown_memory
 
     if not any(e.get("entity_type") in HISTORY_KINDS for e in public["memory"]):

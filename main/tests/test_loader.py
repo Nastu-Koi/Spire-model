@@ -77,7 +77,7 @@ def _window(shards, names, weights, include, exclude, combat=None):
     return [Item(name, index, {"steps": []}) for name in names for index in range(WINDOWS[name])]
 
 
-def _packed(logical, start, vocabulary, config, skip=None, *, first_only=False, cleaned=False):
+def _packed(logical, start, vocabulary, config, skip=None, *, first_only=False, cleaned=False, mutate=False):
     """Stands in for `pack`: one part naming its samples, and the packer that packed it."""
     if any(item.run_id == "fails" for item in logical):
         raise ValueError("cannot pack")
@@ -414,7 +414,7 @@ def test_production_modules_do_not_bypass_forkserver_context():
     assert offenders == [], f"Use loader.forkserver_context() instead of raw forkserver: {offenders}"
 
 
-def test_large_batches_coalesce_windows_and_preserve_shuffled_membership(monkeypatch, tmp_path):
+def test_large_batches_dispatch_first_window_and_preserve_shuffled_membership(monkeypatch, tmp_path):
     import multiprocessing
     from dataclasses import replace
     from main.network.config import TrainConfig
@@ -472,5 +472,83 @@ def test_large_batches_coalesce_windows_and_preserve_shuffled_membership(monkeyp
         assert calls.value == len(expected)
         assert list(map(len, members)) == [256, 256, 3]
         assert sorted(item for batch in members for item in batch) == expected
-    # Two packers shared the two-batch dataset. A third packed the final remainder.
-    assert sorted(int(path.read_text()) for path in tmp_path.iterdir()) == [1, 2, 2]
+    # Each full batch dispatched separately. A third packer handled the remainder.
+    assert sorted(int(path.read_text()) for path in tmp_path.iterdir()) == [1, 1, 1]
+
+
+def test_feed_dispatches_first_full_batch_and_coalesces_only_while_busy(monkeypatch):
+    from unittest.mock import Mock
+
+    dispatched = []
+    # Each window holds one full batch. The first packer finishes during the
+    # second decode, while the next packer remains busy for two more windows.
+    def window(shards, number, *args):
+        return [number] * 4
+
+    class Packers:
+        def __init__(self, dataset, workers, producers):
+            self.owed = set(range(len(dataset)))
+            dispatched.append(dataset.items[::4])
+
+        def drain(self, connection):
+            if len(dispatched) == 1:
+                self.owed.clear()
+
+        def finish(self, connection):
+            self.owed.clear()
+
+    monkeypatch.setattr(loader, "_feeder_process", lambda: None)
+    monkeypatch.setattr(loader, "_window_samples", window)
+    monkeypatch.setattr(loader, "_Packers", Packers)
+    connection = Mock()
+    loader._feed(connection, Mock(), None, None, (0, range(5)), None, Vocabulary(), Config(), False, 0)
+    connection.send.assert_called_once_with(("done", 0))
+    assert dispatched == [[0], [1], [2, 3], [4]]
+
+
+def test_pack_cleaned_mutation_preserves_every_replay_tensor(monkeypatch):
+    import copy
+    from dataclasses import asdict
+    import numpy as np
+    import torch
+    from torch.utils._pytree import tree_flatten
+    from main.encoding.vocabulary import Vocabulary
+    from main.network.config import ModelConfig, TrainConfig
+    from main.tests.journeys import walked
+
+    frames = [f for f in walked("Ironclad") if loader.is_policy_frame(f)]
+    vocabulary = Vocabulary.from_frames(frames, ModelConfig.tiny())
+    items = []
+    for i, frame in enumerate(frames):
+        frame["privileged"] = [dict(kind="draw", symbol="test", order=i, act=1)]
+        candidates = frame["legal"]["candidates"]
+        logs = [-float(j + 1) for j in range(len(candidates))]
+        step = dict(frame=frame, candidate_ref=candidates[-1]["candidate_ref"],
+                    log_probs=logs, teacher_log_probs=logs[::-1])
+        items.append(Item("run", i, {"steps": [step, step]}))
+    fresh = copy.deepcopy(items)
+    observe = loader.observation
+    calls = []
+
+    def tracked(frame, **kwargs):
+        calls.append(id(frame))
+        return observe(frame, **kwargs)
+
+    monkeypatch.setattr(loader, "observation", tracked)
+    config = TrainConfig()
+    expected = loader.pack(items, 0, vocabulary, config, cleaned=True)
+    assert frames == [item.macro["steps"][0]["frame"] for item in fresh]
+    calls.clear()
+    actual = loader.pack(fresh, 0, vocabulary, config, cleaned=True, mutate=True)
+    assert len(calls) == len(set(calls)) == len(frames) > 0
+    for (positions, replay), (expected_positions, reference) in zip(actual, expected, strict=True):
+        assert positions == expected_positions
+        left, structure = tree_flatten(asdict(replay))
+        right, expected_structure = tree_flatten(asdict(reference))
+        assert structure == expected_structure
+        for a, b in zip(left, right, strict=True):
+            if isinstance(a, (torch.Tensor, np.ndarray)):
+                assert a.dtype == b.dtype and a.shape == b.shape
+                assert np.asarray(a).tobytes() == np.asarray(b).tobytes()
+            else:
+                assert a == b

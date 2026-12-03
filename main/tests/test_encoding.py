@@ -496,9 +496,17 @@ def test_a_cleaned_frame_is_observed_without_cleaning_it_again_as_it_was_with():
         kept = copy.deepcopy(frame)
         # Cleaning a cleaned frame changes nothing, so it need not be cleaned again.
         assert json.dumps(clean_frame(frame)) == json.dumps(frame)
-        assert observed(observation(frame, cleaned=True)) == observed(observation(frame))
+        expected = observation(frame, cleaned=True)
+        assert observed(expected) == observed(observation(frame))
         # Nothing the observation binds or marks is written back to the frame.
         assert frame == kept
+        for single_stack in (False, True):
+            fresh = copy.deepcopy(frame)
+            expected = observation(frame, cleaned=True, mutate=False, single_stack=single_stack)
+            actual = observation(fresh, cleaned=True, mutate=True, single_stack=single_stack)
+            assert actual == expected
+            assert actual.digest == expected.digest
+            assert frame == kept
 
 
 @pytest.mark.parametrize("flag", [True, False])

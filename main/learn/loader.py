@@ -64,7 +64,7 @@ from main.env.control import is_policy_frame
 from main.env.processes import end, end_with
 from main.encoding.representation import observation
 
-def pack(logical, start, vocabulary, config, skip=None, *, first_only=False, cleaned=False):
+def pack(logical, start, vocabulary, config, skip=None, *, first_only=False, cleaned=False, mutate=False):
     """The parts of one logical batch, each as (positions of its samples, Replay). The samples
     whose (run, index) is in `skip` are not packed: they come last as one part without a
     Replay, still members of the batch (`trainer.Learner.fit` passes over them)."""
@@ -78,7 +78,7 @@ def pack(logical, start, vocabulary, config, skip=None, *, first_only=False, cle
     def observe(frame):
         # Lengths and tensors come from the same parse of a frame.
         if id(frame) not in seen:
-            seen[id(frame)] = observation(frame, cleaned=cleaned, **vocabulary.reading)
+            seen[id(frame)] = observation(frame, cleaned=cleaned, mutate=mutate, **vocabulary.reading)
         return seen[id(frame)]
 
     position = {id(item): start + index for index, item in enumerate(logical)}
@@ -111,9 +111,9 @@ def pack(logical, start, vocabulary, config, skip=None, *, first_only=False, cle
 
 
 class _Logicals(Dataset):
-    def __init__(self, items, vocabulary, config, skip=None, *, first_only=False, cleaned=False):
+    def __init__(self, items, vocabulary, config, skip=None, *, first_only=False, cleaned=False, mutate=False):
         self.items, self.vocabulary, self.config, self.skip = items, vocabulary, config, skip
-        self.first_only, self.cleaned = first_only, cleaned
+        self.first_only, self.cleaned, self.mutate = first_only, cleaned, mutate
 
     def __len__(self):
         return -(-len(self.items) // self.config.logical_batch_size)
@@ -121,7 +121,8 @@ class _Logicals(Dataset):
     def __getitem__(self, index):
         start = index * self.config.logical_batch_size
         logical = self.items[start : start + self.config.logical_batch_size]
-        return pack(logical, start, self.vocabulary, self.config, self.skip, first_only=self.first_only, cleaned=self.cleaned)
+        return pack(logical, start, self.vocabulary, self.config, self.skip,
+                    first_only=self.first_only, cleaned=self.cleaned, mutate=self.mutate)
 
 
 def _share_by_name():
@@ -436,6 +437,9 @@ def _feed(connection, remainder, producers, shards, windows, weights, vocabulary
     stays mapped for the trainer by the shared files' own reference counts."""
     feeder, windows = windows
     packing = deque()
+    packing_limit = 1 if config.loader_feeders > 4 else PACKING_WINDOWS
+    emitted = False
+    cleaned = hasattr(shards, "runs")
     try:
         _feeder_process()
         random.seed(seed)
@@ -444,8 +448,14 @@ def _feed(connection, remainder, producers, shards, windows, weights, vocabulary
             loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat)
             items = carry + loaded
             del loaded
-            # Give separate logical batches to packers forked from the same feeder.
-            if len(items) < 2 * config.logical_batch_size and number < len(windows) - 1:
+            # Forward batches completed during decode before deciding to coalesce.
+            for packers in tuple(packing):
+                packers.drain(connection)
+                if not packers.owed:
+                    packers.finish(connection)
+                    packing.remove(packers)
+            min_batch = 2 * config.logical_batch_size if (emitted and packing) else config.logical_batch_size
+            if len(items) < min_batch and number < len(windows) - 1:
                 carry = items
                 continue
             if shuffle:
@@ -456,15 +466,14 @@ def _feed(connection, remainder, producers, shards, windows, weights, vocabulary
                 remainder.send(carry)
                 remainder.close()
                 remainder = None
-            while len(packing) >= PACKING_WINDOWS:
+            while len(packing) >= packing_limit:
                 packing[0].finish(connection)
                 packing.popleft()
-            for packers in packing:
-                packers.drain(connection)
             if items:
                 packing.append(_Packers(_Logicals(items, vocabulary, config, None if first_only else skip,
-                                                  first_only=first_only, cleaned=hasattr(shards, "runs")),
+                                                  first_only=first_only, cleaned=cleaned, mutate=cleaned),
                                         config.loader_workers, producers))
+                emitted = True
             del items
         while packing:
             packing[0].finish(connection)
@@ -506,7 +515,7 @@ def _pack_remainders(connection, remainders, producers, vocabulary, config, skip
         del carried
         if items:
             packers = _Packers(_Logicals(items, vocabulary, config, None if first_only else skip,
-                                         first_only=first_only, cleaned=cleaned), config.loader_workers, producers)
+                                         first_only=first_only, cleaned=cleaned, mutate=cleaned), config.loader_workers, producers)
             packers.finish(connection)
     except BaseException:
         _send(connection, ("error", traceback.format_exc()))
