@@ -106,3 +106,21 @@ def test_rtxpro6000_a9_v5_profile_loads():
     assert cfg.backbone_lr == pytest.approx(3.75e-5)
     assert cfg.ppo_step_size == 16384
     assert cfg.critic_backbone_grad_scale == pytest.approx(1.0)
+
+
+def test_rtxpro6000_a9_v6_profile_loads():
+    cfg = TrainConfig.from_profile("configs/rtxpro6000-a9-v6.json")
+    assert cfg.ascension == 9
+    assert cfg.ppo_batch_size == 65536
+    assert cfg.ppo_step_size == 8192
+    assert cfg.muon_lr == pytest.approx(1e-4)
+    assert cfg.head_lr == pytest.approx(6e-5)
+    assert cfg.backbone_lr == pytest.approx(4e-5)
+    assert cfg.critic_lr == pytest.approx(6e-5)
+    assert cfg.ema_decay == pytest.approx(0.999)
+    assert cfg.combat_temperature == pytest.approx(0.45)
+    assert cfg.other_temperature == pytest.approx(0.75)
+    assert cfg.combat_entropy == pytest.approx(0.0003)
+    assert cfg.outside_entropy == pytest.approx(0.001)
+    assert cfg.outside_pg_scale == pytest.approx(1.0)
+    assert cfg.critic_backbone_grad_scale == pytest.approx(1.0)
