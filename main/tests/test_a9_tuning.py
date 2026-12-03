@@ -105,4 +105,4 @@ def test_rtxpro6000_a9_v5_profile_loads():
     assert cfg.head_lr == pytest.approx(3.75e-5)
     assert cfg.backbone_lr == pytest.approx(3.75e-5)
     assert cfg.ppo_step_size == 16384
-    assert cfg.critic_backbone_grad_scale == pytest.approx(0.0)
+    assert cfg.critic_backbone_grad_scale == pytest.approx(1.0)
