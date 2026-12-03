@@ -3,9 +3,11 @@ the parsed arguments and the runtime manifest (`main/cli.py` parses and dispatch
 A command returns its exit status, or None for success."""
 
 import json
+import os
 import time
 from pathlib import Path
 
+from main.env.dist import all_gather_object, barrier, destroy_distributed, init_distributed
 from main.env.engine import AlphaEngine, CliEngine
 from main.env.protocol import CHARACTERS
 from main.env.seeds import validate_evaluation_seeds
@@ -75,14 +77,15 @@ def run_iterate(args, runtime):
                             eval_every=args.eval_every)
         state = Driver(args.output, settings, args.device, runtime=runtime, checkpoints=checkpoints,
                        allow_low_value_ev=args.allow_low_value_ev).run(args.iterations)
-    emit(
-        {
-            "output": str(args.output),
-            "iterations": sum(
-                bool(entry.get("complete")) for entry in state["iterations"].values()
-            ),
-        }
-    )
+    if int(os.environ.get("RANK", 0)) == 0:
+        emit(
+            {
+                "output": str(args.output),
+                "iterations": sum(
+                    bool(entry.get("complete")) for entry in state["iterations"].values()
+                ),
+            }
+        )
 
 
 def run_distill(args, runtime):
@@ -97,54 +100,72 @@ def run_evaluate(args, runtime):
     report (`report.json`) go to the output."""
     if args.workers < 1 or (args.processes is not None and args.processes < 1):
         raise ValueError("Sampling needs positive numbers of engines and processes")
-    learner, manifest = Learner.load(args.checkpoint, args.device, inference=True, weights=args.weights)
-    seeds = json.loads(Path(args.seeds).read_text())
-    if args.limit:
-        seeds = {character: listed[: args.limit] for character, listed in seeds.items()}
-    validate_evaluation_seeds(seeds, manifest["progress"])
-    directory = Path(args.output)
-    directory.mkdir(parents=True, exist_ok=True)
-    runner = RolloutRunner(
-        learner.model,
-        learner.vocabulary,
-        precision=args.precision or "no",
-        version=learner.policy_version,
-        max_steps=args.max_steps,
-        ascension=(
-            learner.config.ascension if args.ascension is None else args.ascension
-        ),
-        temperatures=learner.config.temperatures,
-        iteration=None,
-    )
-    began = time.monotonic()
-    with Samplers(
-        lambda: AlphaEngine(root=args.engine_root),
-        learner.model,
-        learner.vocabulary,
-        engines=args.workers,
-        processes=args.processes,
-    ) as samplers:
-        paths = collect_round(
-            samplers, runner, seeds, directory, sample=False, layout=SUMMARY_RUNS
+    dist_ctx = init_distributed(args.device)
+    try:
+        learner, manifest = Learner.load(args.checkpoint, dist_ctx.device, inference=True, weights=args.weights)
+        seeds = json.loads(Path(args.seeds).read_text())
+        if args.limit:
+            seeds = {character: listed[: args.limit] for character, listed in seeds.items()}
+        validate_evaluation_seeds(seeds, manifest["progress"])
+        directory = Path(args.output)
+        if dist_ctx.is_main:
+            directory.mkdir(parents=True, exist_ok=True)
+        barrier(dist_ctx)
+        local_seeds = (
+            {character: listed[dist_ctx.rank::dist_ctx.world_size] for character, listed in seeds.items()}
+            if dist_ctx.is_distributed
+            else seeds
         )
-    # One run in memory at a time.
-    report = evaluate_runs(json.loads(p.read_text()) for p in paths)
-    report.update(
-        checkpoint=str(args.checkpoint),
-        policy_version=learner.policy_version,
-        ascension=runner.ascension,
-        precision=runner.precision,
-        weights=args.weights,
-        seconds=round(time.monotonic() - began, 1),
-    )
-    (directory / "report.json").write_text(json.dumps(report, indent=1) + "\n")
-    emit(
-        {
-            key: report[key]
-            for key in report
-            if "win" in key or key in ("checkpoint", "seconds")
-        }
-    )
+        runner = RolloutRunner(
+            learner.model,
+            learner.vocabulary,
+            precision=args.precision or "no",
+            version=learner.policy_version,
+            max_steps=args.max_steps,
+            ascension=(
+                learner.config.ascension if args.ascension is None else args.ascension
+            ),
+            temperatures=learner.config.temperatures,
+            iteration=None,
+        )
+        began = time.monotonic()
+        with Samplers(
+            lambda: AlphaEngine(root=args.engine_root),
+            learner.model,
+            learner.vocabulary,
+            engines=args.workers,
+            processes=args.processes,
+        ) as samplers:
+            paths = collect_round(
+                samplers, runner, local_seeds, directory, sample=False, layout=SUMMARY_RUNS
+            )
+        if dist_ctx.is_distributed:
+            barrier(dist_ctx)
+            gathered = all_gather_object([str(p) for p in paths], dist_ctx)
+            paths = [Path(p) for chunk in gathered for p in chunk]
+        if not dist_ctx.is_main:
+            return
+        # One run in memory at a time.
+        report = evaluate_runs(json.loads(p.read_text()) for p in paths)
+        report.update(
+            checkpoint=str(args.checkpoint),
+            policy_version=learner.policy_version,
+            ascension=runner.ascension,
+            precision=runner.precision,
+            weights=args.weights,
+            seconds=round(time.monotonic() - began, 1),
+        )
+        (directory / "report.json").write_text(json.dumps(report, indent=1) + "\n")
+        emit(
+            {
+                key: report[key]
+                for key in report
+                if "win" in key or key in ("checkpoint", "seconds")
+            }
+        )
+    finally:
+        if dist_ctx.is_distributed:
+            destroy_distributed()
 
 
 def run_compare(args, runtime):

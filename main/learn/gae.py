@@ -6,6 +6,7 @@ import math
 import random
 from statistics import fmean, pstdev
 
+from main.env.dist import all_gather_object, barrier, current_context
 from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION
 from main.env.value_boundaries import value_target_version
 
@@ -113,7 +114,7 @@ def select_batch(runs, size, seed):
     return set(random.Random(seed).sample(keys, size))
 
 
-def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None, scorer=None):
+def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None, scorer=None, dist_ctx=None):
     from main.learn.combat_targets import FightTargets
     with ExitStack() as stack:
         stack.callback(model.train, model.training)
@@ -122,7 +123,7 @@ def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None, s
             from main.env.engine import AlphaEngine
             factory = None if engine_root is None else lambda: AlphaEngine(root=engine_root, privileged=True)
             scorer = FightTargets(model, vocabulary, stack, engine_factory=factory)
-        return _price(waves, size, seed, scorer, reward_version=model.config.reward_version)
+        return _price(waves, size, seed, scorer, reward_version=model.config.reward_version, dist_ctx=dist_ctx)
 
 
 # Processes that decode the waves' shards for their scalars: a round has about 20 shards,
@@ -194,12 +195,48 @@ def _fight_outcome(record):
     return float(not record["died"]), round(max(-1., min(1., hp_delta)), 6)
 
 
-def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
+def _distributed_scores(ctx, scorer, fight_items, bootstraps):
+    from torch.distributed import scatter_object_list
+
+    world = ctx.world_size
+    slices = [(fight_items[r::world], bootstraps[r::world]) for r in range(world)] if ctx.is_main else None
+    local = [None]
+    scatter_object_list(local, slices, src=0)
+    fights, frames = local[0]
+    if not fights:
+        values = []
+    elif hasattr(scorer, "score_parts"):
+        values = scorer.score_parts([fights])
+    elif hasattr(scorer, "score_many"):
+        values = scorer.score_many(fights)
+    else:
+        values = [scorer.score(record) for record in fights]
+    boots = scorer.map_values(frames) if frames else []
+    gathered = all_gather_object((values, boots), ctx)
+    if ctx.is_main:
+        fight_values = [None] * len(fight_items)
+        boot_values = [None] * len(bootstraps)
+        for rank, (values, boots) in enumerate(gathered):
+            fight_values[rank::world] = values
+            boot_values[rank::world] = boots
+        return fight_values, boot_values
+
+
+def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist_ctx=None):
     """Targets remain on their native reward scale across all waves in an update."""
     import os
     from main.data.shards import RunShards
     from main.learn.advantage import write
     from main.learn.loader import process_pool
+
+    ctx = dist_ctx or current_context()
+    if ctx.is_distributed:
+        if hasattr(scorer, "start"):
+            scorer.start()
+        if not ctx.is_main:
+            _distributed_scores(ctx, scorer, None, None)
+            barrier(ctx)
+            return {}
 
     jobs = []
     fast_waves = []
@@ -214,7 +251,7 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
                 jobs.append((name, path, names))
     workers = min(DECODE_WORKERS, os.cpu_count() or 1, len(jobs))
     shards = [(p, n, reward_version) for _, p, n in jobs]
-    if hasattr(scorer, "start"):
+    if not ctx.is_distributed and hasattr(scorer, "start"):
         # The engines start while the shards are decoded.
         scorer.start()
 
@@ -262,7 +299,11 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
                 yield _consume(name, shard_runs)
 
     with closing(parts()) as decoded:
-        if hasattr(scorer, "score_parts"):
+        if ctx.is_distributed:
+            for _ in decoded:
+                pass
+            fight_values, boot_values = _distributed_scores(ctx, scorer, fight_items, bootstraps)
+        elif hasattr(scorer, "score_parts"):
             # The fights' map saves are read while the later shards are still being decoded.
             fight_values = scorer.score_parts(decoded)
         else:
@@ -273,7 +314,8 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
                 if hasattr(scorer, "score_many")
                 else [scorer.score(rec) for rec in fight_items]
             ) if fight_items else []
-    boot_values = scorer.map_values(bootstraps) if bootstraps else []
+    if not ctx.is_distributed:
+        boot_values = scorer.map_values(bootstraps) if bootstraps else []
     for key, character, macros, practice_mode, boot_slot, fight_slots in wave_runs:
         bootstrap = 0. if boot_slot is None else boot_values[boot_slot]
         labels = {f: fight_values[slot] for f, slot in fight_slots.items()}
@@ -293,10 +335,23 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
         method = ("two-chain-gae-dense-progress-v1" if reward_version == DENSE_REWARD_VERSION
                   else "two-chain-gae-terminal-win-v3")
         result[name] = write(waves[name], {"method": method, **stats}, samples, targets=targets, aux=aux)
+    if ctx.is_distributed:
+        barrier(ctx)
     return result
 
 
-def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target_kl=None, on_epoch_end=None):
+def _partition_table(data, table, world_size, pack_size):
+    if len(table) % (world_size * pack_size):
+        raise ValueError("Each PPO rank needs an equal number of full packs")
+    run_order = {row["run_id"]: (row.get("root", 0), row["shard"], row.get("line", i))
+                 for i, row in enumerate(data.rows)}
+    keys = sorted(table, key=lambda k: (run_order.get(k[0], (999999, "", 0)), k[0], k[1]))
+    chunk = len(keys) // world_size
+    return [set(keys[r * chunk:(r + 1) * chunk]) for r in range(world_size)]
+
+
+def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target_kl=None, on_epoch_end=None,
+               dist_ctx=None):
     """Replay one selected batch for `epochs` passes, packing from shards once on epoch 1."""
     from dataclasses import replace
     from main.data.shards import RunShards
@@ -306,6 +361,7 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
 
     if type(epochs) is not int or epochs < 1:
         raise ValueError("PPO requires a positive epoch count")
+    ctx = dist_ctx or getattr(learner, "dist_ctx", None) or current_context()
     cfg = learner.config
     paths = list(waves.values())
     data = RunShards(paths)
@@ -331,6 +387,15 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
     )
     stream_cfg = cfg if pack_size == cfg.logical_batch_size else replace(cfg, logical_batch_size=pack_size)
     weights = dict.fromkeys(data.source_counts, 1 / size)
+    if ctx.is_distributed:
+        if step_size % (pack_size * ctx.world_size):
+            raise ValueError("PPO step size must be divisible by pack size times world size")
+        rank_keys = _partition_table(data, table, ctx.world_size, pack_size)[ctx.rank]
+        if seed is not None:
+            seed = f"{seed}:rank{ctx.rank}"
+    else:
+        rank_keys = set(table)
+    local_accumulate = step_size // (pack_size * ctx.world_size)
     weigh = with_advantages(table, "two_chain", 1., targets=targets, aux=aux_targets or None)
     cached = [] if epochs > 1 else None
     order = None
@@ -342,14 +407,14 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
             seen = set()
             if epoch == 0:
                 replay = stream(data, learner.vocabulary, stream_cfg, window_shards=window_shards, shuffle=True,
-                                weights=weights, include=set(table))
+                                weights=weights, include=rank_keys)
 
                 def logicals():
                     try:
                         for batch in replay:
                             items = [(s.run_id, s.index) for part, _ in batch for s in part]
                             if (len(items) != pack_size or len(set(items)) != len(items)
-                                or seen.intersection(items) or not set(items).issubset(table)):
+                                or seen.intersection(items) or not set(items).issubset(rank_keys)):
                                 raise ValueError("Incomplete or duplicate decision in PPO replay")
                             seen.update(items)
                             weighted = weigh(batch)[0]
@@ -371,19 +436,19 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
             updates = learner.updates
             objective = Clipped(None, clip=clip, kl=0., joint=True)
             with closing(logicals()) as batches:
-                report = learner.fit(batches, total=size, objective=objective, accumulate=step_size // pack_size)
+                report = learner.fit(batches, total=size, objective=objective, accumulate=local_accumulate)
             skipped = int(report.get("nonfinite_skipped", 0))
             if (
-                seen != table.keys()
+                seen != rank_keys
                 or report["samples"] != size
                 or learner.updates + skipped != updates + steps
-                or learner.updates == updates
+                or learner.updates <= updates
             ):
                 raise ValueError("PPO epoch did not apply complete finite optimizer steps")
             summary = objective.summary()
             approx_kl = summary["approx_kl"]
             early_stopped = bool(target_kl is not None and target_kl > 0 and approx_kl > 1.5 * target_kl)
-            report["distinct_decisions"] = len(seen)
+            report["distinct_decisions"] = size
             report["optimizer_steps"] = learner.updates - updates
             report["entropy_by_phase"] = summary["entropy_by_phase"]
             report["approx_kl"] = round(approx_kl, 6)

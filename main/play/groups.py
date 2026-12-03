@@ -13,19 +13,23 @@ The round's summary keeps the names a round has always had on disk (`FORMAT`, ki
 `act_groups`), so that a run of rounds goes on with the rounds it finished.
 """
 
+import ctypes
+import errno
 import gzip
 import json
+import os
 import queue
 import shutil
+import tempfile
 import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from main.data.index import ShardWriter, index_row
+from main.data.index import HEADER, INDEX, ShardWriter, index_row, member, read_index
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS
 from main.play import digests
-from main.play.fights import FILE as FIGHT_FILE, FightWriter
+from main.play.fights import FILE as FIGHT_FILE, SAVES, FightWriter
 
 FORMAT = "act-groups-v2"
 
@@ -239,6 +243,85 @@ class WaveWriter:
             summary["fights"] = self.fights.summary()
         write_summary(self.directory, summary)
         return summary
+
+
+def merge_rank_waves(directory, rank_dirs):
+    """Publish the entire merged wave in one Linux rename exchange."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    sources = [Path(path) for path in rank_dirs if Path(path).is_dir()]
+    streams = {INDEX, digests.FILE, digests.GAE_FILE, FIGHT_FILE}
+    with tempfile.TemporaryDirectory(dir=directory.parent, prefix=".merge-") as tmp:
+        stage = Path(tmp) / "wave"
+        stage.mkdir()
+        for old in directory.iterdir():
+            if old in sources:
+                continue
+            dest = stage / old.name
+            if old.is_dir():
+                shutil.copytree(old, dest, copy_function=os.link)
+            elif old.name in streams:
+                shutil.copyfile(old, dest)
+            else:
+                os.link(old, dest)
+
+        accepted = stage / "accepted"
+        accepted.mkdir(exist_ok=True)
+        number = 0
+        if not (stage / INDEX).exists():
+            (stage / INDEX).write_bytes(member(HEADER))
+        with (stage / INDEX).open("ab") as index:
+            for source in sources:
+                shard_map = {}
+                for shard in sorted((source / "accepted").glob("*.jsonl.gz")):
+                    while (accepted / f"{number:05d}.jsonl.gz").exists():
+                        number += 1
+                    dest = accepted / f"{number:05d}.jsonl.gz"
+                    os.link(shard, dest)
+                    shard_map[str(shard.relative_to(source))] = str(dest.relative_to(stage))
+                    number += 1
+                if (source / INDEX).is_file():
+                    for row in read_index(source):
+                        index.write(member(dict(row, shard=shard_map[row["shard"]])))
+                for name in (digests.FILE, digests.GAE_FILE, FIGHT_FILE):
+                    path = source / name
+                    if not path.is_file() or not path.stat().st_size:
+                        continue
+                    with path.open("rb") as src, (stage / name).open("ab") as dst:
+                        if name == FIGHT_FILE:
+                            # FightWriter embeds the writer directory in both save paths.
+                            prefix = json.dumps(str(source / SAVES) + "/")[:-1].encode()
+                            replacement = json.dumps(str(directory / SAVES) + "/")[:-1].encode()
+                            for line in src:
+                                dst.write(line.replace(prefix, replacement))
+                        else:
+                            shutil.copyfileobj(src, dst)
+                for name in (SAVES, "maps", "quarantine"):
+                    for path in (source / name).rglob("*"):
+                        dest = stage / path.relative_to(source)
+                        if path.is_dir():
+                            dest.mkdir(parents=True, exist_ok=True)
+                        else:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            dest.unlink(missing_ok=True)
+                            os.link(path, dest)
+        # Both trees stay intact up to publication. The temporary directory then
+        # owns the previous tree, including its completed .rank-* directories.
+        libc = ctypes.CDLL(None, use_errno=True)
+        rename = libc.renameat2
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(-100, os.fsencode(stage), -100, os.fsencode(directory), 2):
+            error = ctypes.get_errno()
+            if error in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                backup = Path(tmp) / "previous"
+                os.replace(directory, backup)
+                os.replace(stage, directory)
+            else:
+                raise OSError(error, os.strerror(error), directory)
+    for source in sources:
+        if source.parent != directory:
+            shutil.rmtree(source)
 
 
 def write_summary(directory, summary):

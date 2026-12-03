@@ -5,6 +5,7 @@ import json
 import shutil
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, replace
@@ -15,20 +16,21 @@ import torch
 
 from main.data.index import INDEX, read_index
 from main.data.shards import RunShards
+from main.env.dist import SINGLE, all_gather_object, barrier, broadcast_object, destroy_distributed, init_distributed
 from main.env.protocol import ALPHA_GAME, CHARACTERS
 from main.env.engine import AlphaEngine
 from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION
 from main.env.value_boundaries import value_target_version
 from main.env.seeds import excluded_seeds, round_seeds
 from main.learn import gae, practice
-from main.learn.combat_targets import FightTargets
+from main.learn.combat_targets import VALUE_READ_ENGINES, FightTargets
 from main.learn.loader import start_replay_server
 from main.learn.trainer import Learner
 from main.network.config import LearningRates, ModelConfig, TrainConfig
 from main.network.model import PolicyNetwork
 from main.network.checkpoint import archive_checkpoint
 from main.play.evaluation import compare_a10_checkpoints
-from main.play.groups import WaveWriter, start_jobs
+from main.play.groups import WaveWriter, merge_rank_waves, start_jobs
 from main.play.rollout import RolloutRunner, SEGMENTS, policy_digest, write_run
 from main.play.sampling import Samplers, bias_budget
 
@@ -89,23 +91,53 @@ def _first_wave_size(directory, settings, ppo_batch_size):
     return size
 
 
-def _wave(pool, runner, directory, jobs, *, practice_mode, timings=None):
+def _wave(pool, runner, directory, jobs, *, practice_mode, timings=None, dist_ctx=None):
     started = time.monotonic()
-    writer = WaveWriter(directory, resume=True, fight_entries=True)
-    resumed = sum(writer.phases.values())
-    todo = [job for job in jobs if job[1]["run_id"] not in writer.done]
+    distributed = dist_ctx is not None and dist_ctx.is_distributed
+    resumed_runs = 0
+    if distributed:
+        plan = None
+        if dist_ctx.is_main:
+            previous = WaveWriter(directory, resume=True, fight_entries=True, async_io=False)
+            try:
+                plan = ([job for job in jobs if job[1]["run_id"] not in previous.done], sum(previous.phases.values()))
+                resumed_runs = previous.written
+            finally:
+                previous.close_files()
+        todo, resumed = broadcast_object(plan, dist_ctx)
+        todo = todo[dist_ctx.rank::dist_ctx.world_size]
+        rank_dir = directory / f".rank-{dist_ctx.rank}"
+        if rank_dir.exists():
+            shutil.rmtree(rank_dir)
+        writer = WaveWriter(rank_dir, resume=False, fight_entries=True)
+    else:
+        writer = WaveWriter(directory, resume=True, fight_entries=True)
+        resumed = sum(writer.phases.values())
+        todo = [job for job in jobs if job[1]["run_id"] not in writer.done]
     try:
         if todo:
             pool.collect(runner, todo, sample=True, on_run=lambda _, run: writer.add(run),
                          layout=dict(SEGMENTS, combat_frames=True, fight_entries=True, entry_saves=not practice_mode))
     finally:
         writer.close_files()
-    if writer.failed:
-        failed_count = sum(writer.failed.values())
-        if not practice_mode or failed_count > 2 or writer.written == 0:
-            raise ValueError(f"Native collection failed in {directory}: {dict(writer.failed)}")
-        print(json.dumps(dict(warning="practice_collection_partial_failure", directory=str(directory),
-                              failed=dict(writer.failed), written=writer.written)), flush=True)
+    written, failed = writer.written, writer.failed
+    if distributed:
+        barrier(dist_ctx)
+        counts = all_gather_object((written, dict(failed)), dist_ctx)
+        written = resumed_runs + sum(n for n, _ in counts)
+        failed = Counter()
+        for _, errors in counts:
+            failed.update(errors)
+        if dist_ctx.is_main:
+            merge_rank_waves(directory, [directory / f".rank-{r}" for r in range(dist_ctx.world_size)])
+        barrier(dist_ctx)
+        written = broadcast_object(written, dist_ctx)
+    if failed:
+        if not practice_mode or sum(failed.values()) > 2 or written == 0:
+            raise ValueError(f"Native collection failed in {directory}: {dict(failed)}")
+        if not distributed or dist_ctx.is_main:
+            print(json.dumps(dict(warning="practice_collection_partial_failure", directory=str(directory),
+                                  failed=dict(failed), written=written)), flush=True)
     decisions = RunShards(directory).macros
     if timings is not None:
         timings[directory.name] = dict(seconds=time.monotonic() - started, new_decisions=decisions - resumed,
@@ -130,15 +162,18 @@ def _sync_actor(actor, model, device):
         torch.cuda.current_stream(device).synchronize()
 
 
-def _full_wave(pool, runner, directory, settings, batch_size, number, slot, exclude, timings):
+def _full_wave(pool, runner, directory, settings, batch_size, number, slot, exclude, timings, dist_ctx=SINGLE):
     name = f"runs-{slot:03d}"
-    per_char = (_first_wave_size(directory, settings, batch_size) if slot == 0
-                else _wave_per_character(settings, batch_size, slot))
+    if slot == 0:
+        size = _first_wave_size(directory, settings, batch_size) if dist_ctx.is_main else None
+        per_char = broadcast_object(size, dist_ctx)
+    else:
+        per_char = _wave_per_character(settings, batch_size, slot)
     counts = ({c: settings.character_runs.get(c, per_char) for c in settings.characters}
               if settings.character_runs else per_char)
     batch = round_seeds(f"{settings.seed_root}:full:{slot}", number, counts, exclude, settings.characters)
     jobs = start_jobs(batch, 1, name, ("act", 4))
-    macros = _wave(pool, runner, directory/name, jobs, practice_mode=False, timings=timings)
+    macros = _wave(pool, runner, directory/name, jobs, practice_mode=False, timings=timings, dist_ctx=dist_ctx)
     return macros, {seed for seeds in batch.values() for seed in seeds}
 
 
@@ -171,15 +206,26 @@ def reduce_noise(learner):
 
 def run(output, settings, device, checkpoints, iterations, *, denoise=False):
     output, checkpoints = Path(output), Path(checkpoints)
-    with ExitStack() as locks:
-        for directory in sorted({output.resolve(), checkpoints.resolve()}):
-            directory.mkdir(parents=True, exist_ok=True)
-            lock = locks.enter_context((directory / ".training.lock").open("a"))
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError(f"Another trainer is writing to {directory}") from None
-        return _run(output, settings, device, checkpoints, iterations, denoise)
+    already = torch.distributed.is_available() and torch.distributed.is_initialized()
+    dist_ctx = init_distributed(device)
+    try:
+        with ExitStack() as locks:
+            if dist_ctx.is_main:
+                for directory in sorted({output.resolve(), checkpoints.resolve()}):
+                    directory.mkdir(parents=True, exist_ok=True)
+                    lock = locks.enter_context((directory / ".training.lock").open("a"))
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        raise ValueError(f"Another trainer is writing to {directory}") from None
+            barrier(dist_ctx)
+            result = _run(output, settings, dist_ctx.device, checkpoints, iterations, denoise, dist_ctx=dist_ctx)
+            barrier(dist_ctx)
+            return result
+    finally:
+        if dist_ctx.is_distributed and not already:
+            destroy_distributed()
+
 
 
 KEEP_RAW_ROUNDS = 3
@@ -243,7 +289,7 @@ def _sampling_summary(waves):
     )
 
 
-def _run(output, settings, device, checkpoints, iterations, denoise):
+def _run(output, settings, device, checkpoints, iterations, denoise, *, dist_ctx=SINGLE):
     identity = output / "iterate.json"
     saved = json.loads(identity.read_text()) if identity.is_file() else None
     fresh = settings.initial_seed is not None
@@ -304,7 +350,8 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
     training_identity = asdict(learner.config)
     if not learner.config.async_collection:
         training_identity.pop("async_collection")  # Preserve pre-async checkpoint identities.
-    contract = dict(format="two-chain-ppo-v3", experiment_id=saved["experiment_id"] if saved else uuid.uuid4().hex,
+    experiment_id = saved["experiment_id"] if saved else broadcast_object(uuid.uuid4().hex if dist_ctx.is_main else None, dist_ctx)
+    contract = dict(format="two-chain-ppo-v3", experiment_id=experiment_id,
                     game_assembly_sha256=ALPHA_GAME, reward_version=reward_version, value_target_version=target_version,
                     settings=recorded_settings, starting_policy_digest=policy_digest(learner.model),
                     vocabulary_digest=learner.vocabulary.digest,
@@ -348,29 +395,37 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
     if denoise:
         reduce_noise(learner)
     cfg = learner.config
+    if cfg.async_collection and dist_ctx.is_distributed:
+        raise ValueError("async_collection is not supported with distributed multi-GPU PPO")
     if cfg.ppo_batch_size % cfg.ppo_step_size or cfg.ppo_step_size % cfg.logical_batch_size:
         raise ValueError("PPO batch must divide into step sizes that are multiples of the loader batch")
     learner.checkpoint_metadata["ppo_experiment"] = contract
-    if saved != contract:
+    if dist_ctx.is_main and saved != contract:
         write_run(identity, contract)
-    if not baseline.exists():
+    if dist_ctx.is_main and not baseline.exists():
         learner.save(baseline, extra=dict(initial_seed=settings.initial_seed) if fresh else None)
-    if fresh:
+    barrier(dist_ctx)
+    if create and not dist_ctx.is_main:
+        del learner
+        learner, manifest = Learner.load(baseline, device)
+    if fresh and dist_ctx.is_main:
         print(json.dumps(dict(reward_version=reward_version, initial=str(initial), resuming=resume)), flush=True)
     last = manifest.get("progress", {}).get("ppo_round", 0) if resume else 0
     history = dict(iterations={})
-    if last:
+    if last and dist_ctx.is_main:
         latest_report = output / f"round-{last:04d}" / "report.json"
         if not latest_report.is_file() and learner.checkpoint_metadata.get("ppo_report"):
             write_run(latest_report, learner.checkpoint_metadata["ppo_report"])
+    barrier(dist_ctx)
     if iterations is not None:
         for number in range(1, last + 1):
             summary = output / f"round-{number:04d}" / "report.json"
             if summary.is_file():
                 history["iterations"][str(number)] = json.loads(summary.read_text())
     final_checkpoint = checkpoints / "round-0010"
-    if last == 10 and not final_checkpoint.exists():
+    if dist_ctx.is_main and last == 10 and not final_checkpoint.exists():
         archive_checkpoint(current, final_checkpoint)
+    barrier(dist_ctx)
     rounds = count(last + 1) if iterations is None else range(last + 1, iterations + 1)
     with ExitStack() as stack:
         actor = learner.model
@@ -395,8 +450,9 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
         )
         if pool is not None:
             start_replay_server()
+            workers = {"workers": max(4, VALUE_READ_ENGINES // dist_ctx.world_size)} if dist_ctx.is_distributed else {}
             scorer = FightTargets(actor, learner.vocabulary, stack,
-                                  engine_factory=lambda: AlphaEngine(root=settings.engine_root, privileged=True))
+                                  engine_factory=lambda: AlphaEngine(root=settings.engine_root, privileged=True), **workers)
             if cfg.async_collection:
                 executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
                 stack.callback(executor.shutdown, wait=True, cancel_futures=True)
@@ -432,14 +488,17 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
             while collected_macros < cfg.ppo_batch_size:
                 slot = len(waves)
                 macros, seeds = _full_wave(pool, runner, directory, settings, cfg.ppo_batch_size,
-                                           number, slot, exclude | seeds_used, wave_timings)
+                                           number, slot, exclude | seeds_used, wave_timings, dist_ctx)
                 collected_macros += macros
                 seeds_used.update(seeds)
                 name = f"runs-{slot:03d}"
                 waves[name] = directory/name
             planning_started = time.monotonic()
-            choices = practice.planned_starts(output, number, actor, learner.vocabulary,
+            choices = None
+            if dist_ctx.is_main:
+                choices = practice.planned_starts(output, number, actor, learner.vocabulary,
                                              settings.fight_groups, f"{settings.seed_root}:{number}")
+            choices = broadcast_object(choices, dist_ctx)
             planning_seconds = time.monotonic() - planning_started
             if choices:
                 jobs = []
@@ -447,7 +506,7 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
                     group = f"practice-{number}-{i}"
                     jobs.append((row["character"], dict(seed=row["seed"], run_id=group, group=group,
                                 resume=row["path"], fresh_seed=row["fresh_seed"], until_fight_end=True), None))
-                _wave(pool, runner, directory/"practice", jobs, practice_mode=True, timings=wave_timings)
+                _wave(pool, runner, directory/"practice", jobs, practice_mode=True, timings=wave_timings, dist_ctx=dist_ctx)
                 waves["practice"] = directory/"practice"
             pool.clear_tables()
             collected = time.monotonic()
@@ -455,7 +514,7 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
             step_size = min(cfg.ppo_step_size, cfg.ppo_batch_size)
             train_size = max(cfg.ppo_batch_size, (sum(counts.values()) // step_size) * step_size)
             gae.price(waves, size=train_size, seed=f"{settings.seed_root}:{number}:ppo",
-                      model=actor, vocabulary=learner.vocabulary, scorer=scorer)
+                      model=actor, vocabulary=learner.vocabulary, scorer=scorer, dist_ctx=dist_ctx)
             priced = time.monotonic()
             def start_prefetch(epoch, report):
                 nonlocal prefetch, next_runner, training_resumed
@@ -473,7 +532,7 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
             can_prefetch = cfg.async_collection and (iterations is None or number < iterations)
             updates = gae.fit_epochs(learner, waves, epochs=cfg.ppo_epochs, clip=settings.clip,
                                      window_shards=settings.window_shards, seed=f"{settings.seed_root}:{number}:epochs",
-                                     target_kl=cfg.target_kl, **({"on_epoch_end": start_prefetch} if can_prefetch else {}))
+                                     target_kl=cfg.target_kl, dist_ctx=dist_ctx, **({"on_epoch_end": start_prefetch} if can_prefetch else {}))
             training_finished = time.monotonic()
             epoch_seconds = [m["duration_seconds"] for m in updates]
             finished = time.monotonic()
@@ -490,11 +549,16 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
                 report.update(async_prefetched=prefetched, prefetch_overlap_seconds=overlap)
             extra = dict(run_identity_sha256=run_identity_sha256, ppo_round=number,
                          ppo_report=report, training_seeds=sorted(seeds_used))
-            learner.save(current, extra=extra)
-            if number == 10:
-                archive_checkpoint(current, final_checkpoint)
-            write_run(directory/"report.json", report)
-            prune_round_artifacts(output, number)
+            if dist_ctx.is_main:
+                learner.save(current, extra=extra)
+                if number == 10:
+                    archive_checkpoint(current, final_checkpoint)
+                write_run(directory/"report.json", report)
+                prune_round_artifacts(output, number)
+            else:
+                prior = learner.checkpoint_metadata.get("training_seeds", [])
+                learner.checkpoint_metadata["training_seeds"] = sorted(set(prior) | seeds_used)
+            barrier(dist_ctx)
             if iterations is not None:
                 history["iterations"][str(number)] = report
     if iterations is not None and iterations >= 10:
@@ -502,6 +566,9 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
                                                   for i in range(1, 11)):
             raise ValueError("Formal comparison needs ten recorded rounds of at least 32,768 decisions each")
         del learner
-        history["evaluation"] = compare_a10_checkpoints(output/"evaluation-0010", baseline, final_checkpoint,
+        barrier(dist_ctx)
+        if dist_ctx.is_main:
+            history["evaluation"] = compare_a10_checkpoints(output/"evaluation-0010", baseline, final_checkpoint,
                                                        device, settings, baseline="initial" if fresh else "distilled")
+        barrier(dist_ctx)
     return history
