@@ -43,6 +43,7 @@ from dataclasses import replace
 import torch
 
 from main.encoding.batch import given
+from main.env.dist import all_reduce_tensor, current_context
 from main.env.protocol import ProtocolError
 from main.play.rollout import precision_context
 
@@ -98,6 +99,7 @@ class Clipped:
         self._samples = self._samples_all = 0
         # With a κ for each source, the tallies over everything by source.
         self._sources = {}
+        self._local_totals = None
 
     def coefficient(self, micro):
         """κ of a microbatch: the one κ, or its source's."""
@@ -112,6 +114,7 @@ class Clipped:
     def __call__(self, learner, prepared, micro):
         """(loss, entropy at temperature 1, accuracy counts) of every macro-action of a
         microbatch, the loss differentiable."""
+        self._restore_local_totals()
         missing = [item for item in micro if None in (item.temperature, item.old_log_prob, item.advantage)]
         if missing:
             item = missing[0]
@@ -237,6 +240,60 @@ class Clipped:
     def take(self):
         """What was seen since the last `take` or `flush`, as means over its macro-actions."""
         return self.means(*self.flush())
+
+    def _restore_local_totals(self):
+        if self._local_totals is not None:
+            (self._all, self._samples_all, self.approx_kl_sum, self.approx_kl_count,
+             self.phase_tallies, self.ev_tallies, self.aux_tally, self._sources) = self._local_totals
+            self._local_totals = None
+
+    def sync_distributed(self, dist_ctx=None):
+        """Publish global cumulative telemetry, retaining local totals for further replay."""
+        ctx = dist_ctx or current_context()
+        if not ctx.is_distributed:
+            return
+        self._restore_local_totals()
+        self._local_totals = (self._all, self._samples_all, self.approx_kl_sum, self.approx_kl_count,
+                              self.phase_tallies, self.ev_tallies, self.aux_tally, self._sources)
+        device = ctx.device or current_context().device
+
+        def vector(value, width):
+            if value is None:
+                return torch.zeros(width, dtype=torch.float64, device=device)
+            return torch.as_tensor(value, dtype=torch.float64, device=device).reshape(width)
+
+        def reduce_tally(tally, count):
+            values = vector(tally, len(TALLY))
+            maxima = values[list(MAXIMA)]
+            if tally is None:
+                maxima.fill_(-math.inf)
+            all_reduce_tensor(maxima, ctx, torch.distributed.ReduceOp.MAX)
+            packed = all_reduce_tensor(torch.cat((values, vector(count, 1))), ctx)
+            packed[list(MAXIMA)] = maxima
+            return packed[:-1], int(packed[-1])
+
+        self._all, self._samples_all = reduce_tally(self._all, self._samples_all)
+        if isinstance(self.kl, dict):
+            sources = {}
+            for source in sorted(self.kl):
+                tally, count = reduce_tally(*self._sources.get(source, (None, 0)))
+                if count:
+                    sources[source] = tally, count
+            self._sources = sources
+
+        phases = ("combat", "outside")
+        parts = [vector(self.approx_kl_sum, 1), vector(self.approx_kl_count, 1)]
+        if self.joint:
+            parts.extend(vector(self.phase_tallies.get(phase), 2) for phase in phases)
+            parts.extend(vector(self.ev_tallies.get(phase), 5) for phase in phases)
+            parts.append(vector(self.aux_tally, 3))
+        reduced = all_reduce_tensor(torch.cat(parts), ctx).split([part.numel() for part in parts])
+        self.approx_kl_sum = reduced[0][0]
+        self.approx_kl_count = int(reduced[1][0])
+        if self.joint and self._samples_all:
+            self.phase_tallies = dict(zip(phases, reduced[2:4]))
+            self.ev_tallies = dict(zip(phases, reduced[4:6]))
+            self.aux_tally = reduced[6] if reduced[6][0].item() else None
 
     def summary(self):
         """The same over everything seen; with a κ for each source, by source too (`sources`)."""

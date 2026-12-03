@@ -11,6 +11,7 @@ import torch
 from main.network.checkpoint import load_model, restore_training, save_checkpoint
 from main.network.config import TrainConfig
 from main.network import ema
+from main.env.dist import all_gather_object, all_reduce_grads, all_reduce_tensor, current_context
 from main.encoding.batch import given
 from main.learn.loader import batches
 from main.network.optim import BootstrapSchedule, build_optimizer, clear_momentum
@@ -112,17 +113,20 @@ class Learner:
     """
 
     def __init__(
-        self, model, vocabulary, config=None, *, policy_version=0, decay_updates=0
+        self, model, vocabulary, config=None, *, policy_version=0, decay_updates=0, dist_ctx=None
     ):
         from accelerate import Accelerator
 
         self.config = config or TrainConfig()
+        self.dist_ctx = dist_ctx or current_context()
         self.accelerator = Accelerator(
             cpu=model.device.type == "cpu",
             mixed_precision=self.config.precision,
             gradient_accumulation_steps=1,
         )
-        if self.accelerator.num_processes != 1:
+        if self.accelerator.num_processes > 1 and not (
+            self.dist_ctx.is_distributed and self.accelerator.num_processes == self.dist_ctx.world_size
+        ):
             raise ValueError(
                 "v1 uses one GPU learner; distributed reductions have not been enabled"
             )
@@ -330,7 +334,10 @@ class Learner:
         if total is None or total < 1:
             raise ValueError("A pass needs the macro count of its whole data set")
         # The same scale applies to every microbatch, window and the final short step.
-        loss_scale = total / (cfg.logical_batch_size * accumulate)
+        ctx = self.dist_ctx
+        world = ctx.world_size
+        loss_scale = total / (cfg.logical_batch_size * accumulate * world)
+        params = [p for group in self.optimizer.param_groups for p in group["params"]]
         self.model.train()
         total_metrics = defaultdict(float)
         weights = 0.0
@@ -421,7 +428,14 @@ class Learner:
                 break
             logical = next(logicals, None)
             waited = time.monotonic() - update_started
-            if logical is None:
+            if world > 1:
+                # Exhausted shards still contribute to the last global updates.
+                active = torch.tensor(int(logical is not None), device=self.model.device)
+                if not all_reduce_tensor(active, ctx).item():
+                    break
+                if logical is None:
+                    logical = ()
+            elif logical is None:
                 break
             self.optimizer.zero_grad(set_to_none=True)
             logical_rows = []
@@ -456,6 +470,12 @@ class Learner:
                 logical_rows.append(rows.detach())
                 logical_items.extend(micro)
             samples_seen += len(logical_items)
+            if world > 1:
+                # An optimizer skips a globally unused parameter (including its momentum
+                # and decay). An entirely unrun global step has explicit zero gradients.
+                used = torch.tensor([bool(logical_rows), *(p.grad is not None for p in params)],
+                                    dtype=torch.int32, device=self.model.device)
+                any_rows, *used = all_reduce_tensor(used, ctx).tolist()
             if not logical_rows:
                 # Every sample of the step was left unrun: its gradient is zero, and the
                 # optimizer steps on it as it would have.
@@ -471,6 +491,12 @@ class Learner:
             # one's backward runs, before the update counter moves on.
             while pending:
                 finish(pending.pop(0))
+            if world > 1:
+                all_reduce_grads(params, ctx)
+                if any_rows:
+                    for p, present in zip(params, used):
+                        if not present:
+                            p.grad = None
             norm = self.accelerator.clip_grad_norm_(
                 (p for group in self.optimizer.param_groups for p in group["params"]),
                 cfg.max_grad_norm,
@@ -550,6 +576,21 @@ class Learner:
             update_started = time.monotonic()
         while pending:
             finish(pending.pop(0))
+        if world > 1:
+            totals = (weights, total_metrics["loss"], total_metrics["entropy"], accuracy_correct,
+                      accuracy_decisions, samples_seen, unrun)
+            reports = all_gather_object((totals, dict(sources), dict(shapes)), ctx)
+            (weights, total_metrics["loss"], total_metrics["entropy"], accuracy_correct,
+             accuracy_decisions, samples_seen, unrun) = map(sum, zip(*(r[0] for r in reports)))
+            sources.clear()
+            shapes.clear()
+            for _, rank_sources, rank_shapes in reports:
+                for target, entries in ((sources, rank_sources), (shapes, rank_shapes)):
+                    for name, values in entries.items():
+                        for i, value in enumerate(values):
+                            target[name][i] += value
+            if hasattr(objective, "sync_distributed"):
+                objective.sync_distributed(ctx)
         if self.vocabulary.unregistered():
             total_metrics["unregistered_names"] = self.vocabulary.unregistered()
         for key in ("loss", "entropy"):
