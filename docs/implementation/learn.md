@@ -68,7 +68,7 @@ PPO 运行、练习入场估值、GAE 分片读取与战斗端点地图估值均
 
 六角色 A10 稠密实验通过 `iterate --fresh-dense` 从 profile 创建共享随机模型，按全局 `--seed` 初始化并保存 `initial` 检查点。随后直接用 PPO 的双链 GAE 学习两头。局外头用 softplus 输出非负的剩余回报估值。战斗头保持带符号的价值差，非最终战存活仍用同背景出入场估值，终局胜负的出场端分别为 3 和 0。局外链累计楼层、Boss 和通关的实际整局奖励。轨迹、恢复标记和检查点校验各自的奖励与目标版本，定价拒绝混用两种轨迹。显式指定轮次上限并完成至少 10 轮后，以 `initial`、第 10 轮实时权重和 EMA 进行同种子评估。
 
-A10 双链 PPO 的 `--forever` 从 `current` 的下一轮持续训练。每轮提交最新权重、优化器和报告，第 10 轮检查点单独归档；每轮结束后自动清理超出最近 3 轮练习窗口的旧轮次轨迹、练习与战斗分片，仅保留历轮 `report.json` 与 `practice-starts.json`（蒸馏同样在每轮落盘后清理早于最新 1 轮的训练波分片，保留留出波与 `summary.json`）。正式配对评估由带轮次上限的运行执行。
+A10 双链 PPO 的 `--forever` 从 `current` 的下一轮持续训练。每轮提交最新权重、优化器和报告，第 10 轮检查点单独归档；每轮结束后自动清理超出最近 3 轮练习窗口的旧轮次轨迹、练习与战斗分片，仅保留历轮 `report.json` 与 `practice-starts.json`（蒸馏同样在每轮落盘后清理早于最新 1 轮的训练波分片，保留留出波与 `summary.json`）。正式配对评估由带轮次上限的运行执行。跨进程异步 PPO（`main/async_ppo.py`，由 `--async-actor-gpus` 与 `--async-learner-gpus` 触发）由无 CUDA 状态的 CPU supervisor 分别派生独立的 Actor 与 Learner 进程组（单卡直起，多卡经 `torch.distributed.run` 启动独立进程组），通过 `/dev/shm` 原子文件总线（`bootstrap.json`、`ready/round-NNNN.json`、`done/round-NNNN.json`、保留最新 2 份不可变快照的 `weights/v*.pt`）解耦采集与定价/训练：Actor 以 `inference=True` 运行并保留 `SamplingGraphs` CUDA 图（权重变更时经表 epoch 重置 `Samplers` 与工人端 `Sent` 映射），Learner 独占锁、契约、GAE 定价（使用最新 Critic）、PPO 2-Epoch 优化、权重发布与检查点落盘（原始波清理窗口扩展至 `KEEP_RAW_ROUNDS + 1` 避免与练习规划竞争），并在 `--async-max-lag`（默认 1）下将策略滞后严格封顶在 1 轮，同时在每轮 `report.json` 记录 `async_round_lag`、`async_policy_lag`、`async_actor_wait_seconds`、`async_learner_wait_seconds`、`effective_round_seconds` 与 `effective_decisions_per_second`。
 
 战斗结局辅助监督随选中的宏决策写入优势文件。每个战斗宏决策读取同场胜负及 `(出场 HP − 入场 HP) / 入场最大 HP`，生命差限制在 [−1, 1]。胜负交叉熵和生命差平方误差之和以 0.1 权重加入 PPO 损失。标量战斗目标仍由出入场价值差给出。
 

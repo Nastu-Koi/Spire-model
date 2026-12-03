@@ -122,6 +122,28 @@ python -m main --device cuda --seed 0 iterate --fresh-dense \
 
 `--fresh-dense` 从随机初始化开始同时学习策略、局外价值和战斗价值，跳过蒸馏与 EV／胜率准入。原始随机权重保存于 `initial`。特权交叉注意力结构使用新运行目录。`--forever` 持续训练并逐轮保存 `current`，用相同参数和输出目录恢复。需要跑完第 10 轮并做 600 局配对比较时，使用 `--iterations 10`。奖励与边界见 [环境实现](docs/implementation/env.md#奖励)。
 
+### 多卡 SPMD 与跨进程异步 PPO
+
+多卡同步数据并行可直接通过 `torchrun` 启动（配套 `configs/zhangchi-4xa100-a9-v7.json`）：
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5,6,7 python -m torch.distributed.run --standalone --nproc_per_node=4 \
+  -m main --device cuda iterate --config configs/zhangchi-4xa100-a9-v7.json \
+  --checkpoint checkpoints/a10-v7-redesign/rl-a9-five-v6/round-0051 \
+  --output runs/a10-v7-redesign/rl-a9-five-v7 --seed-root a10-v7-redesign-rl-a9-five-v7 \
+  --characters Ironclad Silent Defect Regent Necrobinder --ascension 9 --workers 20 --forever
+```
+
+跨进程 Actor-Learner 异步管线（`main/async_ppo.py`）通过 `--async-actor-gpus` / `--async-learner-gpus` 启用，可将采样与 GAE/PPO 更新隔离在独立 OS 进程（支持单卡共享或 Disaggregated 多卡切分，如 `4,5,6` 采样 + `7` 训练），默认严格限制最大 1 轮策略滞后（`--async-max-lag 1`）：
+
+```bash
+python -m main --device cuda iterate --config configs/rtxpro6000-a9-v7.json \
+  --checkpoint checkpoints/a10-v7-redesign/rl-a9-five-v6/round-0051 \
+  --output runs/a10-v7-redesign/rl-a9-five-v7 --seed-root a10-v7-redesign-rl-a9-five-v7 \
+  --characters Ironclad Silent Defect Regent Necrobinder --ascension 9 \
+  --workers 64 --async-actor-gpus 0 --async-learner-gpus 0 --async-max-lag 1 --forever
+```
+
 ## 旧单价值头检查点
 
 旧五角色检查点保留原合并轮驱动。以下校准、药价与秩优势参数适用于该驱动。
