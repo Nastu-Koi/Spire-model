@@ -11,7 +11,7 @@
 | `seeds.py` | 种子的分组键（`split_group`、`seed_group`），评估种子的隔离检查（`validate_evaluation_seeds`）；采样轮的种子与难度分配（由种子根与轮号派生：`round_seeds`、`round_ascensions`）与要避开的种子（`excluded_seeds`） |
 | `public_history.py` | 公开历史契约的版本与 unknown 记忆 |
 | `engine.py`、`dotnet_runtime.py` | Alpha 训练宿主、旧 CLI 宿主与 .NET 运行时选择 |
-| `runtime.py`、`processes.py` | 资源设置与可复现性清单；随父进程结束的子进程、结束进程组、归还空闲堆内存 |
+| `runtime.py`、`processes.py`、`dist.py` | 资源设置与可复现性清单（含关闭 duck shape、提高 Dynamo `recompile_limit`、固定 Inductor `subprocess` 工人并在多卡下按 `LOCAL_RANK` 绑定 GPU 与隔离编译缓存）；随父进程结束的子进程、结束进程组、归还空闲堆内存；多卡 SPMD 进程组与合并展平梯度规约 |
 | `clock.py` | 进程内按名字累计的耗时与次数（各线程各记各的，读两次取差）；引擎回复的等待与解析在这里记，采样与采集进程的分项见 [play](play.md) |
 
 ## 契约版本

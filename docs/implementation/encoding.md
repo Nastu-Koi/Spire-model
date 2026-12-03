@@ -1,6 +1,6 @@
 # encoding：公开实体、规则与批打包
 
-默认编码契约为 `public-encoding-v7`，结构 6 检查点使用 `public-encoding-v6`。所有路径经同一`observation`读取完整公开帧；`fields`保留字段身份、数值与known/applicable。引用和候选标识仅路由，不作特征。
+默认编码契约为 `public-encoding-v7`，结构 6 检查点使用 `public-encoding-v6`。所有路径经同一`observation`读取完整公开帧；`fields`保留字段身份、数值与known/applicable。引用和候选标识仅路由，不作特征。`observation(..., cleaned=True, mutate=True)` 允许在调用方独占的新解码已清洗帧上原地补充实体派生字段，跳过逐实体浅拷贝；默认 `mutate=False` 保持输入不可变。`_merge_cards` 按类型区分元组键排序邻居，避免对每条边调用 `repr`。
 
 新词表在检查点中保存 `combat_piles_only=true`。局外编码永久牌组及其张数。战斗阶段或公开帧带有战斗牌区时，编码手牌、抽牌堆、弃牌堆、消耗堆，以及结算中的出牌区。永久牌组保留一个摘要，其张数读取公开帧中的永久牌组计数。战斗内选牌也按这一规则读取，已选牌、候选和规则所指向的具体卡牌均可寻址。两个适配器在战斗中都发布空牌堆摘要，因此开战时手牌为空也能识别。原始帧仍供战斗入场统计和冻结教师使用。旧检查点缺少该字段时沿用包含永久牌组的输入，显式迁移会启用新规则。
 

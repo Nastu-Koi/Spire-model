@@ -8,7 +8,7 @@ A10 双链采样的战斗记录保存入战和战后首个决策的资源快照�
 
 ## 采样进程分工
 
-PPO 整局首波的目标局数为 `96 × max(1, ppo_batch_size // 32768)`，补采波为 96。按角色数整除后，默认每角色至少分配 16 局，再受 `runs_per_character` 上限约束；显式角色配额优先。扩容首波在启动前将默认每角色局数写入轮目录的 `first-wave-size.json`。已有首波且没有该记录的旧轮次按原配额续采。开启 `TrainConfig.async_collection` 时，后台单线程在独立 CUDA stream 上使用同步后的独立推理副本预采下一轮首波 `runs-000`（与当前轮第二个 PPO epoch 并行），跳过该轮采样 CUDA 图录制以避免并发流冲突。
+PPO 整局首波的目标局数为 `96 × max(1, ppo_batch_size // 32768)`，补采波为 96。按角色数整除后，默认每角色至少分配 16 局，再受 `runs_per_character` 上限约束；显式角色配额优先。扩容首波在启动前将默认每角色局数写入轮目录的 `first-wave-size.json`。已有首波且没有该记录的旧轮次按原配额续采。多卡 SPMD（`torchrun`）下，各 rank 按 `todo[rank::world_size]` 并行采样并各自写入 `.rank-r` 子目录，波末由 rank 0 调用 `merge_rank_waves` 原子合并分片、索引、摘要、GAE 标量与战斗入场存档（重写 `fights.jsonl` 内路径指向正式目录，与单卡落盘格式完全一致）；`evaluate` 命令同样支持按 `listed[rank::world_size]` 多卡分片并行评估并由 rank 0 汇总 `report.json`。开启 `TrainConfig.async_collection` 时，后台单线程在独立 CUDA stream 上使用同步后的独立推理副本预采下一轮首波 `runs-000`（与当前轮第二个 PPO epoch 并行），跳过该轮采样 CUDA 图录制以避免并发流冲突。
 
 RL 整局采样在局外宏动作首次出现多个可选动作时请求价值。采集进程从该次前向的第 0 个 token 读取全局表示，按采样精度运行的主干与动作打分共享，价值头使用 FP32。价值标量与动作结果同批回传，多选的后续步骤沿用宏动作首值。
 
