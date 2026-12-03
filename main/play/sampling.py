@@ -35,7 +35,7 @@ import queue
 import threading
 import time
 import traceback
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from multiprocessing.connection import wait
 
 import torch
@@ -64,9 +64,9 @@ SILENCE_SECONDS = 60
 # While a pass runs on the GPU, how often the collecting process looks for decisions to
 # prepare the next one from, and whether the pass is done.
 POLL_SECONDS = 0.001
-# Short batch-coalescing window so compiled GPU passes reach ~28-32 decisions without stalling tail runs.
+# Short batch-coalescing window so compiled GPU passes fill larger batches without stalling tail runs.
 INFER_WAIT_SECONDS = 0.002
-INFER_TARGET_BATCH = 32
+INFER_TARGET_BATCH = 48
 # What a round's decisions are counted under (`Samplers.channels`): the policy's network,
 # which takes every decision, inside fights and outside them.
 POLICY = "policy"
@@ -418,8 +418,7 @@ class Samplers:
         # The encoder's output for what the processes have sent, during a round (`wire`).
         self._tables = None
         self._tables_key = None
-        # During a round: answers the launched passes the GPU is done with (`_collect`).
-        self._settle = None
+        self._unpack_pool = None
         processes = min(processes, engines)
         context = multiprocessing.get_context("fork")
         self.taken = context.Value("i", 0)
@@ -480,6 +479,9 @@ class Samplers:
 
     def close(self):
         """End the processes and their engines."""
+        if self._unpack_pool is not None:
+            self._unpack_pool.shutdown(wait=True)
+            self._unpack_pool = None
         self._tables = self._tables_key = None
         for connection in self.connections:
             connection.close()
@@ -509,8 +511,6 @@ class Samplers:
         except BaseException:
             self.close()
             raise
-        finally:
-            self._settle = None
 
     def _collect(self, runner, jobs, sample, on_run, layout):
         self.model.eval()
@@ -546,7 +546,6 @@ class Samplers:
             while pending and pending[0].done():
                 self._finish(pending.popleft())
 
-        self._settle = settle
         while active or pending:
             settle()
             ready = []
@@ -621,7 +620,7 @@ class Samplers:
                         break
                     _drain(more)
             if asked:
-                pending.extend(self._answer(runner, asked, sample))
+                self._answer(runner, asked, sample, pending)
             # Every pass but the one just launched is answered: by now the GPU has it done,
             # or is about to.
             while len(pending) > (1 if asked else 0):
@@ -643,16 +642,17 @@ class Samplers:
         (`docs/implementation/play.md`)."""
         return self._timing.report()
 
-    def _answer(self, runner, asked, sample):
+    def _answer(self, runner, asked, sample, pending):
         """Launch the passes that answer the processes asking, counting their decisions;
-        returns them, for `_finish`. With a `bias_budget` they are answered in passes of at
+        appends them to `pending` for `_finish`. With a `bias_budget` they are answered in passes of at
         most that many rows × width², the widest last: a pass's relation biases are every
         global layer's [rows, heads, width, width] at once, and one state of some 600 tokens
         would widen every row of its pass. A process's decisions stay in one pass, since it
         waits for one answer."""
         self.channels[POLICY] += sum(len(entries) for _, entries in asked)
         if self.bias_budget is None:
-            return [self._launch(runner, asked, sample)]
+            pending.append(self._launch(runner, asked, sample, pending))
+            return
         passes, current, rows, widest = [], [], 0, 0
         for item in sorted(asked, key=lambda item: max(map(_width, item[1]), default=0)):
             wide = max(map(_width, item[1]), default=0)
@@ -665,32 +665,54 @@ class Samplers:
         if len(passes) > 1:
             self.split["passes"] += 1
             self.split["widest"] = max(self.split["widest"], widest)
-        return [self._launch(runner, part, sample) for part in passes]
+        for part in passes:
+            pending.append(self._launch(runner, part, sample, pending))
 
-    def _launch(self, runner, asked, sample):
+    def _prepare(self, tagged, stream=None):
+        with torch.cuda.stream(stream) if stream is not None else nullcontext():
+            decisions, unregistered = unpack([entry[1] for entry in tagged], self._tables)
+            temps = [entry[2] for entry in tagged]
+            temperatures = 1.0 if all(t == 1.0 for t in temps) else torch.tensor(temps, dtype=torch.float32)
+            requested = [row for row, entry in enumerate(tagged) if entry[3]]
+            value_rows = torch.tensor(requested) if requested else None
+            private = pad_private([tagged[i][4] for i in requested])
+            return decisions, unregistered, temperatures, requested, value_rows, private
+
+    def _launch(self, runner, asked, sample, pending):
         """Launch one pass of the network for the decisions of several sampling processes:
-        each sent a list of (job, packed decision, temperature). Nothing here waits for the
-        GPU: the decisions go up and the choices come back by queued copies (`wire.on_device`,
-        pinned host memory), so the pass before this one may still be running. Returns the
-        pass, for `_finish` to answer."""
+        prepare its inputs while the main thread returns the previous pass to its processes."""
         timing = self._timing
         tagged = [entry for _, entries in asked for entry in entries]
         network = self.model
         started = time.monotonic()
-        decisions, unregistered = unpack([entry[1] for entry in tagged], self._tables)
+        if pending and network.device.type == "cuda":
+            if self._unpack_pool is None:
+                self._unpack_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="unpack")
+            # unpack enqueues device operations on the same stream as choose.
+            stream = torch.cuda.current_stream(network.device)
+            future = self._unpack_pool.submit(self._prepare, tagged, stream)
+            while pending:
+                if len(pending) > 1 or pending[0].done():
+                    # _finish accounts for readback and sending itself.
+                    timing.unpacking += time.monotonic() - started
+                    self._finish(pending.popleft())
+                    started = time.monotonic()
+                elif future.done():
+                    break
+                else:
+                    wait_futures([future], timeout=POLL_SECONDS)
+            prepared = future.result()
+        else:
+            prepared = self._prepare(tagged)
+        decisions, unregistered, temperatures, requested, value_rows, private = prepared
         self.vocabulary.report(unregistered)
         unpacked = time.monotonic()
         timing.unpacking += unpacked - started
-        if self._settle is not None:
-            # `_finish` accounts its own time.
-            self._settle()
-            unpacked = time.monotonic()
         with torch.inference_mode(), precision_context(network, runner.precision):
-            temps = [entry[2] for entry in tagged]
-            temperatures = 1.0 if all(t == 1.0 for t in temps) else on_device(torch.tensor(temps, dtype=torch.float32), network.device)
-            requested = [row for row, entry in enumerate(tagged) if entry[3]]
-            value_rows = on_device(torch.tensor(requested), network.device) if requested else None
-            private = pad_private([tagged[i][4] for i in requested])
+            if isinstance(temperatures, torch.Tensor):
+                temperatures = on_device(temperatures, network.device)
+            if requested:
+                value_rows = on_device(value_rows, network.device)
             # Whether a value row is in combat, from the host's flags: asking the device would
             # make the host wait for the pass so far (one decision a message, so rows are entries).
             host_in_combat = decisions.batch.host_in_combat
@@ -710,7 +732,7 @@ class Samplers:
                 host = torch.empty(table.shape, dtype=table.dtype, pin_memory=True)
                 host.copy_(table, non_blocking=True)
                 event = torch.cuda.Event()
-                event.record()
+                event.record(torch.cuda.current_stream(table.device))
             else:
                 host, event = table, None
         timing.choosing += time.monotonic() - unpacked

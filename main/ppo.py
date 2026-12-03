@@ -64,6 +64,26 @@ class Settings:
             raise ValueError("Fresh dense PPO requires all six characters at A10")
 
 
+def _wave_per_character(settings, ppo_batch_size, slot):
+    scale = max(1, ppo_batch_size // 32768) if slot == 0 else 1
+    return min(settings.runs_per_character, max(16, 96 * scale // max(len(settings.characters), 1)))
+
+
+def _first_wave_size(directory, settings, ppo_batch_size):
+    size = _wave_per_character(settings, ppo_batch_size, 0)
+    refill = _wave_per_character(settings, ppo_batch_size, 1)
+    if size == refill:
+        return size
+    plan = directory / "first-wave-size.json"
+    if plan.exists():
+        return json.loads(plan.read_text())
+    if (directory / "runs-000").exists():
+        # A round started before scaled waves used the refill size.
+        return refill
+    write_run(plan, size)
+    return size
+
+
 def _wave(pool, runner, directory, jobs, *, practice_mode, timings=None):
     started = time.monotonic()
     writer = WaveWriter(directory, resume=True, fight_entries=True)
@@ -335,13 +355,14 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
             waves = {}
             wave_timings = {}
             seeds_used = set()
-            # Add full waves until 32k new macros have actually been collected.
+            # Add full waves until the target macro count has been collected.
             # Each seed occurs in one game, including after resuming an interrupted wave.
             collected_macros = 0
             while collected_macros < cfg.ppo_batch_size:
                 slot = len(waves)
                 name = f"runs-{slot:03d}"
-                per_char = min(settings.runs_per_character, max(16, 96 // max(len(settings.characters), 1)))
+                per_char = (_first_wave_size(directory, settings, cfg.ppo_batch_size) if slot == 0
+                            else _wave_per_character(settings, cfg.ppo_batch_size, slot))
                 wave_counts = (
                     {c: settings.character_runs.get(c, per_char) for c in settings.characters}
                     if settings.character_runs

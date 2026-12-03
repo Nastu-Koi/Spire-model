@@ -831,3 +831,99 @@ def test_sampling_budget_uses_expanded_sequence_capacity():
     header[-WIDTHS] = 12
     header[-1] = 172
     assert _width((None, [header])) == 172
+
+
+def test_first_wave_scales_and_resumes_its_original_size(tmp_path):
+    from types import SimpleNamespace
+    from main.ppo import _first_wave_size, _wave_per_character
+
+    settings = SimpleNamespace(characters=list("ABCDE"), runs_per_character=50)
+    assert _wave_per_character(settings, 32768, 0) == 19
+    assert _wave_per_character(settings, 65536, 0) == 38
+    assert _wave_per_character(settings, 65536, 1) == 19
+    settings.runs_per_character = 25
+    assert _wave_per_character(settings, 65536, 0) == 25
+    assert _first_wave_size(tmp_path, settings, 65536) == 25
+    (tmp_path / "runs-000").mkdir()
+    assert _first_wave_size(tmp_path, settings, 65536) == 25
+    (tmp_path / "first-wave-size.json").unlink()
+    assert _first_wave_size(tmp_path, settings, 65536) == 19
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_unpack_overlaps_readback_and_joins_worker(monkeypatch, fail):
+    from collections import deque
+    from contextlib import nullcontext
+    from threading import Event, current_thread
+    from types import SimpleNamespace
+    from main.play import sampling
+
+    main = current_thread()
+    workers, reports, replies = [], [], []
+    preparing, answered = Event(), Event()
+    stream = object()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+
+    def stream_scope(selected):
+        assert selected is stream
+        return nullcontext()
+
+    monkeypatch.setattr(torch.cuda, "stream", stream_scope)
+    monkeypatch.setattr(sampling, "on_device", lambda tensor, device: tensor)
+
+    real_unpack = sampling.unpack
+
+    def unpack(messages, tables):
+        if current_thread() is not main:
+            workers.append(current_thread())
+            preparing.set()
+            assert answered.wait(2)
+            if fail:
+                raise ValueError("broken wire")
+        return real_unpack(messages, tables)
+
+    network, vocabulary = build(FRAMES)
+    obs, decisions = prepare_decisions(vocabulary, FRAMES[:1])
+    monkeypatch.setattr(sampling, "unpack", unpack)
+    model = SimpleNamespace(device=torch.device("cpu"), choose=network.choose)
+    vocab = SimpleNamespace(report=lambda names: reports.append((current_thread(), names)))
+    runner = SimpleNamespace(precision="fp32")
+
+    def request(process):
+        message = pack(decisions, obs, Sent(process))
+        return [(SimpleNamespace(send=replies.append), [(0, message, 0.5, True, [[1, 2, 3, 4]])])]
+
+    # Exercise the real launch/finish and close paths without forking engines.
+    pool = Samplers.__new__(Samplers)
+    pool.samplers, pool.connections = [], []
+    pool._unpack_pool = None
+    pool._tables = tables(network, 2)
+    pool.model, pool.vocabulary, pool._timing = model, vocab, sampling._Timing()
+    with pool:
+        torch.manual_seed(17)
+        reference = pool._launch(runner, request(0), True, deque())
+        pool._finish(reference)
+        model.device = torch.device("cuda")
+        reference.event = SimpleNamespace(query=preparing.is_set, synchronize=lambda: None)
+        reference.asked = [(SimpleNamespace(send=lambda reply: answered.set()), reference.asked[0][1])]
+        asked = request(1)
+        torch.manual_seed(17)
+        pending = deque([reference])
+        if fail:
+            with pytest.raises(ValueError, match="broken wire"):
+                with pool:
+                    pool._launch(runner, asked, True, pending)
+            assert pool._unpack_pool is None
+        else:
+            pool._finish(pool._launch(runner, asked, True, pending))
+            assert replies[0][0] == replies[1][0]
+            np.testing.assert_array_equal(replies[0][1], replies[1][1])
+            timing = pool._timing
+            timing.seconds = sampling.time.monotonic() - timing.started
+            assert timing.passes == timing.decisions == 3
+            assert timing.waiting == 0
+            assert min(timing.unpacking, timing.choosing, timing.sending) > 0
+            remainder = timing.seconds - timing.unpacking - timing.choosing - timing.sending
+            assert remainder >= 0 and pool.timing["other_seconds"] == round(remainder, 3)
+        assert not pending and reports == [(main, [])] * (1 if fail else 2)
+    assert len(workers) == 1 and not workers[0].is_alive()
