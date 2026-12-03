@@ -58,6 +58,7 @@ import torch
 import torch.multiprocessing as multiprocessing
 from torch.utils.data import DataLoader, Dataset, Subset
 
+from main.data.obs_cache import ObsCacheReader, pack_cached_logical
 from main.data.shards import batch_pad_size, microbatches, sample_lengths, samples
 from main.network.policy import prepare_replay
 from main.env.control import is_policy_frame
@@ -123,6 +124,22 @@ class _Logicals(Dataset):
         logical = self.items[start : start + self.config.logical_batch_size]
         return pack(logical, start, self.vocabulary, self.config, self.skip,
                     first_only=self.first_only, cleaned=self.cleaned, mutate=self.mutate)
+
+
+class _CachedLogicals(Dataset):
+    def __init__(self, items, runs_by_id, vocabulary, config, skip=None, *, first_only=False):
+        self.items, self.runs_by_id = items, runs_by_id
+        self.vocabulary, self.config, self.skip = vocabulary, config, skip
+        self.first_only = first_only
+
+    def __len__(self):
+        return -(-len(self.items) // self.config.logical_batch_size)
+
+    def __getitem__(self, index):
+        start = index * self.config.logical_batch_size
+        logical = self.items[start : start + self.config.logical_batch_size]
+        return pack_cached_logical(logical, start, self.runs_by_id, self.vocabulary, self.config,
+                                   self.skip, first_only=self.first_only)
 
 
 def _share_by_name():
@@ -526,6 +543,145 @@ def _pack_remainders(connection, remainders, producers, vocabulary, config, skip
         connection.close()
 
 
+def _feed_cached(connection, producers, directories, run_ids, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False, include=None, combat=None):
+    """Single forkserver feeder that decodes compact `obs-cache/` blobs once and forks packers."""
+    packers = None
+    try:
+        _feeder_process()
+        random.seed(seed)
+        reader = ObsCacheReader(directories)
+        runs_by_id = {}
+        for rid in run_ids:
+            cached = reader.read_run(rid, vocabulary)
+            if cached is None:
+                _send(connection, ("fallback", None))
+                return
+            runs_by_id[rid] = cached
+        exclude = skip if first_only else None
+        items = []
+        for rid in run_ids:
+            items.extend(runs_by_id[rid].samples(
+                weights, include=include, exclude=exclude, combat=combat, first_only=first_only,
+            ))
+        if shuffle:
+            random.shuffle(items)
+        if items:
+            workers = min(max(config.loader_workers, 1), 8)
+            dataset = _CachedLogicals(items, runs_by_id, vocabulary, config,
+                                      None if first_only else skip, first_only=first_only)
+            packers = _Packers(dataset, workers, producers)
+            packers.finish(connection)
+    except BaseException:
+        _send(connection, ("error", traceback.format_exc()))
+    finally:
+        if packers is not None:
+            packers.end()
+        _send(connection, ("done", 0))
+        connection.close()
+
+
+def _stream_cached(shards, vocabulary, config, *, weights, shuffle, skip, first_only, include, combat, inline):
+    """Try streaming logical batches from `obs-cache/`. Returns an iterator or None if unavailable."""
+    directories = getattr(shards, "directories", None)
+    rows = getattr(shards, "rows", None)
+    if not directories or rows is None:
+        return None
+    if include is not None:
+        run_ids = list(dict.fromkeys(run_id for run_id, _ in include))
+    else:
+        run_ids = list(dict.fromkeys(row["run_id"] for row in rows))
+    if not run_ids:
+        return None
+    reader = ObsCacheReader(directories)
+    if not reader.has_all(run_ids):
+        return None
+    first_run = reader.read_run(run_ids[0], vocabulary)
+    if first_run is None:
+        return None
+
+    if inline or not config.loader_workers or len(run_ids) <= 2:
+        runs_by_id = {run_ids[0]: first_run}
+        for rid in run_ids[1:]:
+            cached = reader.read_run(rid, vocabulary)
+            if cached is None:
+                return None
+            runs_by_id[rid] = cached
+        exclude = skip if first_only else None
+        items = []
+        for rid in run_ids:
+            items.extend(runs_by_id[rid].samples(
+                weights, include=include, exclude=exclude, combat=combat, first_only=first_only,
+            ))
+        if shuffle:
+            random.shuffle(items)
+
+        def _inline_iter():
+            dataset = _CachedLogicals(items, runs_by_id, vocabulary, config,
+                                      None if first_only else skip, first_only=first_only)
+            for index in range(len(dataset)):
+                parts = dataset[index]
+                _report(vocabulary, parts)
+                yield [([replace(items[pos], macro=None, _lengths=None) for pos in positions], prepared)
+                       for positions, prepared in parts]
+
+        return _inline_iter()
+
+    def _mp_iter():
+        _share_by_name()
+        _release_shared()
+        context = _feeders()
+        registry = tempfile.TemporaryDirectory(prefix="spire-loader-")
+        producers = Path(registry.name)
+        receiver, sender = context.Pipe(duplex=False)
+        process = None
+        try:
+            try:
+                process = context.Process(
+                    target=_feed_cached,
+                    args=(sender, producers, directories, run_ids, weights, vocabulary, config,
+                          shuffle, random.getrandbits(64), skip, first_only),
+                    kwargs={k: v for k, v in (("include", include), ("combat", combat)) if v is not None},
+                )
+                process.start()
+            finally:
+                sender.close()
+            short_batch = None
+            while True:
+                ready = wait([receiver], timeout=FEEDER_SILENCE_SECONDS)
+                if not ready:
+                    if not process.is_alive():
+                        raise RuntimeError("Cached loader feeder exited without finishing")
+                    continue
+                try:
+                    kind, value = receiver.recv()
+                except EOFError:
+                    raise RuntimeError("Cached loader feeder exited without finishing") from None
+                if kind == "fallback":
+                    return False
+                if kind == "error":
+                    raise RuntimeError("Loader feeder failed:\n" + value)
+                if kind == "done":
+                    break
+                _report(vocabulary, value)
+                if sum(len(items) for items, _ in value) < config.logical_batch_size:
+                    short_batch = value
+                    continue
+                yield value
+            if short_batch is not None:
+                yield short_batch
+            return True
+        finally:
+            receiver.close()
+            if process is not None:
+                end([process])
+            try:
+                _release_shared(entry.name for entry in producers.iterdir())
+            finally:
+                registry.cleanup()
+
+    return _mp_iter()
+
+
 def _forget_server():
     """Let go of a feeder server this process did not start. The server reads a pipe
     from the process that started it to the end, and exits there; every process it
@@ -601,6 +757,14 @@ def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, 
         shards.macros <= min(INLINE_MACROS, config.logical_batch_size)
         and len(shards.window_names(INLINE_SHARDS, False)) <= 1
     )
+    cached_stream = _stream_cached(
+        shards, vocabulary, config, weights=weights, shuffle=shuffle,
+        skip=skip, first_only=first_only, include=include, combat=combat, inline=small,
+    )
+    if cached_stream is not None:
+        completed = yield from cached_stream
+        if completed is not False:
+            return
     if small and config.loader_workers:
         windows = shards.window_names(max(1, window_shards // config.loader_feeders), shuffle)
         count = min(config.loader_feeders, len(windows))

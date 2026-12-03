@@ -26,6 +26,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from main.data.index import HEADER, INDEX, ShardWriter, index_row, member, read_index
+from main.data.obs_cache import CACHE_DIR, CACHE_INDEX, ObsCacheWriter, merge_obs_cache
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS
 from main.play import digests
@@ -77,13 +78,14 @@ class WaveWriter:
         if resume and self.pending.exists():
             pending = json.loads(self.pending.read_text())
             if not self.shards.rows or self.shards.rows[-1]["run_id"] != pending["run_id"]:
-                for name in (digests.FILE, digests.GAE_FILE, FIGHT_FILE):
-                    if name in pending["offsets"]:
+                for name in (digests.FILE, digests.GAE_FILE, FIGHT_FILE, CACHE_INDEX):
+                    if name in pending["offsets"] and (self.directory / name).exists():
                         with (self.directory / name).open("r+b") as stream:
                             stream.truncate(pending["offsets"][name])
             self.pending.unlink()
         self.digests = (self.directory / digests.FILE).open("ab" if resume else "wb")
         self.gae_scalars = (self.directory / digests.GAE_FILE).open("ab" if resume else "wb")
+        self.obs_cache = ObsCacheWriter(self.directory, resume=resume)
         self.outcomes, self.failed, self.phases = Counter(), Counter(), Counter()
         self.groups = set()
         # Each ascension's finished segments and their outcomes.
@@ -127,7 +129,7 @@ class WaveWriter:
             directory.mkdir(exist_ok=True)
             (directory / (run_id.replace(":", "-") + ".json.gz")).write_bytes(member)
             return
-        _, run_id, maps, member, row, stored_steps, contract, digest_bytes, gae_bytes, records = task
+        _, run_id, maps, member, row, stored_steps, contract, digest_bytes, gae_bytes, records, obs_cache = task
         if maps:
             directory = self.directory / "maps" / run_id.replace(":", "-")
             directory.mkdir(parents=True, exist_ok=True)
@@ -140,6 +142,8 @@ class WaveWriter:
             offsets[digests.GAE_FILE] = self.gae_scalars.tell()
         if self.fights is not None and records:
             offsets[FIGHT_FILE] = self.fights.stream.tell()
+        if obs_cache is not None:
+            offsets[CACHE_INDEX] = self.obs_cache.tell()
         if offsets:
             stage = self.pending.with_suffix(".tmp")
             stage.write_text(json.dumps(dict(run_id=run_id, offsets=offsets)))
@@ -152,6 +156,8 @@ class WaveWriter:
             self.gae_scalars.flush()
         if self.fights is not None and records is not None:
             self.fights.add(records)
+        if obs_cache is not None:
+            self.obs_cache.write(run_id, obs_cache)
         self.shards.write(member, row, stored_steps, contract)
         if offsets:
             self.pending.unlink()
@@ -174,6 +180,7 @@ class WaveWriter:
         self._raise_if_failed()
         maps = run.pop("map_points", ())
         records = run.pop("fight_records", None)
+        obs_cache = run.pop("obs_cache", None)
         if run["status"] != "complete":
             task = ("quarantine", run["run_id"], run["member"])
             if self._queue is not None:
@@ -194,6 +201,7 @@ class WaveWriter:
             run.get("digest"),
             run.get("gae_scalars"),
             records,
+            obs_cache,
         )
         if self._queue is not None:
             self._queue.put(task)
@@ -219,6 +227,7 @@ class WaveWriter:
             self.shards.close()
             self.digests.close()
             self.gae_scalars.close()
+            self.obs_cache.close()
             if self.fights is not None:
                 self.fights.close()
 
@@ -258,7 +267,14 @@ def merge_rank_waves(directory, rank_dirs):
             if old in sources:
                 continue
             dest = stage / old.name
-            if old.is_dir():
+            if old.name == CACHE_DIR and old.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+                for item in old.iterdir():
+                    if item.name == "index.jsonl":
+                        shutil.copyfile(item, dest / item.name)
+                    elif item.is_file():
+                        os.link(item, dest / item.name)
+            elif old.is_dir():
                 shutil.copytree(old, dest, copy_function=os.link)
             elif old.name in streams:
                 shutil.copyfile(old, dest)
@@ -305,6 +321,7 @@ def merge_rank_waves(directory, rank_dirs):
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             dest.unlink(missing_ok=True)
                             os.link(path, dest)
+        merge_obs_cache(stage, sources)
         # Both trees stay intact up to publication. The temporary directory then
         # owns the previous tree, including its completed .rank-* directories.
         libc = ctypes.CDLL(None, use_errno=True)

@@ -45,6 +45,7 @@ from main.network.model import SamplingGraphs
 from main.network.policy import Choice, SessionPolicy, native_choice, native_logs, prepare_decisions
 from main.env import clock
 from main.env.processes import end, end_with, release_memory
+from main.data.obs_cache import encode_run_cache
 from main.encoding.representation import forget, observation
 from main.play import digests
 from main.play.fights import handed_records
@@ -80,14 +81,23 @@ def bias_budget(config):
 class _Waiting:
     """The decisions the engines of one sampling process wait for."""
 
-    def __init__(self, connection, send, vocabulary, runner, sent, *, combat_frames=True):
+    def __init__(self, connection, send, vocabulary, runner, sent, *, combat_frames=True, keep_obs=False):
         self.connection, self.send = connection, send
         self.vocabulary, self.runner = vocabulary, runner
         self.combat_frames = combat_frames
+        self.keep_obs = keep_obs
+        self._obs_by_job = {}
+        self._obs_lock = threading.Lock()
         self._observe = partial(_observe, **vocabulary.reading)
         # What this process has sent the collecting process's encoder tables this round.
         self.sent = sent
         self.requests = queue.Queue()
+
+    def take_obs(self, job):
+        if not self.keep_obs:
+            return None
+        with self._obs_lock:
+            return self._obs_by_job.pop(job, None)
 
     def policy(self, job):
         """The policy of one run: `job` says whose decisions they are."""
@@ -130,6 +140,9 @@ class _Waiting:
             # Fields become tensors in `pack`, of what it sends alone.
             (obs,), decisions = prepare_decisions(self.vocabulary, [frame], observe=self._observe, tensors=False)
             laps("preparing")
+            if self.keep_obs:
+                with self._obs_lock:
+                    self._obs_by_job.setdefault(job, {})[frame["routing"]["decision_id"]] = obs
             observations.append(obs)
             messages.append((job, pack(decisions, [obs], self.sent), temperature, with_value,
                              encode_private(frame.get("privileged", ())) if with_value else None))
@@ -188,7 +201,7 @@ def recorded_distributions(run):
                for step in macro["steps"] if not step["forced"])
 
 
-def _handed(run, layout):
+def _handed(run, layout, *, obs_by_decision=None, vocabulary=None):
     """What crosses to the collecting process of a run: its summary and, where the
     round keeps the run for training rather than in a file of its own, the run
     compressed as the line it makes in a shard, with what its index row counts."""
@@ -207,6 +220,10 @@ def _handed(run, layout):
         handed["fight_records"] = handed_records(records)
     if not layout["trajectory"]:
         handed.update(_shard_line(run))
+        if obs_by_decision is not None and vocabulary is not None and run.get("status") == "complete":
+            blob = encode_run_cache(run, obs_by_decision, vocabulary)
+            if blob is not None:
+                handed["obs_cache"] = blob
     return handed
 
 
@@ -290,7 +307,8 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
             if sent is None or sent_key != key:
                 sent, sent_key = Sent(process), key
             waiting = _Waiting(connection, send, vocabulary, runner, sent,
-                               combat_frames=layout.get("combat_frames", True))
+                               combat_frames=layout.get("combat_frames", True),
+                               keep_obs=not layout["trajectory"])
             finished = []
 
             def work(slot):
@@ -300,13 +318,17 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
                         taken.value += 1
                     if index >= len(jobs):
                         return
-                    with clock.timed("playing"):
-                        if engines[slot] is None:
-                            engines[slot] = engine_factory()
-                        run = play(engines[slot], runner, jobs[index], sample=sample,
-                                   policy=waiting.policy(index), **layout)
+                    obs_map = None
+                    try:
+                        with clock.timed("playing"):
+                            if engines[slot] is None:
+                                engines[slot] = engine_factory()
+                            run = play(engines[slot], runner, jobs[index], sample=sample,
+                                       policy=waiting.policy(index), **layout)
+                    finally:
+                        obs_map = waiting.take_obs(index)
                     with clock.timed("handing_over"):
-                        handed = _handed(run, layout)
+                        handed = _handed(run, layout, obs_by_decision=obs_map, vocabulary=vocabulary)
                     send(("run", (index, handed)))
                     finished.append(index)
 
@@ -591,9 +613,12 @@ class Samplers:
                                 completed += 1
                                 if on_run:
                                     on_run(job, run)
-                                # The shard line and the fights' saves went to `on_run`'s
+                                # The shard line, obs-cache and fights' saves went to `on_run`'s
                                 # writer; a round of thousands of segments is not held here whole.
-                                summaries[job] = {key: v for key, v in run.items() if key not in ("member", "fight_records")}
+                                summaries[job] = {
+                                    key: v for key, v in run.items()
+                                    if key not in ("member", "fight_records", "obs_cache")
+                                }
                             elif kind == "error":
                                 raise RuntimeError("Sampling process failed:\n" + value)
                             else:
