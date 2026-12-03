@@ -245,6 +245,7 @@ class TrainConfig:
     # Difficulty of the runs the policy plays itself: rollouts and evaluation.
     # Demonstrations keep their own; the player entity carries it into the model.
     ascension: int = 10
+    async_collection: bool = False
 
     @classmethod
     def from_profile(cls, path):
@@ -305,6 +306,8 @@ class TrainConfig:
         )
 
     def __post_init__(self):
+        if type(self.async_collection) is not bool:
+            raise ValueError("async_collection must be a bool")
         if self.ppo_epochs not in (1, 2) or self.ppo_batch_size <= 0 or type(self.ppo_step_size) is not int or self.ppo_step_size <= 0:
             raise ValueError("PPO requires positive batch and step sizes and one or two epochs")
         if type(self.ema_decay) not in (int, float) or not math.isfinite(self.ema_decay) or not 0 < self.ema_decay < 1:

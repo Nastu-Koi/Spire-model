@@ -296,7 +296,7 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION):
     return result
 
 
-def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target_kl=None):
+def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target_kl=None, on_epoch_end=None):
     """Replay one selected batch for `epochs` passes, packing from shards once on epoch 1."""
     from dataclasses import replace
     from main.data.shards import RunShards
@@ -370,7 +370,8 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
 
             updates = learner.updates
             objective = Clipped(None, clip=clip, kl=0., joint=True)
-            report = learner.fit(logicals(), total=size, objective=objective, accumulate=step_size // pack_size)
+            with closing(logicals()) as batches:
+                report = learner.fit(batches, total=size, objective=objective, accumulate=step_size // pack_size)
             skipped = int(report.get("nonfinite_skipped", 0))
             if (
                 seen != table.keys()
@@ -396,6 +397,10 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
             reports.append(report)
             if early_stopped:
                 break
+            if on_epoch_end is not None and epoch + 1 < epochs:
+                if epoch == 0:
+                    _release_shared()
+                on_epoch_end(epoch, report)
     finally:
         order = None
         if cached is not None:

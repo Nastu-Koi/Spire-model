@@ -45,7 +45,7 @@ def experiment(tmp_path, monkeypatch):
     monkeypatch.setattr(ppo, "Samplers", lambda *a, **kw: nullcontext(SimpleNamespace(clear_tables=lambda: None)))
     monkeypatch.setattr(ppo, "start_replay_server", lambda: None)
     monkeypatch.setattr(ppo, "RolloutRunner", lambda *a, **kw: None)
-    monkeypatch.setattr(ppo, "excluded_seeds", lambda *a: set())
+    monkeypatch.setattr(ppo, "excluded_seeds", lambda files, seeds: set(seeds))
     monkeypatch.setattr(ppo, "round_seeds", lambda *a: {})
     monkeypatch.setattr(ppo, "start_jobs", lambda *a: [])
     monkeypatch.setattr(ppo, "_wave", lambda *a, **kw: cfg.ppo_batch_size)
@@ -182,7 +182,7 @@ def test_ppo_uses_all_full_step_multiples_beyond_batch_size(tmp_path, monkeypatc
     monkeypatch.setattr(ppo, "Samplers", lambda *a, **kw: nullcontext(SimpleNamespace(clear_tables=lambda: None)))
     monkeypatch.setattr(ppo, "start_replay_server", lambda: None)
     monkeypatch.setattr(ppo, "RolloutRunner", lambda *a, **kw: None)
-    monkeypatch.setattr(ppo, "excluded_seeds", lambda *a: set())
+    monkeypatch.setattr(ppo, "excluded_seeds", lambda files, seeds: set(seeds))
     monkeypatch.setattr(ppo, "round_seeds", lambda *a: {})
     monkeypatch.setattr(ppo, "start_jobs", lambda *a: [])
     monkeypatch.setattr(ppo, "_wave", lambda *a, **kw: 15)
@@ -193,3 +193,146 @@ def test_ppo_uses_all_full_step_multiples_beyond_batch_size(tmp_path, monkeypatc
 
     ppo.run(output, settings, "cpu", checkpoints, 1)
     assert seen_sizes == [12]
+
+
+@pytest.mark.parametrize("epochs,kl,fail_hook", [(1, 0., False), (2, 0., False), (2, 1., False), (2, 0., True)])
+def test_epoch_hook_after_replay_cleanup(monkeypatch, epochs, kl, fail_hook):
+    from main.data import shards
+    from main.learn import advantage, clipped, loader
+
+    events = []
+    cfg = ppo.TrainConfig(ppo_batch_size=1, ppo_step_size=1, logical_batch_size=1)
+    agent = SimpleNamespace(config=cfg, vocabulary=None, model=None, updates=0)
+    table = {("game", 0): 0.}
+    monkeypatch.setattr(shards, "RunShards", lambda _: SimpleNamespace(source_counts={"game": 1}))
+    monkeypatch.setattr(advantage, "read", lambda _: table)
+    monkeypatch.setattr(advantage, "read_targets", lambda _: table)
+    monkeypatch.setattr(advantage, "read_aux", lambda _: {})
+    monkeypatch.setattr(clipped, "with_advantages", lambda *a, **kw: lambda batch: (batch, None))
+    monkeypatch.setattr(clipped.Clipped, "summary", lambda _: dict(approx_kl=kl, entropy_by_phase={}))
+    monkeypatch.setattr(loader, "_release_shared", lambda: events.append("released"))
+
+    def stream(*a, **kw):
+        try:
+            yield [([SimpleNamespace(run_id="game", index=0)], None)]
+        finally:
+            events.append("closed")
+
+    def fit(batches, **kw):
+        list(batches)
+        agent.updates += 1
+        return dict(samples=1)
+
+    def hook(epoch, report):
+        assert events == ["closed", "released"]
+        assert epoch == 0 and report["optimizer_steps"] == 1
+        events.append("hook")
+        if fail_hook:
+            raise RuntimeError("hook failed")
+
+    monkeypatch.setattr(loader, "stream", stream)
+    agent.fit = fit
+    with pytest.raises(RuntimeError, match="hook failed") if fail_hook else nullcontext():
+        reports = ppo.gae.fit_epochs(agent, {"wave": "path"}, epochs=epochs, clip=.2, window_shards=1,
+                                     target_kl=.1, on_epoch_end=hook)
+        assert len(reports) == (1 if kl else epochs)
+    assert events.count("hook") == int(epochs > 1 and not kl)
+    assert events[-1] == "released"
+
+
+@pytest.mark.parametrize("fail_training", [False, True])
+def test_async_first_wave_snapshot_refill_and_shutdown(tmp_path, monkeypatch, fail_training):
+    from contextlib import contextmanager
+    from threading import Event, current_thread, enumerate as threads
+
+    import torch
+
+    class TinyModel(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+            self.weight = torch.nn.Parameter(torch.tensor(0.))
+
+        def enable_compile(self, enabled):
+            pass
+
+    cfg = ppo.TrainConfig(async_collection=True, ppo_batch_size=2, ppo_step_size=1, logical_batch_size=1)
+    model = TinyModel(ppo.ModelConfig())
+    model.weight.data.fill_(3.)
+    settings = ppo.Settings(str(tmp_path/"initial"), None, None, 1, ["Ironclad"], "test", [], 1, None,
+                            1, None, [], 1, None, .2, 0, "dev")
+    metadata = dict(value_gate=dict(passed=True, min_outside_ev=.1, min_combat_ev=.1))
+    def save(dst, extra=None):
+        dst.mkdir(exist_ok=True)
+        metadata.update(extra or {})
+
+    agent = SimpleNamespace(model=model, config=cfg, vocabulary=SimpleNamespace(digest="v"), policy_version=0,
+                            checkpoint_metadata=metadata, save=save)
+    started, resume, ended = Event(), Event(), Event()
+    calls = []
+
+    @contextmanager
+    def samplers(factory, actor, vocab, **kw):
+        assert actor is not model and not actor.training and not actor.weight.requires_grad
+
+        def clear():
+            assert not started.is_set() or ended.is_set()
+
+        try:
+            yield SimpleNamespace(model=actor, clear_tables=clear)
+        finally:
+            assert ended.is_set()
+            assert not any(t.name.startswith("prefetch") for t in threads())
+
+    def wave(pool, runner, directory, jobs, *, timings, **kw):
+        assert runner.model is pool.model
+        n = runner.iteration
+        assert runner.version == n - 1
+        if n == 2 and directory.name == "runs-000":
+            assert current_thread().name.startswith("prefetch")
+            started.set()
+            assert resume.wait(3)
+            ended.set()
+        assert runner.model.weight.item() == (3 if n == 1 else 4)
+        calls.append((n, directory.name, jobs[0][1]["seed"]))
+        timings[directory.name] = dict(new_decisions=1)
+        return 1
+
+    def fit(agent, waves, *, on_epoch_end=None, **kw):
+        agent.policy_version += 1
+        model.weight.data.add_(1)
+        if on_epoch_end:
+            on_epoch_end(0, {})
+            assert started.wait(3)
+            model.weight.data.add_(5)
+            resume.set()
+            if fail_training:
+                raise RuntimeError("epoch 2 failed")
+        return [dict(duration_seconds=.01, samples=2)]
+
+    monkeypatch.setattr(ppo, "_CollectionActor", TinyModel)
+    monkeypatch.setattr(ppo, "Samplers", samplers)
+    monkeypatch.setattr(ppo.Learner, "load", lambda *a, **kw: (agent, {}))
+    monkeypatch.setattr(ppo, "policy_digest", lambda m: "initial")
+    monkeypatch.setattr(ppo, "RolloutRunner", lambda model, vocab, **kw: SimpleNamespace(model=model, **kw))
+    monkeypatch.setattr(ppo, "excluded_seeds", lambda files, seeds: set(seeds))
+    # Force collisions between rounds and waves so disjointness requires the exclusion set.
+    monkeypatch.setattr(ppo, "round_seeds", lambda root, n, counts, exclude, chars:
+                        {chars[0]: [next(str(i) for i in range(8) if str(i) not in exclude)]})
+    monkeypatch.setattr(ppo, "start_replay_server", lambda: None)
+    monkeypatch.setattr(ppo, "RunShards", lambda path: SimpleNamespace(macros=1))
+    monkeypatch.setattr(ppo, "_wave", wave)
+    monkeypatch.setattr(ppo.practice, "planned_starts", lambda *a: [])
+    monkeypatch.setattr(ppo.gae, "price", lambda *a, **kw: None)
+    monkeypatch.setattr(ppo.gae, "fit_epochs", fit)
+    output = tmp_path/"output"
+    with pytest.raises(RuntimeError, match="epoch 2 failed") if fail_training else nullcontext():
+        ppo.run(output, settings, "cpu", tmp_path/"checkpoints", 2)
+    if not fail_training:
+        assert calls == [(1, "runs-000", "0"), (1, "runs-001", "1"),
+                         (2, "runs-000", "2"), (2, "runs-001", "3")]
+        for n in (1, 2):
+            report = json.loads((output/f"round-{n:04d}"/"report.json").read_text())
+            assert report["async_prefetched"] == (n == 2)
+            assert (report["prefetch_overlap_seconds"] > 0.) == (n == 2)
+        assert not (output/"round-0003").exists()

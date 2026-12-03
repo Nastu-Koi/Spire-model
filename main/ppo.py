@@ -5,10 +5,13 @@ import json
 import shutil
 import time
 import uuid
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, replace
 from itertools import count
 from pathlib import Path
+
+import torch
 
 from main.data.index import INDEX, read_index
 from main.data.shards import RunShards
@@ -22,6 +25,7 @@ from main.learn.combat_targets import FightTargets
 from main.learn.loader import start_replay_server
 from main.learn.trainer import Learner
 from main.network.config import LearningRates, ModelConfig, TrainConfig
+from main.network.model import PolicyNetwork
 from main.network.checkpoint import archive_checkpoint
 from main.play.evaluation import compare_a10_checkpoints
 from main.play.groups import WaveWriter, start_jobs
@@ -107,6 +111,48 @@ def _wave(pool, runner, directory, jobs, *, practice_mode, timings=None):
         timings[directory.name] = dict(seconds=time.monotonic() - started, new_decisions=decisions - resumed,
                                        resumed_decisions=resumed, collector=pool.timing if todo else None)
     return decisions
+
+
+class _CollectionActor(PolicyNetwork):
+    def graphed(self, enabled=True):
+        # CUDA graph capture disallows concurrent CUDA work in the training thread.
+        return super().graphed(False)
+
+
+def _sync_actor(actor, model, device):
+    cuda = torch.device(device).type == "cuda"
+    if cuda:
+        torch.cuda.synchronize(device)
+    with torch.no_grad():
+        actor.load_state_dict(model.state_dict())
+    if cuda:
+        # Publish the device-to-device copies before the worker uses its own stream.
+        torch.cuda.current_stream(device).synchronize()
+
+
+def _full_wave(pool, runner, directory, settings, batch_size, number, slot, exclude, timings):
+    name = f"runs-{slot:03d}"
+    per_char = (_first_wave_size(directory, settings, batch_size) if slot == 0
+                else _wave_per_character(settings, batch_size, slot))
+    counts = ({c: settings.character_runs.get(c, per_char) for c in settings.characters}
+              if settings.character_runs else per_char)
+    batch = round_seeds(f"{settings.seed_root}:full:{slot}", number, counts, exclude, settings.characters)
+    jobs = start_jobs(batch, 1, name, ("act", 4))
+    macros = _wave(pool, runner, directory/name, jobs, practice_mode=False, timings=timings)
+    return macros, {seed for seeds in batch.values() for seed in seeds}
+
+
+def _prefetch_wave(device, pool, runner, directory, settings, batch_size, number, exclude):
+    timings = {}
+    stream = torch.cuda.Stream(device=device) if torch.device(device).type == "cuda" else None
+    with torch.cuda.stream(stream) if stream is not None else nullcontext():
+        started = time.monotonic()
+        try:
+            macros, seeds = _full_wave(pool, runner, directory, settings, batch_size, number, 0, exclude, timings)
+        finally:
+            if stream is not None:
+                stream.synchronize()
+    return macros, seeds, timings, started, time.monotonic()
 
 
 def reduce_noise(learner):
@@ -237,9 +283,7 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
     if denoise and not resume:
         raise ValueError("Plateau adjustment requires a resumable PPO checkpoint")
     if create:
-        import torch
         from main.encoding.vocabulary import Vocabulary
-        from main.network.model import PolicyNetwork
 
         torch.manual_seed(settings.initial_seed)
         model_profile = profile_data["model"] if profile_data is not None else {}
@@ -257,12 +301,15 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
             raise ValueError("The dense PPO starting checkpoint differs from the requested random initialization")
     reward_version = DENSE_REWARD_VERSION if fresh or learner.model.config.dense_progress_rewards else GAE_REWARD_VERSION
     target_version = value_target_version(reward_version)
+    training_identity = asdict(learner.config)
+    if not learner.config.async_collection:
+        training_identity.pop("async_collection")  # Preserve pre-async checkpoint identities.
     contract = dict(format="two-chain-ppo-v3", experiment_id=saved["experiment_id"] if saved else uuid.uuid4().hex,
                     game_assembly_sha256=ALPHA_GAME, reward_version=reward_version, value_target_version=target_version,
                     settings=recorded_settings, starting_policy_digest=policy_digest(learner.model),
                     vocabulary_digest=learner.vocabulary.digest,
                     config_digest=_config_digest(dict(profile=profile_data, rates=asdict(rates) if rates else None,
-                                                      training=asdict(learner.config), model=asdict(learner.model.config))))
+                                                      training=training_identity, model=asdict(learner.model.config))))
     legacy_contract = dict(contract, settings=legacy_settings)
     if saved is not None and saved not in (contract, legacy_contract):
         raise ValueError("The starting policy or configuration of the PPO experiment changed")
@@ -326,11 +373,17 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
         archive_checkpoint(current, final_checkpoint)
     rounds = count(last + 1) if iterations is None else range(last + 1, iterations + 1)
     with ExitStack() as stack:
+        actor = learner.model
+        if cfg.async_collection and (iterations is None or last < iterations):
+            actor = _CollectionActor(learner.model.config).to(device).eval().requires_grad_(False)
+            actor.enable_compile(cfg.compile_model)
+        prefetch = next_runner = None
+        training_resumed = training_finished = 0.
         pool = (
             stack.enter_context(
                 Samplers(
                     lambda: AlphaEngine(root=settings.engine_root, privileged=True),
-                    learner.model,
+                    actor,
                     learner.vocabulary,
                     engines=settings.workers,
                     processes=settings.processes,
@@ -342,43 +395,50 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
         )
         if pool is not None:
             start_replay_server()
-            scorer = FightTargets(learner.model, learner.vocabulary, stack,
+            scorer = FightTargets(actor, learner.vocabulary, stack,
                                   engine_factory=lambda: AlphaEngine(root=settings.engine_root, privileged=True))
+            if cfg.async_collection:
+                executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
+                stack.callback(executor.shutdown, wait=True, cancel_futures=True)
+
+        def make_runner(number):
+            return RolloutRunner(actor, learner.vocabulary, precision=cfg.precision,
+                                 version=learner.policy_version, ascension=cfg.ascension, max_steps=settings.max_steps,
+                                 temperatures=cfg.temperatures, two_chain=True, reward_version=reward_version,
+                                 iteration=number)
+
         for number in rounds:
             directory = output / f"round-{number:04d}"
             directory.mkdir(exist_ok=True)
             exclude = excluded_seeds([*settings.exclude_seeds, settings.dev_seeds],
                                      learner.checkpoint_metadata.get("training_seeds", []) +
                                      learner.checkpoint_metadata.get("validation_seeds", []))
-            runner = RolloutRunner(learner.model, learner.vocabulary, precision=cfg.precision,
-                                   version=learner.policy_version, ascension=cfg.ascension, max_steps=settings.max_steps,
-                                   temperatures=cfg.temperatures, two_chain=True, reward_version=reward_version,
-                                   iteration=number)
             t0 = time.monotonic()
             waves = {}
-            wave_timings = {}
-            seeds_used = set()
-            # Add full waves until the target macro count has been collected.
-            # Each seed occurs in one game, including after resuming an interrupted wave.
-            collected_macros = 0
+            prefetched = prefetch is not None
+            overlap = 0.
+            if prefetched:
+                collected_macros, seeds_used, wave_timings, started, ended = prefetch.result()
+                overlap = max(0., min(ended, training_finished) - max(started, training_resumed))
+                runner = next_runner
+                waves["runs-000"] = directory/"runs-000"
+                prefetch = None
+            else:
+                if cfg.async_collection:
+                    _sync_actor(actor, learner.model, device)
+                runner = make_runner(number)
+                collected_macros, seeds_used, wave_timings = 0, set(), {}
+
             while collected_macros < cfg.ppo_batch_size:
                 slot = len(waves)
+                macros, seeds = _full_wave(pool, runner, directory, settings, cfg.ppo_batch_size,
+                                           number, slot, exclude | seeds_used, wave_timings)
+                collected_macros += macros
+                seeds_used.update(seeds)
                 name = f"runs-{slot:03d}"
-                per_char = (_first_wave_size(directory, settings, cfg.ppo_batch_size) if slot == 0
-                            else _wave_per_character(settings, cfg.ppo_batch_size, slot))
-                wave_counts = (
-                    {c: settings.character_runs.get(c, per_char) for c in settings.characters}
-                    if settings.character_runs
-                    else per_char
-                )
-                batch = round_seeds(f"{settings.seed_root}:full:{slot}", number,
-                                    wave_counts, exclude | seeds_used, settings.characters)
-                seeds_used.update(seed for lst in batch.values() for seed in lst)
-                jobs = start_jobs(batch, 1, name, ("act", 4))
-                collected_macros += _wave(pool, runner, directory/name, jobs, practice_mode=False, timings=wave_timings)
                 waves[name] = directory/name
             planning_started = time.monotonic()
-            choices = practice.planned_starts(output, number, learner.model, learner.vocabulary,
+            choices = practice.planned_starts(output, number, actor, learner.vocabulary,
                                              settings.fight_groups, f"{settings.seed_root}:{number}")
             planning_seconds = time.monotonic() - planning_started
             if choices:
@@ -395,11 +455,26 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
             step_size = min(cfg.ppo_step_size, cfg.ppo_batch_size)
             train_size = max(cfg.ppo_batch_size, (sum(counts.values()) // step_size) * step_size)
             gae.price(waves, size=train_size, seed=f"{settings.seed_root}:{number}:ppo",
-                      model=learner.model, vocabulary=learner.vocabulary, scorer=scorer)
+                      model=actor, vocabulary=learner.vocabulary, scorer=scorer)
             priced = time.monotonic()
+            def start_prefetch(epoch, report):
+                nonlocal prefetch, next_runner, training_resumed
+                if epoch != 0:
+                    return
+                next_number = number + 1
+                next_directory = output / f"round-{next_number:04d}"
+                next_directory.mkdir(exist_ok=True)
+                _sync_actor(actor, learner.model, device)
+                next_runner = make_runner(next_number)
+                prefetch = executor.submit(_prefetch_wave, device, pool, next_runner, next_directory, settings,
+                                           cfg.ppo_batch_size, next_number, exclude | seeds_used)
+                training_resumed = time.monotonic()
+
+            can_prefetch = cfg.async_collection and (iterations is None or number < iterations)
             updates = gae.fit_epochs(learner, waves, epochs=cfg.ppo_epochs, clip=settings.clip,
                                      window_shards=settings.window_shards, seed=f"{settings.seed_root}:{number}:epochs",
-                                     target_kl=cfg.target_kl)
+                                     target_kl=cfg.target_kl, **({"on_epoch_end": start_prefetch} if can_prefetch else {}))
+            training_finished = time.monotonic()
             epoch_seconds = [m["duration_seconds"] for m in updates]
             finished = time.monotonic()
             practiced = read_index(waves["practice"]) if "practice" in waves else []
@@ -411,6 +486,8 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
                           practice_p=[row["p_win"] for row in choices],
                           practice_wins=sum(row.get("outcome") == "practice_win" for row in practiced),
                           **_sampling_summary(waves))
+            if cfg.async_collection:
+                report.update(async_prefetched=prefetched, prefetch_overlap_seconds=overlap)
             extra = dict(run_identity_sha256=run_identity_sha256, ppo_round=number,
                          ppo_report=report, training_seeds=sorted(seeds_used))
             learner.save(current, extra=extra)

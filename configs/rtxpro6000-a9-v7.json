@@ -38,6 +38,7 @@
     "ppo_batch_size": 65536,
     "ppo_step_size": 8192,
     "ppo_epochs": 2,
+    "async_collection": true,
     "ema_decay": 0.999,
     "combat_temperature": 0.45,
     "other_temperature": 0.75,
