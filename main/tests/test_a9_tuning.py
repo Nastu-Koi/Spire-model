@@ -97,8 +97,8 @@ def test_rtxpro6000_a9_v5_profile_loads():
     assert cfg.ascension == 9
     assert cfg.combat_temperature == pytest.approx(1.0)
     assert cfg.other_temperature == pytest.approx(1.0)
-    assert cfg.combat_entropy == pytest.approx(0.01)
-    assert cfg.outside_entropy == pytest.approx(0.05)
+    assert cfg.combat_entropy == pytest.approx(0.0003)
+    assert cfg.outside_entropy == pytest.approx(0.001)
     assert cfg.outside_pg_scale == pytest.approx(1.0)
     assert cfg.ema_decay == pytest.approx(0.999)
     assert cfg.muon_lr == pytest.approx(7.5e-5)
