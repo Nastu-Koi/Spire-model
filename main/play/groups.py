@@ -22,7 +22,6 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from main.data.index import ShardWriter, index_row
-from main.data.replay_cache import ReplayCacheWriter
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS
 from main.play import digests
@@ -63,14 +62,12 @@ class WaveWriter:
     digest (`digests`), the quarantine of the rest, and the counts of its summary;
     with `fight_entries`, the records and entry saves of their fights (`fights`)."""
 
-    def __init__(self, directory, shard_samples=2000, *, resume=False, fight_entries=False, async_io=True, replay_cache=None):
+    def __init__(self, directory, shard_samples=2000, *, resume=False, fight_entries=False, async_io=True):
         """With `resume`, the segments a cut-off wave finished stand (`done` names
         them) and the rest are written after them."""
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.shards = ShardWriter(self.directory, shard_samples, flush=True, resume=resume)
-        self.replay_cache = (ReplayCacheWriter(self.directory, *replay_cache, resume=resume)
-                             if replay_cache is not None else None)
         # Roll back an interrupted append before either auxiliary stream is read.
         self.pending = self.directory / ".pending-auxiliary.json"
         if resume and self.pending.exists():
@@ -126,7 +123,7 @@ class WaveWriter:
             directory.mkdir(exist_ok=True)
             (directory / (run_id.replace(":", "-") + ".json.gz")).write_bytes(member)
             return
-        _, run_id, maps, member, row, stored_steps, contract, digest_bytes, gae_bytes, records, replay_bytes = task
+        _, run_id, maps, member, row, stored_steps, contract, digest_bytes, gae_bytes, records = task
         if maps:
             directory = self.directory / "maps" / run_id.replace(":", "-")
             directory.mkdir(parents=True, exist_ok=True)
@@ -152,8 +149,6 @@ class WaveWriter:
         if self.fights is not None and records is not None:
             self.fights.add(records)
         self.shards.write(member, row, stored_steps, contract)
-        if self.replay_cache is not None and replay_bytes is not None:
-            self.replay_cache.write(self.shards.shards[-1], replay_bytes)
         if offsets:
             self.pending.unlink()
 
@@ -195,7 +190,6 @@ class WaveWriter:
             run.get("digest"),
             run.get("gae_scalars"),
             records,
-            run.get("replay_cache"),
         )
         if self._queue is not None:
             self._queue.put(task)
@@ -219,8 +213,6 @@ class WaveWriter:
             self._raise_if_failed()
         finally:
             self.shards.close()
-            if self.replay_cache is not None:
-                self.replay_cache.close()
             self.digests.close()
             self.gae_scalars.close()
             if self.fights is not None:

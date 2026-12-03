@@ -40,16 +40,15 @@ from multiprocessing.connection import wait
 
 import torch
 
-from main.data.replay_cache import encode_run_cache, strip_observation
 from main.network.critic import encode_private, pad_private
 from main.network.model import SamplingGraphs
-from main.network.policy import SessionPolicy, group_logs, native_choice, native_logs, prepare_decisions
+from main.network.policy import Choice, SessionPolicy, native_choice, native_logs, prepare_decisions
 from main.env import clock
 from main.env.processes import end, end_with, release_memory
 from main.encoding.representation import forget, observation
 from main.play import digests
 from main.play.fights import handed_records
-from main.play.rollout import FULL_RUNS, Choice, RolloutRunner, packed_line, play, precision_context
+from main.play.rollout import FULL_RUNS, RolloutRunner, packed_line, play, precision_context
 from main.encoding.batch import on_device
 from main.play.wire import Sent, pack, tables, unpack
 
@@ -81,10 +80,9 @@ def bias_budget(config):
 class _Waiting:
     """The decisions the engines of one sampling process wait for."""
 
-    def __init__(self, connection, send, vocabulary, runner, sent, *, combat_frames=True, replay_cache=False):
+    def __init__(self, connection, send, vocabulary, runner, sent, *, combat_frames=True):
         self.connection, self.send = connection, send
         self.vocabulary, self.runner = vocabulary, runner
-        self.replay_cache = replay_cache
         self.combat_frames = combat_frames
         self._observe = partial(_observe, **vocabulary.reading)
         # What this process has sent the collecting process's encoder tables this round.
@@ -154,17 +152,10 @@ class _Waiting:
             indices, members = obs.candidate_layout(frame["legal"]["candidates"])
             distribution = None if (row is None or (greedy and not self.combat_frames)) else [
                 round(v, 6) for v in native_logs(row, indices, members)]
-            replay_step = None
-            if self.replay_cache:
-                mask = [bool(group) for group in members]
-                logs = group_logs(indices, distribution, len(members)) if distribution is not None else None
-                replay_step = (strip_observation(obs), mask, int(slot), logs)
             result.set_result(Choice(
                 native_choice(members[int(slot)], row is not None and not greedy),
                 log_prob, base_log_prob=base, log_probs=distribution,
-                sampled_value=choice[3] if with_value else None,
-                replay_step=replay_step,
-                privileged_row=messages[number][-1] if self.replay_cache else None))
+                sampled_value=choice[3] if with_value else None))
         laps("answering")
 
 
@@ -203,7 +194,6 @@ def _handed(run, layout):
     compressed as the line it makes in a shard, with what its index row counts."""
     # A segment's continue save goes to the collecting process beside the run, not in
     # the shard line it makes.
-    replay_macros = run.pop("_replay_macros", None)
     maps = run.pop("map_points", None)
     save = run.pop("save", None)
     # So do its fights' records and entry saves (`fights`), the saves compressed here.
@@ -216,9 +206,6 @@ def _handed(run, layout):
     if records is not None:
         handed["fight_records"] = handed_records(records)
     if not layout["trajectory"]:
-        if (layout.get("replay_cache") and replay_macros is not None and run["status"] == "complete"
-                and not any("teacher_log_probs" in step for macro in run["macros"] for step in macro.get("steps", ()))):
-            handed["replay_cache"] = encode_run_cache(run, replay_macros)
         handed.update(_shard_line(run))
     return handed
 
@@ -303,8 +290,7 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
             if sent is None or sent_key != key:
                 sent, sent_key = Sent(process), key
             waiting = _Waiting(connection, send, vocabulary, runner, sent,
-                               combat_frames=layout.get("combat_frames", True),
-                               replay_cache=layout.get("replay_cache") and not layout["trajectory"])
+                               combat_frames=layout.get("combat_frames", True))
             finished = []
 
             def work(slot):
@@ -607,8 +593,7 @@ class Samplers:
                                     on_run(job, run)
                                 # The shard line and the fights' saves went to `on_run`'s
                                 # writer; a round of thousands of segments is not held here whole.
-                                summaries[job] = {key: v for key, v in run.items()
-                                                  if key not in ("member", "fight_records", "replay_cache")}
+                                summaries[job] = {key: v for key, v in run.items() if key not in ("member", "fight_records")}
                             elif kind == "error":
                                 raise RuntimeError("Sampling process failed:\n" + value)
                             else:

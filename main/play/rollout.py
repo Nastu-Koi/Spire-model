@@ -6,15 +6,12 @@ import zlib
 from collections import Counter
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
 import orjson
 import torch
 
-from main.network.critic import encode_private
-from main.network.policy import Choice as PolicyChoice, SessionPolicy
+from main.network.policy import SessionPolicy
 from main.data.index import COMPRESSION
 from main.env.clock import timed
 from main.env.control import CONTROL_VERSION, environment_action, is_policy_frame
@@ -36,12 +33,6 @@ from main.play.fights import FightLog, vitals
 # The precisions a run may be played at: bf16 autocasts the global layers, fp32 (or
 # a profile's `no`) runs them as they are. The entity encoder and the head are FP32 either way.
 PRECISIONS = ("bf16", "fp32")
-
-
-@dataclass
-class Choice(PolicyChoice):
-    replay_step: tuple | None = None
-    privileged_row: np.ndarray | None = None
 
 
 def precision_context(model, precision):
@@ -321,7 +312,6 @@ class RolloutRunner:
         group=None,
         ascension=None,
         packed=False,
-        replay_cache=False,
         fight_entries=False,
         entry_saves=True,
         _policy=None,
@@ -395,8 +385,6 @@ class RolloutRunner:
             "reward_claim_rule": None,
             "environment_actions": [],
         }
-        if replay_cache:
-            trace["_replay_macros"] = []
         if run_id is not None:
             trace["run_id"] = run_id
         if group is not None:
@@ -678,22 +666,6 @@ class RolloutRunner:
                             if with_value:
                                 active_macro["sampled_value"] = choice.sampled_value
                             trace["macros"].append(active_macro)
-                            if replay_cache:
-                                trace["_replay_macros"].append([])
-                        if replay_cache and (combat_frames or fight is None):
-                            captured = trace["_replay_macros"][-1]
-                            replay_step = getattr(choice, "replay_step", None)
-                            if replay_step is None:
-                                # Policies without worker capture still produce canonical shards.
-                                replay_cache = False
-                                trace.pop("_replay_macros")
-                            else:
-                                private = None
-                                if not captured:
-                                    private = getattr(choice, "privileged_row", None)
-                                    if private is None:
-                                        private = encode_private(frame.get("privileged", ()))
-                                captured.append((replay_step, private))
                         active_macro["old_log_prob"] += float(choice.log_prob)
                         _add_base(active_macro, choice)
                     else:
@@ -775,7 +747,6 @@ def play(
     sample=True,
     policy=None,
     trajectory=True,
-    replay_cache=False,
     journal=True,
     combat_frames=True,
     segment=False,
@@ -813,7 +784,6 @@ def play(
             group=spec["group"],
             ascension=spec.get("ascension"),
             packed=not trajectory,
-            replay_cache=replay_cache and not trajectory,
             fight_entries=fight_entries,
             entry_saves=entry_saves,
             _policy=policy,
@@ -827,7 +797,6 @@ def play(
         journal=path.with_suffix(".jsonl") if journal else None,
         combat_frames=combat_frames,
         packed=not trajectory,
-        replay_cache=replay_cache and not trajectory,
         _policy=policy,
     )
     if trajectory:
