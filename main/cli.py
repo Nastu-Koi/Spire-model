@@ -3,6 +3,7 @@ dispatch to `main/commands.py` with the errors turned into exit statuses."""
 
 import argparse
 import json
+import os
 import random
 import sys
 
@@ -93,6 +94,25 @@ def parser():
         help="Fixed development seeds (six characters × 100 for the A10 mainline)",
     )
     x.add_argument("--eval-every", type=int, default=20)
+    x.add_argument(
+        "--async-actor-gpus",
+        help="Comma-separated physical GPU ids for the async Actor process group (e.g. 4,5,6 or 0)",
+    )
+    x.add_argument(
+        "--async-learner-gpus",
+        help="Comma-separated physical GPU ids for the async Learner process group (e.g. 7 or 0)",
+    )
+    x.add_argument(
+        "--async-max-lag",
+        type=int,
+        default=1,
+        help="Maximum PPO round staleness allowed ahead of Learner in async mode (default 1)",
+    )
+    x.add_argument(
+        "--async-actor-workers",
+        type=int,
+        help="Override engine workers per Actor rank in async mode (defaults to --workers)",
+    )
 
     x = sub.add_parser(
         "distill",
@@ -318,10 +338,22 @@ def parser():
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    args = parser().parse_args(raw_argv)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     try:
+        if args.command == "iterate" and (args.async_actor_gpus or args.async_learner_gpus):
+            if not (args.async_actor_gpus and args.async_learner_gpus):
+                raise ValueError("Both --async-actor-gpus and --async-learner-gpus are required for async PPO")
+            if args.async_max_lag < 1:
+                raise ValueError("--async-max-lag must be >= 1")
+            from main.async_ppo import ENV_ROLE, launch_supervisor, parse_gpu_list
+
+            if ENV_ROLE not in os.environ:
+                actor_gpus = parse_gpu_list(args.async_actor_gpus)
+                learner_gpus = parse_gpu_list(args.async_learner_gpus)
+                return launch_supervisor(raw_argv, actor_gpus=actor_gpus, learner_gpus=learner_gpus)
         runtime = configure_runtime(args.device, threads=args.threads)
         return COMMANDS[args.command](args, runtime) or 0
     except KeyboardInterrupt:

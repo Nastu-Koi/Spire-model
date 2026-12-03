@@ -63,7 +63,38 @@ def run_iterate(args, runtime):
                 character_runs[name] = int(count_text)
         settings = ppo.Settings(**common, initial_seed=args.seed if args.fresh_dense else None,
                                 character_runs=character_runs)
-        state = ppo.run(args.output, settings, args.device, checkpoints, args.iterations, denoise=args.denoise)
+        async_role = os.environ.get("SPIRE_ASYNC_ROLE")
+        if async_role:
+            from main import async_ppo
+
+            ipc_dir = os.environ["SPIRE_ASYNC_IPC_DIR"]
+            if async_role == "actor":
+                async_ppo.run_actor(
+                    args.output,
+                    settings,
+                    args.device,
+                    args.iterations,
+                    ipc_dir=ipc_dir,
+                    max_lag=args.async_max_lag,
+                    actor_workers=args.async_actor_workers,
+                )
+                return 0
+            if async_role == "learner":
+                state = async_ppo.run_learner(
+                    args.output,
+                    settings,
+                    args.device,
+                    checkpoints,
+                    args.iterations,
+                    denoise=args.denoise,
+                    ipc_dir=ipc_dir,
+                    actor_gpus=async_ppo.parse_gpu_list(args.async_actor_gpus),
+                    learner_gpus=async_ppo.parse_gpu_list(args.async_learner_gpus),
+                )
+            else:
+                raise ValueError(f"Unknown SPIRE_ASYNC_ROLE: {async_role!r}")
+        else:
+            state = ppo.run(args.output, settings, args.device, checkpoints, args.iterations, denoise=args.denoise)
     else:
         if args.forever:
             raise ValueError("Continuous training requires an A10 two-chain PPO run")
