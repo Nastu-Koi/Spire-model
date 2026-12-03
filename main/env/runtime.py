@@ -1,6 +1,7 @@
 """Explicit resource controls and reproducibility manifest."""
 
 import importlib.metadata
+import os
 import platform
 
 import torch
@@ -22,6 +23,22 @@ def configure_runtime(device, *, threads=4):
     torch.set_num_threads(threads)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    # Avoid Eager fallbacks across token buckets and fork-induced deadlocks under CUDA/NCCL.
+    if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+        torch._dynamo.config.recompile_limit = max(32, getattr(torch._dynamo.config, "recompile_limit", 8))
+    try:
+        torch.fx.experimental._config.use_duck_shape = False
+    except AttributeError:
+        pass
+    try:
+        torch._inductor.config.worker_start_method = "subprocess"
+        if world > 1:
+            torch._inductor.config.compile_threads = min(4, getattr(torch._inductor.config, "compile_threads", 4))
+            rank = os.environ.get("RANK", "0")
+            os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", f"/tmp/torchinductor_spire_r{rank}")
+    except AttributeError:
+        pass
     manifest = {
         "python": platform.python_version(),
         "torch": str(torch.__version__),
@@ -40,9 +57,14 @@ def configure_runtime(device, *, threads=4):
                 "CUDA unavailable; use --device cpu for small validation runs"
             )
         device = torch.device(device)
-        device = (
-            device.index if device.index is not None else torch.cuda.current_device()
-        )
+        if device.index is None and world > 1 and "LOCAL_RANK" in os.environ:
+            local = int(os.environ["LOCAL_RANK"])
+            torch.cuda.set_device(local)
+            device = local
+        else:
+            device = (
+                device.index if device.index is not None else torch.cuda.current_device()
+            )
         free, total = torch.cuda.mem_get_info(device)
         budget = gpu_budget(free)
         torch.cuda.set_per_process_memory_fraction(budget / total, device)

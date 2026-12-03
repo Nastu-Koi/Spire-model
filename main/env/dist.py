@@ -47,7 +47,13 @@ def init_distributed(device) -> DistContext:
     if cuda:
         torch.cuda.set_device(local)
     if not dist.is_initialized():
-        dist.init_process_group(backend="nccl" if cuda else "gloo")
+        kwargs = {}
+        if cuda:
+            kwargs["device_id"] = torch.device(f"cuda:{local}")
+        try:
+            dist.init_process_group(backend="nccl" if cuda else "gloo", **kwargs)
+        except TypeError:
+            dist.init_process_group(backend="nccl" if cuda else "gloo")
     return DistContext(rank, world, local, torch.device(f"cuda:{local}" if cuda else "cpu"))
 
 
