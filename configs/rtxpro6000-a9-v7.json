@@ -69,7 +69,7 @@
     ],
     "token_budget": 491520,
     "pair_budget": 251658240,
-    "loader_workers": 6,
+    "loader_workers": 8,
     "loader_feeders": 4,
     "compile_model": true
   }

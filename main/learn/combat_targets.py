@@ -12,7 +12,6 @@ from main.env.engine import AlphaEngine
 from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION, TWO_CHAIN_REWARD_VERSIONS, terminal_rewards
 from main.env.value_boundaries import VALUE_TARGET_VERSION, entry_map, map_frame, value_target_version
 from main.learn.loader import process_pool
-from main.network.critic import pack_private
 from main.network.policy import observer
 from main.play.rollout import precision_context
 
@@ -31,7 +30,7 @@ VALUE_READ_ENGINES = min(16, os.cpu_count() or 1)
 def _collate_map_chunk(args):
     frames, vocabulary = args
     observe = observer(vocabulary)
-    return collate([observe(f) for f in frames], vocabulary), pack_private(frames)
+    return collate([observe(f) for f in frames], vocabulary)
 
 
 class FightTargets:
@@ -45,7 +44,7 @@ class FightTargets:
             raise ValueError("Valuation workers must be a positive integer")
         self.model, self.vocabulary, self.stack = model, vocabulary, stack
         self.reward_version = model.config.reward_version
-        self.observe = observer(vocabulary)
+        self._read_error = None
         self.engine_factory = engine_factory or (lambda: AlphaEngine(privileged=True))
         self.workers = workers
         self.engines = []
@@ -58,6 +57,7 @@ class FightTargets:
     def start(self):
         """Start the reading engines in the background, so that they are up by the first
         read (`gae._price` starts them before it decodes the waves)."""
+        self._check_reader()
         if self._starting is not None or len(self.engines) >= self.workers:
             return
         starter = ThreadPoolExecutor(max_workers=1)
@@ -116,29 +116,30 @@ class FightTargets:
                 # chunks run while the later ones are still being collated.
                 packed = pool.map(_collate_map_chunk, chunks)
             else:
-                packed = ((collate([self.observe(f) for f in chunk], self.vocabulary), pack_private(chunk))
-                          for chunk, _ in chunks)
+                packed = map(_collate_map_chunk, chunks)
             values = []
-            for batch, private in packed:
-                values.extend(self._chunk_values(batch, private, precision))
+            for batch in packed:
+                values.extend(self._chunk_values(batch, precision))
         return values
 
-    def _chunk_values(self, batch, private, precision):
-        batch = batch.to(self.model.device)
-        private = private.to(self.model.device)
+    def _chunk_values(self, batch, precision):
         if batch.in_combat.any():
             raise ValueError("Map valuation requires the outside head")
+        batch = batch.to(self.model.device)
         with precision_context(self.model, precision):
             hidden = self.model.hidden(batch)
             states = hidden[:, 0]
-        public_valid = self.model._public_valid(hidden, batch.lengths)
         part = self.model.value_from_state(
-            states.float(), batch.in_combat, private, public=hidden.float(), public_valid=public_valid
+            states.float(), batch.in_combat, private=None, public=None, public_valid=None, any_combat=False
         ).tolist()
         low, high = (0., math.inf) if self.reward_version == DENSE_REWARD_VERSION else (-1., 1.)
         if not all(math.isfinite(value) and low <= value <= high for value in part):
             raise ValueError(f"Outside values must be finite and within the {self.reward_version} scale")
         return part
+
+    def _check_reader(self):
+        if self._read_error is not None:
+            raise RuntimeError("Map reading engine failed during a previous read") from self._read_error
 
     @contextmanager
     def _reader(self):
@@ -149,7 +150,12 @@ class FightTargets:
         def fetch(save):
             eng = free.get()
             try:
+                self._check_reader()
                 return map_frame(eng, save)
+            except Exception as error:
+                if self._read_error is None:
+                    self._read_error = error
+                raise
             finally:
                 free.put(eng)
 

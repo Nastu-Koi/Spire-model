@@ -18,6 +18,7 @@ from main.env.rewards import DENSE_REWARD_VERSION, GAE_REWARD_VERSION
 from main.env.value_boundaries import value_target_version
 from main.env.seeds import excluded_seeds, round_seeds
 from main.learn import gae, practice
+from main.learn.combat_targets import FightTargets
 from main.learn.loader import start_replay_server
 from main.learn.trainer import Learner
 from main.network.config import LearningRates, ModelConfig, TrainConfig
@@ -341,6 +342,8 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
         )
         if pool is not None:
             start_replay_server()
+            scorer = FightTargets(learner.model, learner.vocabulary, stack,
+                                  engine_factory=lambda: AlphaEngine(root=settings.engine_root, privileged=True))
         for number in rounds:
             directory = output / f"round-{number:04d}"
             directory.mkdir(exist_ok=True)
@@ -392,7 +395,7 @@ def _run(output, settings, device, checkpoints, iterations, denoise):
             step_size = min(cfg.ppo_step_size, cfg.ppo_batch_size)
             train_size = max(cfg.ppo_batch_size, (sum(counts.values()) // step_size) * step_size)
             gae.price(waves, size=train_size, seed=f"{settings.seed_root}:{number}:ppo",
-                      model=learner.model, vocabulary=learner.vocabulary, engine_root=settings.engine_root)
+                      model=learner.model, vocabulary=learner.vocabulary, scorer=scorer)
             priced = time.monotonic()
             updates = gae.fit_epochs(learner, waves, epochs=cfg.ppo_epochs, clip=settings.clip,
                                      window_shards=settings.window_shards, seed=f"{settings.seed_root}:{number}:epochs",

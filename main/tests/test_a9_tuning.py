@@ -133,7 +133,7 @@ def test_rtxpro6000_a9_v7_changes_only_packing_capacity():
     root = Path("configs")
     baseline = json.loads((root / "rtxpro6000-a9-v6.json").read_text())
     baseline["training"].update(logical_batch_size=2048, microbatch_size=2048,
-                                token_budget=491520, pair_budget=251658240)
+                                token_budget=491520, pair_budget=251658240, loader_feeders=4, loader_workers=8)
     profile = root / "rtxpro6000-a9-v7.json"
     assert json.loads(profile.read_text()) == baseline
     cfg = TrainConfig.from_profile(profile)

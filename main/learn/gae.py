@@ -113,16 +113,15 @@ def select_batch(runs, size, seed):
     return set(random.Random(seed).sample(keys, size))
 
 
-def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None):
+def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None, scorer=None):
     from main.learn.combat_targets import FightTargets
     with ExitStack() as stack:
         stack.callback(model.train, model.training)
         model.eval()
-        if engine_root is None:
-            scorer = FightTargets(model, vocabulary, stack)
-        else:
+        if scorer is None:
             from main.env.engine import AlphaEngine
-            scorer = FightTargets(model, vocabulary, stack, engine_factory=lambda: AlphaEngine(root=engine_root, privileged=True))
+            factory = None if engine_root is None else lambda: AlphaEngine(root=engine_root, privileged=True)
+            scorer = FightTargets(model, vocabulary, stack, engine_factory=factory)
         return _price(waves, size, seed, scorer, reward_version=model.config.reward_version)
 
 

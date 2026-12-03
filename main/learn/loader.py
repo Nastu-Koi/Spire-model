@@ -444,6 +444,10 @@ def _feed(connection, remainder, producers, shards, windows, weights, vocabulary
             loaded = _window_samples(shards, names, weights, include, skip if first_only else None, combat)
             items = carry + loaded
             del loaded
+            # Give separate logical batches to packers forked from the same feeder.
+            if len(items) < 2 * config.logical_batch_size and number < len(windows) - 1:
+                carry = items
+                continue
             if shuffle:
                 random.shuffle(items)
             boundary = len(items) // config.logical_batch_size * config.logical_batch_size
@@ -453,7 +457,8 @@ def _feed(connection, remainder, producers, shards, windows, weights, vocabulary
                 remainder.close()
                 remainder = None
             while len(packing) >= PACKING_WINDOWS:
-                packing.popleft().finish(connection)
+                packing[0].finish(connection)
+                packing.popleft()
             for packers in packing:
                 packers.drain(connection)
             if items:
@@ -462,7 +467,8 @@ def _feed(connection, remainder, producers, shards, windows, weights, vocabulary
                                         config.loader_workers, producers))
             del items
         while packing:
-            packing.popleft().finish(connection)
+            packing[0].finish(connection)
+            packing.popleft()
         if remainder is not None:
             remainder.send(carry)
     except BaseException:
@@ -573,7 +579,7 @@ def start_replay_server(*preload):
 
 def stream(shards, vocabulary, config, *, window_shards, shuffle, weights=None, skip=None, first_only=False, include=None, combat=None):
     """The logical batches of sharded runs, as `batches` yields them, with samples that
-    carry no frames. `window_shards` shards are in memory at a time. With workers
+    carry no frames. `window_shards` sets the decode window size. With workers
     they are split between `loader_feeders` feeders: the samples of a feeder's shards
     are shuffled together when `shuffle`, and the batches of the feeders interleave.
     Sample weights are the whole data set's (`RunShards.weights`), not the window's.

@@ -121,7 +121,7 @@ def test_a_feeder_packs_its_windows_in_packers_of_its_own_and_sends_its_last_rem
     assert batches[-1] == ("done", 3)
     packed = [value for kind, value in batches if kind == "batch"]
     assert len(packed) == 2
-    # Window a fills one batch and carries a4 into window b, which fills one and leaves three.
+    # The two windows together fill two batches and leave three samples.
     contents = {}
     for (samples, (names, packer)), in packed:
         # The trainer gets samples without their frames.
@@ -412,3 +412,65 @@ def test_production_modules_do_not_bypass_forkserver_context():
         if 'get_context("forkserver")' in path.read_text() or "get_context('forkserver')" in path.read_text():
             offenders.append(rel.as_posix())
     assert offenders == [], f"Use loader.forkserver_context() instead of raw forkserver: {offenders}"
+
+
+def test_large_batches_coalesce_windows_and_preserve_shuffled_membership(monkeypatch, tmp_path):
+    import multiprocessing
+    from dataclasses import replace
+    from main.network.config import TrainConfig
+    from main.tests.journeys import walked, learner
+
+    policy = learner()
+    frames = walked("Ironclad")
+    steps = [dict(frame=f, candidate_ref=f["legal"]["candidates"][0]["candidate_ref"])
+             for f in frames if loader.is_policy_frame(f)]
+    sizes = {"a": 257, "b": 255, "c": 3}
+    cfg = replace(TrainConfig(), logical_batch_size=256, microbatch_size=48, loader_feeders=1)
+    shards = SimpleNamespace(weights=None, macros=sum(sizes.values()),
+                             window_names=lambda *args: [[name] for name in sizes])
+
+    def window(shards, names, *args):
+        name, = names
+        items = []
+        for i in range(sizes[name]):
+            step = steps[i % len(steps)]
+            items.append(Item(name, i, dict(steps=[dict(step, frame=step["frame"].copy())])))
+        return items
+
+    context = multiprocessing.get_context("fork")
+    calls = context.Value("i", 0)
+    observation = loader.observation
+    prepare = loader.prepare_replay
+
+    def observe(*args, **kwargs):
+        with calls.get_lock():
+            calls.value += 1
+        return observation(*args, **kwargs)
+
+    def prepare_metadata(*args, **kwargs):
+        # Exercise replay preparation while sending only the metadata this test consumes.
+        replay = prepare(*args, **kwargs)
+        return SimpleNamespace(batch=SimpleNamespace(unregistered=replay.batch.unregistered))
+
+    pack_into = loader._pack_into
+
+    def tracked(connection, dataset, indices, producers):
+        (tmp_path / str(os.getpid())).write_text(str(len(dataset)))
+        pack_into(connection, dataset, indices, producers)
+
+    monkeypatch.setattr(loader, "_feeders", lambda: context)
+    monkeypatch.setattr(loader, "_window_samples", window)
+    monkeypatch.setattr(loader, "_pack_into", tracked)
+    monkeypatch.setattr(loader, "observation", observe)
+    monkeypatch.setattr(loader, "prepare_replay", prepare_metadata)
+    expected = [(name, i) for name, size in sizes.items() for i in range(size)]
+    for workers in (0, 8):
+        calls.value = 0
+        batches = loader.stream(shards, policy.vocabulary, replace(cfg, loader_workers=workers),
+                                window_shards=1, shuffle=True)
+        members = [[(item.run_id, item.index) for part, _ in batch for item in part] for batch in batches]
+        assert calls.value == len(expected)
+        assert list(map(len, members)) == [256, 256, 3]
+        assert sorted(item for batch in members for item in batch) == expected
+    # Two packers shared the two-batch dataset. A third packed the final remainder.
+    assert sorted(int(path.read_text()) for path in tmp_path.iterdir()) == [1, 2, 2]

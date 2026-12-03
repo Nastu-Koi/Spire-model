@@ -109,3 +109,49 @@ def test_tiered_combat_macro_temperatures_replay_at_unit_ratio():
     delta = replayed - torch.tensor([m["old_log_prob"] for m in macros])
     torch.testing.assert_close(delta, torch.zeros_like(delta), rtol=0, atol=1e-5)
     torch.testing.assert_close(delta.exp(), torch.ones_like(delta), rtol=0, atol=1e-5)
+
+
+def test_warm_price_uses_current_weights_and_exact_outside_values(agent, monkeypatch):
+    from contextlib import contextmanager
+    from main.encoding.batch import collate
+    from main.learn import gae
+    from main.network.critic import pack_private
+    from main.network.policy import observer
+    from main.tests.test_two_chain import _boss_map, _boundary
+
+    opened, closed = [], []
+    record = _boundary(25, 0, died=True)
+    model = agent.model
+    saved = model.value_head.outside.state_dict()
+    saved = {key: value.clone() for key, value in saved.items()}
+
+    @contextmanager
+    def reader():
+        from types import SimpleNamespace
+        opened.append(1)
+        try:
+            yield SimpleNamespace(value_map=_boss_map)
+        finally:
+            closed.append(1)
+
+    def price_boundary(waves, size, seed, scorer, **kwargs):
+        scorer.start()
+        return scorer.score(record)
+
+    monkeypatch.setattr(gae, "_price", price_boundary)
+    with ExitStack() as stack, torch.no_grad():
+        stack.callback(model.value_head.outside.load_state_dict, saved)
+        scorer = FightTargets(model, agent.vocabulary, stack, engine_factory=reader, workers=1)
+        frames = [_boss_map(record["context"])]
+        batch = collate([observer(agent.vocabulary)(f) for f in frames], agent.vocabulary)
+        with torch.inference_mode():
+            hidden = model.hidden(batch)
+            reference = model.value_from_state(hidden[:, 0].float(), batch.in_combat, pack_private(frames),
+                                               public=hidden.float(), public_valid=model._public_valid(hidden, batch.lengths))
+            assert torch.equal(torch.tensor(scorer.map_values(frames)), reference)
+        kwargs = dict(model=model, vocabulary=agent.vocabulary, scorer=scorer)
+        first = gae.price({}, **kwargs)
+        list(model.value_head.outside.parameters())[-1].add_(0.5)
+        assert gae.price({}, **kwargs) != first
+        assert opened == [1] and not closed
+    assert closed == [1]
