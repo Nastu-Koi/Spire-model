@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from main.network.attention import Attention, relation_bias, relation_biases
-from main.encoding.batch import TableBatch, collate
+from main.encoding.batch import TableBatch, collate, on_device
 from main.network.config import ModelConfig
 from main.encoding.representation import Observation
 from main.env.clock import Laps
@@ -46,6 +46,8 @@ def numeric_features(numbers, frequencies=None):
 
 
 def _field_input(identity, numbers):
+    if torch.compiler.is_compiling():
+        return torch.cat((identity, numeric_features(numbers.float())), dim=-1)
     if (
         identity.is_cuda and not torch.is_grad_enabled() and torch.version.cuda is not None
         and identity.dtype == numbers.dtype == torch.float32 and identity.device == numbers.device
@@ -64,7 +66,7 @@ def _field_input(identity, numbers):
                 raise
         # CUDA inference can also run on hosts without a working Triton toolchain.
         _unavailable_field_devices.add(identity.device)
-    return torch.cat((identity, numeric_features(numbers)), dim=-1)
+    return torch.cat((identity, numeric_features(numbers.float())), dim=-1)
 
 
 class SwiGLU(nn.Module):
@@ -94,18 +96,26 @@ def scale_residual_outputs(blocks):
             block.ffn.output.weight.mul_(factor)
 
 
+class _FP32RMSNorm(nn.RMSNorm):
+    def forward(self, x):
+        return super().forward(x.float())
+
+
 class Block(nn.Module):
     def __init__(self, width, heads, ffn_size, *, backend="sdpa"):
         super().__init__()
         self.norm1 = nn.RMSNorm(width)
         self.attention = Attention(width, heads, backend=backend)
+        # Autocast can produce BF16 Q/K even when the block input is FP32.
+        self.attention.q_norm = _FP32RMSNorm(self.attention.head_dim)
+        self.attention.k_norm = _FP32RMSNorm(self.attention.head_dim)
         self.norm2 = nn.RMSNorm(width)
         self.ffn = SwiGLU(width, ffn_size)
 
     def forward(self, x, valid, bias):
         """`x` is [sequences, tokens, width], padding zeroed by `valid`."""
-        x = x + self.attention(self.norm1(x), valid, bias)
-        return (x + self.ffn(self.norm2(x))) * valid.unsqueeze(-1)
+        x = x + self.attention(self.norm1(x.float()), valid, bias)
+        return (x + self.ffn(self.norm2(x.float()))) * valid.unsqueeze(-1)
 
 
 class ResidualMLP(nn.Module):
@@ -191,11 +201,11 @@ class SharedEncoder(nn.Module):
         if self._compile_enabled and packed.ids.is_cuda:
             if self.training and torch.is_grad_enabled():
                 if self._compiled_fields is None:
-                    self._compiled_fields = torch.compile(self.fields, dynamic=True)
+                    self._compiled_fields = torch.compile(self.fields, dynamic=True, fullgraph=True)
                 return self._compiled_fields(packed)
             if not torch.is_grad_enabled():
                 if self._compiled_infer_fields is None:
-                    self._compiled_infer_fields = torch.compile(self.fields, dynamic=True)
+                    self._compiled_infer_fields = torch.compile(self.fields, dynamic=True, fullgraph=True)
                 return self._compiled_infer_fields(packed)
         return self.fields(packed)
 
@@ -226,8 +236,8 @@ class SharedEncoder(nn.Module):
         weights = logits.masked_fill(~masks, -1e9).softmax(-1) * masks
         pooled = torch.stack([(x * w.unsqueeze(-1)).sum(1) for w in weights.unbind(1)], dim=1)
         counts = masks.sum(-1, keepdim=True).float().log1p()
-        branches = self.field_norm(pooled + self.field_count(counts))
-        return self.local_norm(self.fusion(branches.flatten(1)))
+        branches = self.field_norm((pooled + self.field_count(counts)).float())
+        return self.local_norm(self.fusion(branches.flatten(1)).float())
 
     _fields = fields
 
@@ -243,7 +253,7 @@ class SharedEncoder(nn.Module):
                 entities.index_select(0, group.binding_sources)
                 + self.field(group.binding_roles)
             )
-            x = x.flatten(0, 1).index_add(0, group.binding_targets, added).view_as(x)
+            x = x.flatten(0, 1).index_add(0, group.binding_targets, added.to(x.dtype)).view_as(x)
         valid = torch.arange(length, device=x.device)[None, :] < group.lengths[:, None]
         if self.single_stack and length == 1:
             return x, valid
@@ -269,7 +279,7 @@ class SharedEncoder(nn.Module):
         contributions = self.reference(
             base.index_select(0, batch.reference_sources)
             + self.field(batch.reference_roles)
-        )
+        ).float()
         if self.single_stack and base.is_cuda:
             # Atomic additions in a different order can flip close BF16 scores
             # later in the stack. Targets arrive in stable, grouped order.
@@ -312,7 +322,7 @@ class SharedEncoder(nn.Module):
                 raise ValueError("Encoder tables are inference-only")
             table = batch.tables
             if token_vecs is not None:
-                table.tokens.index_copy_(0, batch.new_token_rows, token_vecs)
+                table.tokens.index_copy_(0, batch.new_token_rows, token_vecs.to(table.tokens.dtype))
             entity_table = table.tokens
             base = entity_table[batch.token_rows]
             vectors = table.program_vectors
@@ -331,12 +341,12 @@ class SharedEncoder(nn.Module):
             nodes, mask = self.program_nodes(group, node_vecs, entity_table)
             # Complete alternative moves carry their own probability. Ordinary rules
             # and unknown mixtures have zero total weight and use the masked mean.
-            node_weights = group.fields.numbers[..., 7].amax(-1)
-            weights = nodes.new_zeros(mask.numel()).index_copy_(0, group.nodes, node_weights).view_as(mask)
+            node_weights = group.fields.numbers[..., 7].amax(-1).float()
+            weights = node_weights.new_zeros(mask.numel()).index_copy_(0, group.nodes, node_weights).view_as(mask)
             total = weights.sum(1, keepdim=True)
             weights = torch.where((total - 1).abs() < 1e-5, weights, mask / group.lengths[:, None])
             pooled = (nodes * weights.unsqueeze(-1)).sum(1)
-            vectors.index_copy_(0, group.slots, pooled)
+            vectors.index_copy_(0, group.slots, pooled.to(vectors.dtype))
             for i, program in group.route_programs:
                 route_nodes[program] = (nodes[i], mask[i])
 
@@ -352,24 +362,35 @@ class SharedEncoder(nn.Module):
             for program, rows in rows_by_program.items():
                 memory, mask = route_nodes[program]
                 groups.setdefault((len(rows), len(memory)), []).append((rows, memory, mask))
-            from main.encoding.batch import on_device
-            for group in groups.values():
-                rows, memories, masks = zip(*group)
-                host_indices = np.asarray(rows, dtype=np.int64)
-                indices = on_device(host_indices, base.device)
-                slots_in_group = on_device(np.asarray(slots[host_indices] - 1, dtype=np.int64), base.device)
+            # Transfer indices and slots of all shape groups in one pinned copy.
+            ordered = np.fromiter((i for group in groups.values() for rows, _, _ in group for i in rows),
+                                  dtype=np.int64, count=len(route_rows))
+            placement = on_device(np.stack((ordered, slots[ordered] - 1)), base.device)
+            offset = 0
+            for (queries, _), group in groups.items():
+                _, memories, masks = zip(*group)
+                size = len(group) * queries
+                indices, slots_in_group = placement[:, offset:offset + size].reshape(2, len(group), queries)
+                offset += size
                 q = self.route_queries[slots_in_group] + inputs[indices]
                 memory = torch.stack(memories)
                 logits = torch.bmm(q, memory.transpose(1, 2)) / math.sqrt(base.shape[-1])
-                weights = logits.masked_fill(~torch.stack(masks)[:, None, :], -torch.inf).softmax(-1)
+                weights = logits.float().masked_fill(~torch.stack(masks)[:, None, :], -torch.inf).softmax(-1)
                 summary = torch.bmm(weights, memory)
-                base = base.index_add(0, indices.flatten(), summary.flatten(0, 1))
+                base = base.index_add(0, indices.flatten(), summary.flatten(0, 1).to(base.dtype))
             inputs = self._referenced(base, batch)
-        return self.projection(self.local_norm(inputs))
+        # Preserve the precision of the residual stream entering the global stack.
+        return self.projection(self.local_norm(inputs.float())).float()
 
     def encode(self, batch):
-        if self.single_stack:
+        if self.single_stack and self.config.encoder_precision == "inherit":
             return self._single_tokens(batch), None, None
+        with torch.autocast(device_type=batch.lengths.device.type, enabled=False):
+            if self.single_stack:
+                return self._single_tokens(batch), None, None
+            return self._legacy_encode(batch)
+
+    def _legacy_encode(self, batch):
         if isinstance(batch, TableBatch):
             if torch.is_grad_enabled():
                 raise ValueError("Encoder tables are inference-only")
@@ -402,7 +423,7 @@ class SharedEncoder(nn.Module):
                 x, valid = self.program_nodes(group, self.fields(group.fields), base)
                 for i, slot in enumerate(group.slots.tolist()):
                     memories[slot] = (x[i], valid[i])
-        tokens = self.projection(self.local_norm(self._referenced(base, batch)))
+        tokens = self.projection(self.local_norm(self._referenced(base, batch).float()))
         return tokens, counts, memories
 
     def forward(self, batch):
@@ -414,7 +435,7 @@ class SharedEncoder(nn.Module):
 class EncoderTables:
     def __init__(self, model, token_rows, program_rows=None):
         self.tokens = torch.zeros(
-            (token_rows, model.config.local_size), device=model.device
+            (token_rows, model.config.local_size), device=model.device, dtype=torch.float32
         )
         self.counts = torch.zeros(token_rows, dtype=torch.long, device=model.device)
         self.host_counts = np.zeros(token_rows, dtype=np.int64)
@@ -650,6 +671,10 @@ class PolicyNetwork(nn.Module):
         """Lazily torch.compile hot CUDA stacks without altering state_dict keys."""
         self._compile_enabled = bool(enabled)
         self.encoder._compile_enabled = bool(enabled)
+        if self.config.asymmetric_value:
+            self.value_head._compile_enabled = bool(enabled)
+            if not enabled:
+                self.value_head.clear_compiled()
         if not enabled:
             self._compiled_global_layers = None
             self._compiled_infer_global_layers = None
@@ -698,14 +723,12 @@ class PolicyNetwork(nn.Module):
         return torch.stack((combat_out, outside_out), dim=0)
 
     def _entities(self, batch):
-        with torch.autocast(device_type=self.device.type, enabled=False):
-            return self.encoder.encode(batch)[0]
+        return self.encoder.encode(batch)[0]
 
     def hidden(self, batch):
         laps = Laps()
         self.encoder_calls += 1
-        with torch.autocast(device_type=self.device.type, enabled=False):
-            tokens, counts, memories = self.encoder.encode(batch)
+        tokens, counts, memories = self.encoder.encode(batch)
         laps("network_encoder")
         lengths = batch.lengths
         rows = len(lengths)
@@ -960,23 +983,28 @@ class PolicyNetwork(nn.Module):
         for encoded, mask in zip(encoded_list, legal_masks):
             if mask.dtype != torch.bool or mask.shape != (encoded.actions.shape[0],):
                 raise ValueError("Invalid engine mask")
-        legal_counts = torch.stack([mask.sum() for mask in legal_masks])
-        if any(n == 0 or (n == 1 and not item.observation.slot_aliases)
-               for n, item in zip(legal_counts.tolist(), encoded_list)):
-            raise ValueError("Forced actions must bypass every model head")
-        self.decoder_calls += count
-        state = torch.stack([encoded.hidden[0] for encoded in encoded_list])
         max_actions = max(encoded.actions.shape[0] for encoded in encoded_list)
-        keys = torch.stack(
-            [
-                F.pad(encoded.keys, (0, 0, 0, max_actions - encoded.keys.shape[0]))
-                for encoded in encoded_list
-            ]
-        )
         masks = torch.stack(
             [
                 F.pad(mask, (0, max_actions - mask.shape[0]), value=False)
                 for mask in legal_masks
+            ]
+        )
+        # Validate all rows together. Host masks (e.g. engine candidate layouts)
+        # can be checked before the single batched transfer.
+        minimum = 2
+        if any(e.observation.slot_aliases for e in encoded_list):
+            minimum = on_device(np.array([1 if e.observation.slot_aliases else 2 for e in encoded_list]),
+                                masks.device)
+        if (masks.sum(-1) < minimum).any():
+            raise ValueError("Forced actions must bypass every model head")
+        self.decoder_calls += count
+        state = torch.stack([encoded.hidden[0] for encoded in encoded_list])
+        masks = on_device(masks, state.device)
+        keys = torch.stack(
+            [
+                F.pad(encoded.keys, (0, 0, 0, max_actions - encoded.keys.shape[0]))
+                for encoded in encoded_list
             ]
         )
         flags = [bool(encoded.observation.in_combat) for encoded in encoded_list]
@@ -1016,6 +1044,7 @@ class PolicyNetwork(nn.Module):
             val_out = self.value_from_state(
                 val_state, in_combat[first], prepared.privileged,
                 public=public, public_valid=public_valid, with_aux=with_aux,
+                any_combat={"combat": True, "outside": False}.get(phase_mode),
             )
             if with_aux and self.config.asymmetric_value:
                 values, aux = val_out
@@ -1121,7 +1150,8 @@ class PolicyNetwork(nn.Module):
         state = hidden[:, 0]
         in_combat = getattr(batch, "in_combat", None)
         phase_mode = getattr(batch, "phase_mode", None)
-        keys = self._keys(self._actions(hidden, batch), in_combat, phase_mode)
+        actions = self._actions(hidden, batch)
+        keys = self._keys(actions, in_combat, phase_mode)
         scores = self._score(self._query(state, in_combat, phase_mode), keys, decisions.masks)
         unit_temperature = isinstance(temperature, (int, float)) and temperature == 1.0
         if unit_temperature:
@@ -1146,10 +1176,12 @@ class PolicyNetwork(nn.Module):
         if distributions:
             chosen += (log_probs,)
         if value_rows is not None:
-            public = hidden.index_select(0, value_rows)
-            public_valid = self._public_valid(public, batch.lengths.index_select(0, value_rows))
             if value_any_combat is None:
                 value_any_combat = {"combat": True, "outside": False}.get(phase_mode)
+            public = public_valid = None
+            if value_any_combat is not False and value_private is not None:
+                public = hidden.index_select(0, value_rows)
+                public_valid = self._public_valid(public, batch.lengths.index_select(0, value_rows))
             chosen += (self.value_from_state(
                 state.index_select(0, value_rows), batch.in_combat.index_select(0, value_rows),
                 value_private, public=public, public_valid=public_valid, any_combat=value_any_combat,

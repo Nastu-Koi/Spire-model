@@ -5,6 +5,7 @@ import math
 import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from main.encoding import behavior
 from main.encoding.vocabulary import native_catalog_symbols
@@ -57,6 +58,25 @@ def pack_private(frames):
     return pad_private([encode_private(frame.get("privileged", ())) for frame in frames])
 
 
+def _attention(q, k, v, valid):
+    mask = None if valid is None else valid[:, None, None, :]
+    if q.dtype == torch.bfloat16:
+        if mask is None:
+            return F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+        # Give empty rows finite scores on every SDPA backend, then zero their
+        # read (and its gradient). Private padding can fill an entire row.
+        has_keys = mask.any(-1, keepdim=True)
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=mask | ~has_keys, dropout_p=0.0)
+        return attn * has_keys
+    # Preserve the FP32 checkpoint evaluator's scaling and reduction order.
+    scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(q.shape[-1])
+    if mask is None:
+        weights = scores.softmax(-1)
+    else:
+        weights = scores.masked_fill(~mask, -1e9).softmax(-1) * mask
+    return torch.matmul(weights, v)
+
+
 class _CriticCrossBlock(nn.Module):
     """One layer of the privileged critic tower: private tokens cross-attend to the
     public entity sequence, followed by a pre-norm feed-forward residual block."""
@@ -78,19 +98,13 @@ class _CriticCrossBlock(nn.Module):
     def forward(self, priv, priv_valid, public, public_valid):
         bsz, seq, width = priv.shape
         pub_len = public.shape[1]
-        q = self.q_proj(self.q_norm(priv)).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
-        kv = self.kv_norm(public)
+        q = self.q_proj(self.q_norm(priv.float())).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
+        kv = self.kv_norm(public.float())
         k = self.k_proj(kv).view(bsz, pub_len, self.heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(kv).view(bsz, pub_len, self.heads, self.head_dim).transpose(1, 2)
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        if public_valid is not None:
-            pub_mask = public_valid[:, None, None, :]
-            weights = scores.masked_fill(~pub_mask, -1e9).softmax(-1) * pub_mask
-        else:
-            weights = scores.softmax(-1)
-        attn = torch.matmul(weights, v).transpose(1, 2).reshape(bsz, seq, width)
+        attn = _attention(q, k, v, public_valid).transpose(1, 2).reshape(bsz, seq, width)
         priv = (priv + self.out_proj(attn)) * priv_valid.unsqueeze(-1)
-        priv = (priv + self.ffn_out(torch.nn.functional.gelu(self.ffn_in(self.ffn_norm(priv))))) * priv_valid.unsqueeze(-1)
+        priv = (priv + self.ffn_out(torch.nn.functional.gelu(self.ffn_in(self.ffn_norm(priv.float()))))) * priv_valid.unsqueeze(-1)
         return priv
 
 
@@ -130,6 +144,16 @@ class PhaseCritic(nn.Module):
         )
         nn.init.zeros_(self.aux_combat[-1].weight)
         nn.init.zeros_(self.aux_combat[-1].bias)
+        self._compile_enabled = False
+        self.clear_compiled()
+
+    def clear_compiled(self):
+        self._compiled_fused = None
+        self._compiled_infer_fused = None
+
+    def _apply(self, fn, recurse=True):
+        self.clear_compiled()
+        return super()._apply(fn, recurse=recurse)
 
     def _fused(self, state, private=None, public=None, public_valid=None):
         state = state.float()
@@ -140,40 +164,53 @@ class PhaseCritic(nn.Module):
         ord_f = order.clamp_min(1).float()
         act_f = act.clamp_min(1).float()
         pos = torch.stack((torch.rsqrt(ord_f), 1.0 / ord_f, 1.0 / act_f, torch.log1p(ord_f) * 0.25), dim=-1)
-        priv = self.priv_in(self.symbol(sym) + self.kind(kind) + self.pos_proj(pos)) * valid.unsqueeze(-1)
+        priv = self.priv_in(self.symbol(sym) + self.kind(kind) + self.pos_proj(pos)).float() * valid.unsqueeze(-1)
         pub_seq = state.unsqueeze(1) if public is None else public.float()
         pub_valid = None if public is None else public_valid
         for block in self.tower:
             priv = block(priv, valid, pub_seq, pub_valid)
-        kv = self.k_norm(priv)
+        kv = self.k_norm(priv.float())
         bsz, seq = sym.shape
         q = self.q_proj(self.q_norm(state)).view(bsz, self.heads, 1, self.head_dim)
         k = self.k_proj(kv).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(kv).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        mask = valid[:, None, None, :]
-        weights = scores.masked_fill(~mask, -1e9).softmax(-1) * mask
-        attn = torch.matmul(weights, v).transpose(1, 2).reshape(bsz, -1)
+        attn = _attention(q, k, v, valid).transpose(1, 2).reshape(bsz, -1)
         return state + self.projection(attn)
+
+    def _read_private(self, state, private, public, public_valid):
+        fused = self._fused
+        if (self._compile_enabled and private is not None and private.shape[1] and state.is_cuda
+                and torch.is_autocast_enabled("cuda")):
+            if self.training and torch.is_grad_enabled():
+                if self._compiled_fused is None:
+                    self._compiled_fused = torch.compile(fused, dynamic=True, fullgraph=True)
+                fused = self._compiled_fused
+            elif not torch.is_grad_enabled():
+                if self._compiled_infer_fused is None:
+                    self._compiled_infer_fused = torch.compile(fused, dynamic=True, fullgraph=True)
+                fused = self._compiled_infer_fused
+        return fused(state, private, public, public_valid)
 
     def forward(self, state, in_combat=None, private=None, *, public=None, public_valid=None, with_aux=False,
                 any_combat=None):
         """`any_combat`: whether any row is in combat, where the caller knows it on the host;
         None asks the device, which makes the host wait for the pass so far."""
+        if in_combat is None:
+            raise ValueError("Phase-specific values require a public combat flag")
         with torch.autocast(device_type=state.device.type, enabled=False):
-            if in_combat is None:
-                raise ValueError("Phase-specific values require a public combat flag")
-            state_f = state.float()
-            outside = self.outside(state_f)
+            state = state.float()
+            outside = self.outside(state)
             if self.outside_win_probability:
                 outside = 2 * torch.sigmoid(outside) - 1
             elif self.dense_progress_rewards:
                 outside = torch.nn.functional.softplus(outside)
+        if not with_aux:
             if any_combat is None:
                 any_combat = bool(in_combat.any())
-            if not any_combat and not with_aux:
+            if not any_combat:
                 return outside
-            inputs = self._fused(state_f, private, public, public_valid)
+        inputs = self._read_private(state, private, public, public_valid)
+        with torch.autocast(device_type=state.device.type, enabled=False):
             values = torch.where(in_combat, self.combat(inputs), outside)
             if with_aux:
                 return values, self.aux_combat(inputs)

@@ -124,3 +124,17 @@ def test_rtxpro6000_a9_v6_profile_loads():
     assert cfg.outside_entropy == pytest.approx(0.001)
     assert cfg.outside_pg_scale == pytest.approx(1.0)
     assert cfg.critic_backbone_grad_scale == pytest.approx(1.0)
+
+
+def test_rtxpro6000_a9_v7_changes_only_packing_capacity():
+    import json
+    from pathlib import Path
+
+    root = Path("configs")
+    baseline = json.loads((root / "rtxpro6000-a9-v6.json").read_text())
+    baseline["training"].update(logical_batch_size=2048, microbatch_size=2048,
+                                token_budget=491520, pair_budget=251658240)
+    profile = root / "rtxpro6000-a9-v7.json"
+    assert json.loads(profile.read_text()) == baseline
+    cfg = TrainConfig.from_profile(profile)
+    assert cfg.ppo_step_size == 4 * cfg.logical_batch_size
