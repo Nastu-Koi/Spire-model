@@ -1,8 +1,10 @@
 """Explicit resource controls and reproducibility manifest."""
 
+import faulthandler
 import importlib.metadata
 import os
 import platform
+import signal
 
 import torch
 
@@ -20,6 +22,11 @@ def gpu_budget(free):
 
 
 def configure_runtime(device, *, threads=4):
+    if hasattr(signal, "SIGUSR1"):
+        try:
+            faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
+        except (OSError, RuntimeError, ValueError):
+            pass
     torch.set_num_threads(threads)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -32,11 +39,12 @@ def configure_runtime(device, *, threads=4):
     except AttributeError:
         pass
     try:
-        torch._inductor.config.worker_start_method = "subprocess"
         if world > 1:
-            torch._inductor.config.compile_threads = min(4, getattr(torch._inductor.config, "compile_threads", 4))
             rank = os.environ.get("RANK", "0")
+            os.environ.setdefault("TRITON_CACHE_DIR", f"/tmp/triton_spire_r{rank}")
             os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", f"/tmp/torchinductor_spire_r{rank}")
+            torch._inductor.config.compile_threads = 1
+        torch._inductor.config.worker_start_method = "subprocess"
     except AttributeError:
         pass
     manifest = {
