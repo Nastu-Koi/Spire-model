@@ -13,10 +13,10 @@ from dataclasses import dataclass, field
 from main.env.protocol import ProtocolError, fingerprint
 from main.encoding import mechanisms, operations
 from main.encoding.entities import number
-from main.encoding.fields import Field, entity_fields, fields_of
+from main.encoding.fields import Field, entity_fields, fields_of, row_digest
 from main.encoding.frames import clean_entity, clean_public
 from main.encoding.maps import compress_map
-from main.encoding.programs import Effect, effect_tree, entity_program, referenced_entities, shared_power_rule
+from main.encoding.programs import REFERENCE_KEYS, Effect, effect_tree, entity_program, referenced_entities, shared_power_rule
 
 
 def encoding_version(architecture):
@@ -177,7 +177,7 @@ def _merge_cards(entities, effects, edges, action_start, *, protect=False):
             neighbours[query].append((0, role, entities[key].get("ref") or key))
             neighbours[key].append((1, role, entities[query].get("ref") or query))
     protected = {ref for effect in effects[:action_start] for _, ref, _ in effect.bindings} if protect else set()
-    groups, first = {}, {}
+    groups = {}
     for index in range(action_start):
         if (entities[index].get("entity_type") != "card" or (protect and
                 (entities[index].get("zone") == "hand" or entities[index].get("ref") in protected))):
@@ -185,7 +185,7 @@ def _merge_cards(entities, effects, edges, action_start, *, protect=False):
         effect = effects[index]
         row = entity_fields(entities[index])
         key = (
-            tuple((f.name, f.symbol, tuple(f.number)) for f in row),
+            row_digest(row),
             id(effect),
             tuple(effect.bindings),
             tuple(sorted(map(repr, neighbours[index]))),
@@ -199,7 +199,7 @@ def _merge_cards(entities, effects, edges, action_start, *, protect=False):
             for index in members[1:]:
                 representative[index] = members[0]
     if not counts:
-        return entities, effects, edges, list(range(len(entities)))
+        return entities, effects, edges, representative
     kept = [index for index in range(len(entities)) if representative[index] == index]
     place = {old: new for new, old in enumerate(kept)}
     moved = [place[representative[index]] for index in range(len(representative))]
@@ -435,10 +435,10 @@ def observation(
             refs[ref] = i
     edges = []
     for i, item in enumerate(entities):
-        for role in ("source", "target", "option", "owner"):
-            bindings = item.get(role + "_refs", [])
-            if item.get(role + "_ref"):
-                bindings = bindings + [item[role + "_ref"]]
+        for role, many, one in REFERENCE_KEYS:
+            bindings = item.get(many, ())
+            if ref := item.get(one):
+                bindings = (*bindings, ref)
             for ref in bindings:
                 if ref not in refs:
                     raise ProtocolError(f"Unresolved public {role} reference")

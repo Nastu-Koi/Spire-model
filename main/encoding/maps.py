@@ -6,7 +6,7 @@ import orjson
 from functools import lru_cache
 
 from main.env.protocol import ProtocolError
-from main.encoding.fields import FieldRow, fields_of
+from main.encoding.fields import FieldRow, entity_key, fields_of
 from main.encoding.programs import Effect, referenced_entities
 
 
@@ -30,14 +30,12 @@ def compress_map(entities, effects, relations, selected, *, summary=False):
     }
     if not nodes:
         return entities, effects, relations, {}
-    forward = {ref: [] for ref in nodes}
-    entered = set()
+    links = []
     referenced = set(selected)
     for edge in relations:
         source, target = edge.get("source"), edge.get("target")
         if edge.get("role") == "map_edge" and source in nodes and target in nodes:
-            forward[source].append(target)
-            entered.add(target)
+            links.append((source, target))
         else:
             referenced.update((source, target))
     for item, effect in zip(entities, effects):
@@ -51,6 +49,66 @@ def compress_map(entities, effects, relations, selected, *, summary=False):
     if summary and free and boots and not any(e.get("unlimited_travel") is True for e in entities):
         # In an old recording with a missing counter, only the current off-path step is certain.
         budget = boots["counter"] if type(boots.get("counter")) is int else 1
+    markers = frozenset()
+    if summary:
+        markers = frozenset(e["content_id"] for e in entities if e.get("owner_ref") == "player"
+                            and (e.get("entity_type") == "relic" or e.get("zone") == "deck")
+                            and e.get("content_id") in _MARKER_CONTENT)
+    referenced = frozenset(referenced.intersection(nodes))
+    cache_key = (summary, free, budget, markers, tuple(map(entity_key, nodes.values())),
+                 tuple(links), referenced)
+    plan = _MAP_PLANS.get(cache_key)
+    if plan is None:
+        plan = _map_plan(nodes, links, referenced, free, budget, markers, summary)
+        if len(_MAP_PLANS) >= 256:
+            _MAP_PLANS.pop(next(iter(_MAP_PLANS)))
+        _MAP_PLANS[cache_key] = plan
+    keep, keys = plan
+    program = _route_program if summary else _map_program
+    kept_entities, kept_effects = [], []
+    for item, effect in zip(entities, effects):
+        if item.get("entity_type") == "map_node":
+            ref = item.get("ref")
+            if ref not in keep:
+                continue
+            if summary and item.get("quest_marker") is True and item is nodes[ref]:
+                item = _marked_node(item, markers)
+            if ref in keys:
+                effect = program(keys[ref])
+        kept_entities.append(item)
+        kept_effects.append(effect)
+    kept_relations = [
+        edge
+        for edge in relations
+        if not (
+            edge.get("role") == "map_edge"
+            and edge.get("source") in nodes
+            and edge.get("target") in nodes
+            and not (edge["source"] in keep and edge["target"] in keep)
+        )
+    ]
+    return kept_entities, kept_effects, kept_relations, keys.copy()
+
+
+_MARKER_SOURCE = {"Treasure": "CARD.SPOILS_MAP", "Elite": "RELIC.FUR_COAT", "Monster": "RELIC.FUR_COAT"}
+_MARKER_CONTENT = frozenset(_MARKER_SOURCE.values())
+_MAP_PLANS = {}
+
+
+def _marked_node(node, markers):
+    source = _MARKER_SOURCE.get(node.get("content_id"))
+    return dict(node, marker_source=source if source in markers else {"known": False})
+
+
+def _map_plan(nodes, links, referenced, free, budget, markers, summary):
+    forward = {ref: [] for ref in nodes}
+    entered = set()
+    for source, target in links:
+        forward[source].append(target)
+        entered.add(target)
+    if summary:
+        nodes = {ref: _marked_node(node, markers) if node.get("quest_marker") is True else node
+                 for ref, node in nodes.items()}
     if free:
         floors = {}
         for ref, x in nodes.items():
@@ -69,48 +127,18 @@ def compress_map(entities, effects, relations, selected, *, summary=False):
         if current
         else set(nodes) - entered
     )
-    keep = set(current) | frontier | (referenced & nodes.keys())
+    keep = set(current) | frontier | referenced
     def remaining(ref):
         if budget is None:
             return None
         used = bool(current) and all(ref not in forward[c] for c in current)
         return max(0, budget - int(used))
 
-    if summary:
-        held = {e.get("content_id") for e in entities if e.get("owner_ref") == "player"
-                and (e.get("entity_type") == "relic" or e.get("zone") == "deck")}
-        for node in nodes.values():
-            if node.get("quest_marker") is True:
-                # The public marker is generic. In this version only two sources
-                # place one, on disjoint room types. Never inspect the quest list.
-                source = {"Treasure": "CARD.SPOILS_MAP", "Elite": "RELIC.FUR_COAT",
-                          "Monster": "RELIC.FUR_COAT"}.get(node.get("content_id"))
-                node["marker_source"] = source if source and source in held else {"known": False}
     keys = {
         ref: _map_key(ref, nodes, forward, steps, remaining(ref), summary=summary)
         for ref in sorted(keep - set(current))
     }
-    kept_entities, kept_effects = [], []
-    for item, effect in zip(entities, effects):
-        if item.get("entity_type") == "map_node":
-            ref = item.get("ref")
-            if ref not in keep:
-                continue
-            if ref in keys:
-                effect = _route_program(keys[ref]) if summary else _map_program(keys[ref])
-        kept_entities.append(item)
-        kept_effects.append(effect)
-    kept_relations = [
-        edge
-        for edge in relations
-        if not (
-            edge.get("role") == "map_edge"
-            and edge.get("source") in nodes
-            and edge.get("target") in nodes
-            and not (edge["source"] in keep and edge["target"] in keep)
-        )
-    ]
-    return kept_entities, kept_effects, kept_relations, keys
+    return keep, keys
 
 
 def _map_key(root, nodes, forward, steps, budget=None, *, summary=False):
@@ -271,5 +299,6 @@ def map_relations(count, links, free=()):
 
 def forget():
     """Drop the cached map programs."""
+    _MAP_PLANS.clear()
     _map_program.cache_clear()
     _route_program.cache_clear()

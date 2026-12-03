@@ -499,3 +499,38 @@ def test_a_cleaned_frame_is_observed_without_cleaning_it_again_as_it_was_with():
         assert observed(observation(frame, cleaned=True)) == observed(observation(frame))
         # Nothing the observation binds or marks is written back to the frame.
         assert frame == kept
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_entity_fields_distinguishes_booleans_from_integers(flag):
+    for value in (int(flag), flag, int(flag)):
+        assert entity_fields({"hp": value}) == fields_of({"hp": value})
+
+
+def test_map_cache_reuses_frontier_without_sharing_frame_state(monkeypatch):
+    from main.encoding import maps
+
+    public = map_frame()["public"]
+    entities = public["entities"]
+    entities[0]["free_travel"] = True
+    entities.extend([dict(entity_type="relic", owner_ref="player", content_id="RELIC.WINGED_BOOTS", counter=2),
+                     dict(entity_type="relic", owner_ref="player", content_id="RELIC.FUR_COAT")])
+    elite = next(e for e in entities if e.get("content_id") == "Elite")
+    elite["quest_marker"] = True
+
+    def compress():
+        return maps.compress_map(entities, [effect_tree(None)] * len(entities), public["relations"], [], summary=True)
+
+    maps.forget()
+    expected = compress()
+    with monkeypatch.context() as m:
+        m.setattr(maps, "_map_key", lambda *a, **kw: pytest.fail("rebuilt cached frontier"))
+        assert compress() == expected
+    assert "marker_source" not in elite
+    assert next(e for e in expected[0] if e.get("ref") == elite["ref"])["marker_source"] == "RELIC.FUR_COAT"
+    entities.pop()
+    entities[-1]["counter"] = 1
+    changed = compress()
+    assert changed[3] != expected[3]
+    maps.forget()
+    assert compress() == changed

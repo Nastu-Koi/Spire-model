@@ -125,10 +125,12 @@ _EMPTY_EFFECT = _effect_tree_cached(b"null")
 
 def entity_program(entity, *, shared_effects=operations.VERSION, compact=False, alpha=False):
     """The engine's program, or the public rule text where the engine has none."""
-    from main.encoding import rules
-
     program = entity.get("semantic_program") or entity.get("program")
+    if not program and not entity.get("page_key") and entity.get("content_id") is None:
+        return _EMPTY_EFFECT
     if not program or program.get("op") == "OPAQUE_RULE":
+        from main.encoding import rules
+
         text = rules.program(entity, shared_effects=shared_effects, compact=compact, alpha=alpha)
         if text is not None:
             return text
@@ -154,14 +156,23 @@ def shared_power_rule(content):
     return Effect(nodes, edges, list(effect.bindings))
 
 
+REFERENCE_KEYS = tuple((role, role + "_refs", role + "_ref") for role in ("source", "target", "option", "owner"))
+_REFERENCE_NAMES = frozenset(name for _, many, one in REFERENCE_KEYS for name in (many, one))
+
+
 def referenced_entities(entity, effect):
     """Public entities named by this row's typed references or local program."""
-    for role in ("source", "target", "option", "owner"):
-        yield from entity.get(role + "_refs", ())
-        if ref := entity.get(role + "_ref"):
-            yield ref
-    for _, ref, _ in effect.bindings:
-        yield ref
+    if _REFERENCE_NAMES.isdisjoint(entity):
+        return tuple(ref for _, ref, _ in effect.bindings) if effect.bindings else ()
+    refs = []
+    for _, many, one in REFERENCE_KEYS:
+        if many in entity:
+            refs.extend(entity[many])
+        if ref := entity.get(one):
+            refs.append(ref)
+    if effect.bindings:
+        refs.extend(ref for _, ref, _ in effect.bindings)
+    return refs
 
 
 def forget():

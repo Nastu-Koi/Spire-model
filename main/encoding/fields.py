@@ -172,12 +172,22 @@ _FIELD_ROWS = {}
 _FIELD_ROWS_LIMIT = 16384
 
 
+def entity_key(entity):
+    """Snapshot ordered JSON fields, retaining scalar types and signed zero."""
+    items = tuple(entity.items())
+    try:
+        hash(items)
+    except TypeError:
+        return repr(entity)
+    types = tuple(map(type, entity.values()))
+    if float in types:
+        items = tuple((k, v.hex() if type(v) is float else v) for k, v in items)
+    return items, types
+
+
 def entity_fields(entity):
-    """`fields_of` an entity, shared between equal entities: the cards, relics and
-    powers of a run repeat across its frames and across runs. Rows are read only.
-    Keyed by the entity as Python writes it, keys in their order: `fields_of` sorts
-    them, so an equal entity written in another order only misses the cache."""
-    key = repr(entity)
+    """Share read-only field rows across frames with the same entity content."""
+    key = entity_key(entity)
     rows = _FIELD_ROWS.get(key)
     if rows is None:
         rows = FieldRow(fields_of(entity))
