@@ -310,6 +310,7 @@ def test_v9_profiles_and_practice_v2_aux_calibration():
 
     for path, batch, step in (
         ("configs/rtxpro6000-a9-v9.json", 131072, 32768),
+        ("configs/rtxpro6000-a9-v10.json", 131072, 32768),
         ("configs/zhangchi-4xa100-a9-v9.json", 262144, 65536),
     ):
         raw = json.loads(Path(path).read_text())
