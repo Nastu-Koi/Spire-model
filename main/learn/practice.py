@@ -110,31 +110,52 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode
             second[row["encounter"]].append(row)
     if not ordinary:
         ordinary = choices
-    if dense_mode and all("aux_p_win" in r for r in ordinary):
-        weights = [(r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2 for r in ordinary]
-        floor_share = 0.2
-    else:
-        kind_boost = {"boss": 2.0, "elite": 1.5}
-        weights = [
-            ((r["p_win"] * (1 - r["p_win"])) ** 3) * kind_boost.get(r.get("kind"), 1.0)
-            for r in ordinary
-        ]
-        floor_share = 0.05
-    total = sum(weights)
-    if total > 0:
-        normalized = [floor_share / len(weights) + (1.0 - floor_share) * w / total for w in weights]
-    else:
-        normalized = [1.0 / len(weights)] * len(weights)
+    def _weights(subset):
+        if dense_mode and all("aux_p_win" in r for r in subset):
+            raw = [(r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2 for r in subset]
+            floor_share = 0.2
+        else:
+            kind_boost = {"boss": 2.0, "elite": 1.5}
+            raw = [
+                ((r["p_win"] * (1 - r["p_win"])) ** 3) * kind_boost.get(r.get("kind"), 1.0)
+                for r in subset
+            ]
+            floor_share = 0.05
+        total = sum(raw)
+        if total > 0:
+            return [floor_share / len(raw) + (1.0 - floor_share) * w / total for w in raw]
+        return [1.0 / len(raw)] * len(raw)
+
     encounters = sorted(second)
     rates = [((1 + sum(recent[name][-100:])) / (2 + len(recent[name][-100:]))) ** 2 for name in encounters]
+    second_count = math.floor(count * second_share + .5) if second else 0
+    ordinary_count = count - second_count
+
     output = []
-    for i in range(count):
-        if second and i < math.floor(count * second_share + .5):
-            encounter = rng.choices(encounters, rates)[0]
-            row = rng.choice(second[encounter])
-        else:
-            row = rng.choices(ordinary, normalized)[0]
+    for _ in range(second_count):
+        encounter = rng.choices(encounters, rates)[0]
+        row = rng.choice(second[encounter])
         output.append(dict(row, fresh_seed=rng.getrandbits(64)))
+
+    by_char = defaultdict(list)
+    for row in ordinary:
+        by_char[row.get("character")].append(row)
+    chars = sorted(by_char, key=lambda c: "" if c is None else str(c))
+    if len(chars) > 1 and ordinary_count > 0:
+        base, rem = divmod(ordinary_count, len(chars))
+        extra = set(rng.sample(chars, rem)) if rem else set()
+        for char in chars:
+            subset = by_char[char]
+            quota = base + (1 if char in extra else 0)
+            if quota <= 0:
+                continue
+            w = _weights(subset)
+            for row in rng.choices(subset, w, k=quota):
+                output.append(dict(row, fresh_seed=rng.getrandbits(64)))
+    elif ordinary_count > 0:
+        w = _weights(ordinary)
+        for row in rng.choices(ordinary, w, k=ordinary_count):
+            output.append(dict(row, fresh_seed=rng.getrandbits(64)))
     return output
 
 

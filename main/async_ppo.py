@@ -497,6 +497,10 @@ def _run_learner_loop(
     training_identity = asdict(learner.config)
     if not learner.config.async_collection:
         training_identity.pop("async_collection")
+    if learner.config.outside_value_backbone_grad_scale is None:
+        training_identity.pop("outside_value_backbone_grad_scale")
+    if learner.config.advantage_clip is None:
+        training_identity.pop("advantage_clip")
     experiment_id = (
         saved["experiment_id"] if saved else broadcast_object(uuid.uuid4().hex if dist_ctx.is_main else None, dist_ctx)
     )

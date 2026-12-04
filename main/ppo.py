@@ -350,6 +350,10 @@ def _run(output, settings, device, checkpoints, iterations, denoise, *, dist_ctx
     training_identity = asdict(learner.config)
     if not learner.config.async_collection:
         training_identity.pop("async_collection")  # Preserve pre-async checkpoint identities.
+    if learner.config.outside_value_backbone_grad_scale is None:
+        training_identity.pop("outside_value_backbone_grad_scale")
+    if learner.config.advantage_clip is None:
+        training_identity.pop("advantage_clip")
     experiment_id = saved["experiment_id"] if saved else broadcast_object(uuid.uuid4().hex if dist_ctx.is_main else None, dist_ctx)
     contract = dict(format="two-chain-ppo-v3", experiment_id=experiment_id,
                     game_assembly_sha256=ALPHA_GAME, reward_version=reward_version, value_target_version=target_version,

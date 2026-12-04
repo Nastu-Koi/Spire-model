@@ -888,11 +888,11 @@ class PolicyNetwork(nn.Module):
         return block(h, valid, bias)
 
     def value_from_state(self, state, in_combat, private=None, *, public=None, public_valid=None, with_aux=False,
-                         any_combat=None):
+                         any_combat=None, outside_state=None):
         if self.config.asymmetric_value:
             return self.value_head(
                 state, in_combat, private, public=public, public_valid=public_valid, with_aux=with_aux,
-                any_combat=any_combat,
+                any_combat=any_combat, outside_state=outside_state,
             )
         return self.value_head(state)
 
@@ -1020,7 +1020,8 @@ class PolicyNetwork(nn.Module):
             for index, encoded in enumerate(encoded_list)
         ]
 
-    def _replay_scores(self, prepared, *, with_values=False, with_aux=False, critic_backbone_grad_scale=1.0):
+    def _replay_scores(self, prepared, *, with_values=False, with_aux=False, critic_backbone_grad_scale=1.0,
+                       outside_backbone_grad_scale=None):
         batch = prepared.batch
         hidden = self.hidden(batch)
         self.decoder_calls += len(batch.lengths)
@@ -1032,7 +1033,8 @@ class PolicyNetwork(nn.Module):
         if with_values:
             first = prepared.first
             public = hidden.index_select(0, first)
-            val_state = state[first]
+            raw_val_state = state[first]
+            val_state = raw_val_state
             if critic_backbone_grad_scale == 0.0:
                 val_state = val_state.detach()
                 public = public.detach()
@@ -1040,11 +1042,21 @@ class PolicyNetwork(nn.Module):
                 scale = float(critic_backbone_grad_scale)
                 val_state = val_state * scale + val_state.detach() * (1.0 - scale)
                 public = public * scale + public.detach() * (1.0 - scale)
+            outside_val_state = None
+            if outside_backbone_grad_scale is not None:
+                if outside_backbone_grad_scale == 0.0:
+                    outside_val_state = raw_val_state.detach()
+                elif outside_backbone_grad_scale < 1.0:
+                    oscale = float(outside_backbone_grad_scale)
+                    outside_val_state = raw_val_state * oscale + raw_val_state.detach() * (1.0 - oscale)
+                else:
+                    outside_val_state = raw_val_state
             public_valid = self._public_valid(public, batch.lengths.index_select(0, first))
             val_out = self.value_from_state(
                 val_state, in_combat[first], prepared.privileged,
                 public=public, public_valid=public_valid, with_aux=with_aux,
                 any_combat={"combat": True, "outside": False}.get(phase_mode),
+                outside_state=outside_val_state,
             )
             if with_aux and self.config.asymmetric_value:
                 values, aux = val_out
@@ -1069,7 +1081,7 @@ class PolicyNetwork(nn.Module):
 
     def replay(
         self, prepared, *, with_accuracy=False, temperatures=None, reference=None, with_values=False, with_aux=False,
-        critic_backbone_grad_scale=1.0,
+        critic_backbone_grad_scale=1.0, outside_backbone_grad_scale=None,
     ):
         """Differentiable macro-action statistics of a prepared replay batch.
 
@@ -1087,6 +1099,7 @@ class PolicyNetwork(nn.Module):
         scores = self._replay_scores(
             prepared, with_values=with_values, with_aux=with_aux,
             critic_backbone_grad_scale=critic_backbone_grad_scale,
+            outside_backbone_grad_scale=outside_backbone_grad_scale,
         )
         aux = None
         if with_values:

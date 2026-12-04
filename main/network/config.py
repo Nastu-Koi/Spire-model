@@ -221,6 +221,8 @@ class TrainConfig:
     outside_entropy: float = 0.05
     outside_pg_scale: float = 1.0
     critic_backbone_grad_scale: float = 1.0
+    outside_value_backbone_grad_scale: float | None = None
+    advantage_clip: float | None = None
     ppo_batch_size: int = 32768
     ppo_step_size: int = 4096
     ppo_epochs: int = 2
@@ -322,6 +324,18 @@ class TrainConfig:
             or not 0.0 <= self.critic_backbone_grad_scale <= 1.0
         ):
             raise ValueError("critic_backbone_grad_scale must lie in [0, 1]")
+        if self.outside_value_backbone_grad_scale is not None and (
+            type(self.outside_value_backbone_grad_scale) not in (int, float)
+            or not math.isfinite(self.outside_value_backbone_grad_scale)
+            or not 0.0 <= self.outside_value_backbone_grad_scale <= 1.0
+        ):
+            raise ValueError("outside_value_backbone_grad_scale must lie in [0, 1]")
+        if self.advantage_clip is not None and (
+            type(self.advantage_clip) not in (int, float)
+            or not math.isfinite(self.advantage_clip)
+            or self.advantage_clip <= 0.0
+        ):
+            raise ValueError("advantage_clip must be finite and positive")
         if self.optimizer not in {"muon_adamw", "adamw"}:
             raise ValueError("Use muon_adamw or adamw")
         if (

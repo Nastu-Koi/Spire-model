@@ -131,10 +131,13 @@ class Clipped:
                 if coefficient:
                     raise ValueError("Two-chain PPO uses the recorded sampling ratio and phase entropy")
                 want_aux = model.config.asymmetric_value and any(item.aux_target is not None for item in micro)
-                replayed = model.replay(
-                    prepared, with_accuracy=True, temperatures=temperatures, with_values=True, with_aux=want_aux,
+                replay_kwargs = dict(
+                    with_accuracy=True, temperatures=temperatures, with_values=True, with_aux=want_aux,
                     critic_backbone_grad_scale=learner.config.critic_backbone_grad_scale,
                 )
+                if learner.config.outside_value_backbone_grad_scale is not None:
+                    replay_kwargs["outside_backbone_grad_scale"] = learner.config.outside_value_backbone_grad_scale
+                replayed = model.replay(prepared, **replay_kwargs)
                 if want_aux:
                     log_prob, entropy, accuracy, values, aux_pred = replayed
                 else:
@@ -155,6 +158,9 @@ class Clipped:
                     prepared, with_accuracy=True, temperatures=temperatures, reference=reference)
         old = given([item.old_log_prob for item in micro], model.device)
         advantage = given([item.advantage for item in micro], model.device)
+        if getattr(learner.config, "advantage_clip", None) is not None:
+            cap = float(learner.config.advantage_clip)
+            advantage = advantage.clamp(-cap, cap)
         log_ratio = (log_prob.float() - old).clamp(-LOG_RATIO_BOUND, LOG_RATIO_BOUND)
         ratio = log_ratio.exp()
         bounded = ratio.clamp(1 - self.clip, 1 + self.clip)

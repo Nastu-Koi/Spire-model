@@ -143,3 +143,123 @@ def test_rtxpro6000_a9_v7_packing_and_async_collection():
     cfg = TrainConfig.from_profile(profile)
     assert cfg.async_collection is False
     assert cfg.ppo_step_size == 4 * cfg.logical_batch_size
+
+
+def test_rtxpro6000_a9_v8_profile_and_new_knobs():
+    cfg = TrainConfig.from_profile("configs/rtxpro6000-a9-v8.json")
+    assert cfg.optimizer == "adamw"
+    assert cfg.ppo_step_size == 32768
+    assert cfg.outside_pg_scale == pytest.approx(2.5)
+    assert cfg.other_temperature == pytest.approx(1.0)
+    assert cfg.critic_backbone_grad_scale == pytest.approx(1.0)
+    assert cfg.outside_value_backbone_grad_scale == pytest.approx(0.0)
+    assert cfg.advantage_clip == pytest.approx(3.0)
+    assert cfg.ema_decay == pytest.approx(0.99)
+    with pytest.raises(ValueError):
+        TrainConfig(outside_value_backbone_grad_scale=-0.1)
+    with pytest.raises(ValueError):
+        TrainConfig(advantage_clip=0.0)
+
+
+def test_outside_value_backbone_detach_keeps_combat_and_aux_backbone_grads():
+    from main.network.config import ModelConfig
+    from main.network.model import PolicyNetwork
+    from main.network.policy import prepare_replay
+    from main.tests.test_encoding import build, duel, map_frame
+
+    f_c = {**duel("enemy:0"), "routing": {"episode_id": "c", "decision_id": 1}}
+    f_m = {**map_frame(), "routing": {"episode_id": "m", "decision_id": 2}}
+    _, vocab = build([f_c, f_m])
+    mcfg = ModelConfig(
+        architecture_version=7,
+        hidden_size=32,
+        num_heads=4,
+        layers=2,
+        ffn_size=64,
+        local_size=16,
+        local_heads=2,
+        local_layers=1,
+        vocabulary_size=vocab.capacity,
+        field_size=vocab.fields.capacity,
+        relation_size=vocab.relations.capacity,
+        backend="reference",
+        asymmetric_value=True,
+        outside_win_probability=True,
+        split_phase_heads=True,
+    )
+    model = PolicyNetwork(mcfg)
+    # ValueHead and aux_combat zero-initialize their output linear layer; fill non-zero so
+    # gradient flow (or detachment) to the shared backbone is genuinely exercised.
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for head in (model.value_head.outside, model.value_head.combat, model.value_head.aux_combat):
+            for module in head.modules():
+                if isinstance(module, torch.nn.Linear):
+                    module.weight.normal_(0.0, 0.1, generator=gen)
+    s_c = [{"frame": f_c, "candidate_ref": f_c["legal"]["candidates"][0]["candidate_ref"]}]
+    s_m = [{"frame": f_m, "candidate_ref": f_m["legal"]["candidates"][0]["candidate_ref"]}]
+
+    # Control: with outside_backbone_grad_scale=1.0, outside value DOES flow gradients into backbone.
+    rep_out = prepare_replay(vocab, [s_m])
+    model.zero_grad(set_to_none=True)
+    _, _, val_out_ctrl = model.replay(rep_out, with_values=True, critic_backbone_grad_scale=1.0, outside_backbone_grad_scale=1.0)
+    ((val_out_ctrl - 0.5).square().sum()).backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.blocks.parameters())
+
+    # Outside-only replay with outside_backbone_grad_scale=0.0: value_head.outside gets grads, backbone gets ZERO!
+    model.zero_grad(set_to_none=True)
+    _, _, val_out = model.replay(rep_out, with_values=True, critic_backbone_grad_scale=1.0, outside_backbone_grad_scale=0.0)
+    ((val_out - 0.5).square().sum()).backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.value_head.outside.parameters())
+    assert all(p.grad is None or p.grad.abs().sum().item() == 0 for p in model.blocks.parameters())
+
+    # Combat replay with outside_backbone_grad_scale=0.0: backbone STILL gets non-zero grads from combat value + aux!
+    rep_cbt = prepare_replay(vocab, [s_c])
+    model.zero_grad(set_to_none=True)
+    _, _, val_cbt, aux_cbt = model.replay(
+        rep_cbt, with_values=True, with_aux=True, critic_backbone_grad_scale=1.0, outside_backbone_grad_scale=0.0,
+    )
+    ((val_cbt - 0.5).square().sum() + (aux_cbt - 0.5).square().sum()).backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.blocks.parameters())
+
+
+def test_clipped_advantage_clip_clamps_extremes():
+    class FakeModel:
+        device = torch.device("cpu")
+        config = SimpleNamespace(asymmetric_value=True)
+
+        def replay(self, prepared, **kwargs):
+            lp = torch.tensor([-0.5, -0.5], dtype=torch.float32)
+            ent = torch.tensor([0.0, 0.0], dtype=torch.float32)
+            acc = torch.tensor([[1.0, 1.0], [1.0, 1.0]], dtype=torch.float32)
+            val = torch.tensor([0.5, 0.5], dtype=torch.float32)
+            return lp, ent, acc, val
+
+    micro = [
+        SimpleNamespace(source="two_chain", fight=True, temperature=1.0, old_log_prob=-0.5, advantage=-6.0, value_target=0.5, aux_target=None),
+        SimpleNamespace(source="two_chain", fight=True, temperature=1.0, old_log_prob=-0.5, advantage=5.0, value_target=0.5, aux_target=None),
+    ]
+    learner = SimpleNamespace(
+        model=FakeModel(),
+        config=TrainConfig(precision="no", combat_entropy=0.0, outside_entropy=0.0, advantage_clip=3.0),
+    )
+    obj = Clipped(reference=None, clip=0.2, kl=0.0, joint=True)
+    loss, _, _ = obj(learner, SimpleNamespace(to=lambda device: None), micro)
+    assert loss.tolist() == pytest.approx([3.0, -3.0])
+
+
+def test_practice_choose_starts_balances_characters_when_pool_is_skewed():
+    # Skewed pool: Regent has 160 rows, Necrobinder only has 20 rows -> both must get balanced quota!
+    rows = [
+        dict(run_id=f"reg-{i}", fight=i, character="Regent", seed=f"sr-{i}", act=2, kind="boss",
+             second_boss=False, encounter="boss", died=(i % 2 == 0), public_value=0.0, path=f"pr-{i}")
+        for i in range(160)
+    ] + [
+        dict(run_id=f"nec-{i}", fight=i, character="Necrobinder", seed=f"sn-{i}", act=2, kind="boss",
+             second_boss=False, encounter="boss", died=(i % 2 == 0), public_value=0.0, path=f"pn-{i}")
+        for i in range(20)
+    ]
+    chosen = choose_starts(rows, 100, "char-balance-test", dense_mode=False)
+    nec_hits = sum(r["character"] == "Necrobinder" for r in chosen)
+    reg_hits = sum(r["character"] == "Regent" for r in chosen)
+    assert nec_hits == 50 and reg_hits == 50

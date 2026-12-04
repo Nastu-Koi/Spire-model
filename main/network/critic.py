@@ -192,14 +192,15 @@ class PhaseCritic(nn.Module):
         return fused(state, private, public, public_valid)
 
     def forward(self, state, in_combat=None, private=None, *, public=None, public_valid=None, with_aux=False,
-                any_combat=None):
+                any_combat=None, outside_state=None):
         """`any_combat`: whether any row is in combat, where the caller knows it on the host;
         None asks the device, which makes the host wait for the pass so far."""
         if in_combat is None:
             raise ValueError("Phase-specific values require a public combat flag")
         with torch.autocast(device_type=state.device.type, enabled=False):
             state = state.float()
-            outside = self.outside(state)
+            out_state = state if outside_state is None else outside_state.float()
+            outside = self.outside(out_state)
             if self.outside_win_probability:
                 outside = 2 * torch.sigmoid(outside) - 1
             elif self.dense_progress_rewards:
