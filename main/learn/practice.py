@@ -43,14 +43,14 @@ def planned_starts(output, number, model, vocabulary, count, seed):
     return starts
 
 
-def _calibrate_group(rows):
-    ordered = sorted(rows, key=lambda r: r["public_value"])
+def _calibrate_group(rows, *, score_key="public_value"):
+    ordered = sorted(rows, key=lambda r: r[score_key])
     bins = []
     size = max(12, math.ceil(len(ordered) / 16))
     start = 0
     while start < len(ordered):
         end = min(start + size, len(ordered))
-        while end < len(ordered) and ordered[end]["public_value"] == ordered[end - 1]["public_value"]:
+        while end < len(ordered) and ordered[end][score_key] == ordered[end - 1][score_key]:
             end += 1
         group = ordered[start:end]
         start = end
@@ -65,9 +65,9 @@ def _calibrate_group(rows):
             row["p_win"] = wins / total
 
 
-def calibrate(rows):
-    """Monotone empirical win rate by public entry value, stratified by (character, act, kind)
-    with (act, kind) and kind fallbacks when a stratum has fewer than 12 fights."""
+def calibrate(rows, *, score_key="public_value"):
+    """Monotone empirical win rate by entry score (`public_value` or `aux_p_win`),
+    stratified by (character, act, kind) with (act, kind) and kind fallbacks (< 12 fights)."""
     if not rows:
         return
     by_char_act_kind = defaultdict(list)
@@ -76,23 +76,23 @@ def calibrate(rows):
     small_by_act_kind = defaultdict(list)
     for (_, act, kind), group in by_char_act_kind.items():
         if len(group) >= 12:
-            _calibrate_group(group)
+            _calibrate_group(group, score_key=score_key)
         else:
             small_by_act_kind[(act, kind)].extend(group)
     small_by_kind = defaultdict(list)
     for (_, kind), group in small_by_act_kind.items():
         if len(group) >= 12:
-            _calibrate_group(group)
+            _calibrate_group(group, score_key=score_key)
         else:
             small_by_kind[kind].extend(group)
     leftover = []
     for group in small_by_kind.values():
         if len(group) >= 12:
-            _calibrate_group(group)
+            _calibrate_group(group, score_key=score_key)
         else:
             leftover.extend(group)
     if leftover:
-        _calibrate_group(leftover)
+        _calibrate_group(leftover, score_key=score_key)
 
 
 def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode=False):
@@ -104,7 +104,8 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode
     choices = [dict(row) for row in rows if row.get("path") and row.get("public_value") is not None]
     if not choices or count <= 0:
         return []
-    calibrate(choices)
+    use_aux_calib = (not dense_mode) and all("aux_p_win" in r for r in choices)
+    calibrate(choices, score_key="aux_p_win" if use_aux_calib else "public_value")
     ordinary = [row for row in choices if not row["second_boss"]]
     if ordinary:
         cutoff = min(0.05, sorted(row["p_win"] for row in ordinary)[int(.15 * len(ordinary))])
@@ -121,6 +122,15 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode
         if dense_mode and all("aux_p_win" in r for r in subset):
             raw = [(r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2 for r in subset]
             floor_share = 0.2
+        elif use_aux_calib:
+            # Critic v2 produces in-distribution aux_p_win (AUC > 0.91 on Boss/Elite).
+            # Power 2 + elite boost keeps elite share aligned with its ~23% run-death share.
+            kind_boost = {"boss": 2.0, "elite": 2.5}
+            raw = [
+                ((r["p_win"] * (1 - r["p_win"])) ** 2) * kind_boost.get(r.get("kind"), 1.0)
+                for r in subset
+            ]
+            floor_share = 0.05
         else:
             kind_boost = {"boss": 2.0, "elite": 1.5}
             raw = [
@@ -215,7 +225,10 @@ def entry_values(model, vocabulary, rows, *, precision=None):
     workers = min(ENTRY_LOAD_WORKERS, os.cpu_count() or 1, len(chunks))
     model.eval()
     offset = 0
-    want_aux = bool(getattr(model.config, "asymmetric_value", False) and getattr(model.config, "dense_progress_rewards", False))
+    want_aux = bool(
+        getattr(model.config, "asymmetric_value", False)
+        and (getattr(model.config, "dense_progress_rewards", False) or getattr(model.config, "critic_version", 1) >= 2)
+    )
     with ExitStack() as loading, torch.inference_mode():
         if workers > 1 and len(paths) > 32:
             pool = loading.enter_context(process_pool(workers))

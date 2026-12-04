@@ -282,3 +282,145 @@ def test_practice_calibrate_stratifies_by_character_act_kind():
     nec_mean = sum(r["p_win"] for r in rows if r["character"] == "Necrobinder") / 20.0
     assert iro_mean > 0.80
     assert 0.40 < nec_mean < 0.60
+
+
+def test_phase_critic_v2_ignores_rooms_uses_public_query_and_outside_cross_attn():
+    from main.network.config import ModelConfig
+    from main.network.critic import pack_private
+    from main.network.model import PolicyNetwork
+    from main.network.policy import prepare_replay
+    from main.tests.test_encoding import build, duel, map_frame
+
+    f_c = {**duel("enemy:0"), "routing": {"episode_id": "c", "decision_id": 1}}
+    f_m = {**map_frame(), "routing": {"episode_id": "m", "decision_id": 2}}
+    _, vocab = build([f_c, f_m])
+    mcfg = ModelConfig(
+        architecture_version=7,
+        hidden_size=32,
+        num_heads=4,
+        layers=2,
+        ffn_size=64,
+        local_size=16,
+        local_heads=2,
+        local_layers=1,
+        vocabulary_size=vocab.capacity,
+        field_size=vocab.fields.capacity,
+        relation_size=vocab.relations.capacity,
+        backend="reference",
+        asymmetric_value=True,
+        outside_win_probability=True,
+        split_phase_heads=True,
+        critic_version=2,
+    )
+    model = PolicyNetwork(mcfg)
+    model.eval()
+    gen = torch.Generator().manual_seed(7)
+    with torch.no_grad():
+        for module in model.value_head.modules():
+            if isinstance(module, torch.nn.Linear):
+                module.weight.normal_(0.0, 0.1, generator=gen)
+
+    # 1. Combat v2: changing future room tokens must change V_combat by EXACTLY 0.0,
+    #    while changing draw/selected_move tokens DOES change V_combat.
+    state = torch.randn(2, 32, generator=gen)
+    pub = torch.randn(2, 6, 32, generator=gen)
+    pub_valid = torch.ones(2, 6, dtype=torch.bool)
+    in_cbt = torch.tensor([True, True])
+    priv_a = pack_private([
+        {"privileged": [
+            {"kind": "draw", "symbol": "CARD.STRIKE_IRONCLAD", "order": 0, "act": 0},
+            {"kind": "boss", "symbol": "ENCOUNTER.A", "order": 0, "act": 1},
+            {"kind": "normal", "symbol": "ENCOUNTER.B", "order": 0, "act": 2},
+        ]},
+        {"privileged": [
+            {"kind": "draw", "symbol": "CARD.STRIKE_IRONCLAD", "order": 0, "act": 0},
+            {"kind": "boss", "symbol": "ENCOUNTER.C", "order": 0, "act": 1},
+            {"kind": "event", "symbol": "EVENT.D", "order": 1, "act": 2},
+        ]},
+    ])
+    priv_draw_diff = pack_private([
+        {"privileged": [{"kind": "draw", "symbol": "CARD.BASH", "order": 0, "act": 0}]},
+        {"privileged": [{"kind": "draw", "symbol": "CARD.DEFEND_IRONCLAD", "order": 0, "act": 0}]},
+    ])
+    v_rooms = model.value_from_state(state[:1].expand(2, -1), in_cbt, priv_a, public=pub[:1].expand(2, -1, -1), public_valid=pub_valid)
+    torch.testing.assert_close(v_rooms[0], v_rooms[1], atol=1e-6, rtol=0)
+    v_draw = model.value_from_state(state[:1].expand(2, -1), in_cbt, priv_draw_diff, public=pub[:1].expand(2, -1, -1), public_valid=pub_valid)
+    assert not torch.allclose(v_draw[0], v_draw[1], atol=1e-5)
+
+    # 2. private=None on combat STILL cross-attends to public tokens (combat_queries active).
+    pub_mod = pub.clone()
+    pub_mod[:, 1:, :] += 2.0
+    v_np1, aux_np1 = model.value_from_state(state, in_cbt, None, public=pub, public_valid=pub_valid, with_aux=True)
+    v_np2, aux_np2 = model.value_from_state(state, in_cbt, None, public=pub_mod, public_valid=pub_valid, with_aux=True)
+    assert not torch.allclose(v_np1, v_np2, atol=1e-5)
+    assert not torch.allclose(aux_np1, aux_np2, atol=1e-5)
+
+    # 3. Outside v2: cross-attends to public tokens, completely ignores private tokens.
+    in_out = torch.tensor([False, False])
+    vo1 = model.value_from_state(state, in_out, priv_a, public=pub, public_valid=pub_valid, any_combat=False)
+    vo2 = model.value_from_state(state, in_out, priv_draw_diff, public=pub, public_valid=pub_valid, any_combat=False)
+    vo3 = model.value_from_state(state, in_out, None, public=pub_mod, public_valid=pub_valid, any_combat=False)
+    torch.testing.assert_close(vo1, vo2, atol=1e-6, rtol=0)
+    assert not torch.allclose(vo1, vo3, atol=1e-5)
+
+    # 4. outside_backbone_grad_scale=0.0 blocks ALL backbone grads from outside_readout + outside head.
+    model.train()
+    s_m = [{"frame": f_m, "candidate_ref": f_m["legal"]["candidates"][0]["candidate_ref"]}]
+    rep_out = prepare_replay(vocab, [s_m])
+    model.zero_grad(set_to_none=True)
+    _, _, val_out = model.replay(rep_out, with_values=True, critic_backbone_grad_scale=1.0, outside_backbone_grad_scale=0.0)
+    ((val_out - 0.5).square().sum()).backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.value_head.outside_readout.parameters())
+    assert all(p.grad is None or p.grad.abs().sum().item() == 0 for p in model.blocks.parameters())
+
+
+def test_gae_normalize_act_stratified_equalizes_act_scales():
+    from statistics import fmean, pstdev
+    from main.learn.gae import Target, normalize
+
+    # Act 1 has small advantage scale (~0.2), Act 3 has 10x larger scale (~2.0) and negative mean.
+    act1_rows = [Target(0.0, 0.2 * (1 if i % 2 == 0 else -1) + 0.1, 0.0, False, 1, character="Silent") for i in range(24)]
+    act3_rows = [Target(0.0, 2.0 * (1 if i % 2 == 0 else -1) - 0.5, 0.0, False, 3, character="Silent") for i in range(24)]
+    runs = {"r1": act1_rows, "r3": act3_rows}
+    stats = normalize(runs, act_stratified=True, min_act_group=16)
+    a1 = [r.advantage for r in act1_rows]
+    a3 = [r.advantage for r in act3_rows]
+    assert fmean(a1) == pytest.approx(0.0, abs=1e-6)
+    assert fmean(a3) == pytest.approx(0.0, abs=1e-6)
+    assert pstdev(a1) == pytest.approx(1.0, rel=1e-5)
+    assert pstdev(a3) == pytest.approx(1.0, rel=1e-5)
+    assert "run:act1" in stats["phases"]["outside"]["act_stds"]
+    assert "run:act3" in stats["phases"]["outside"]["act_stds"]
+
+
+def test_v9_profiles_and_practice_v2_aux_calibration():
+    import json
+    from pathlib import Path
+    from main.network.config import ModelConfig
+
+    for path, batch, step in (
+        ("configs/rtxpro6000-a9-v9.json", 131072, 32768),
+        ("configs/zhangchi-4xa100-a9-v9.json", 262144, 65536),
+    ):
+        raw = json.loads(Path(path).read_text())
+        mcfg = ModelConfig(**raw["model"])
+        tcfg = TrainConfig(**raw["training"])
+        assert mcfg.critic_version == 2
+        assert tcfg.optimizer == "adamw"
+        assert tcfg.act_stratified_gae is True
+        assert tcfg.ppo_batch_size == batch
+        assert tcfg.ppo_step_size == step
+
+    # aux_p_win calibration path lifts elite share compared to legacy public_value power-3.
+    rows = [
+        dict(run_id=f"b-{i}", fight=i, character="Ironclad", seed=f"sb-{i}", act=2, kind="boss",
+             second_boss=False, encounter="boss", died=(i < 10), public_value=0.0, aux_p_win=float(i) / 30.0, path=f"pb-{i}")
+        for i in range(30)
+    ] + [
+        dict(run_id=f"e-{i}", fight=i, character="Ironclad", seed=f"se-{i}", act=2, kind="elite",
+             second_boss=False, encounter="elite", died=(i < 6), public_value=0.0, aux_p_win=float(i) / 40.0, path=f"pe-{i}")
+        for i in range(40)
+    ]
+    chosen_v2 = choose_starts(rows, 200, "elite-v2-test", dense_mode=False)
+    elite_v2 = sum(r["kind"] == "elite" for r in chosen_v2)
+    assert elite_v2 >= 50

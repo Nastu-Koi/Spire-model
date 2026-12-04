@@ -354,13 +354,18 @@ def _run(output, settings, device, checkpoints, iterations, denoise, *, dist_ctx
         training_identity.pop("outside_value_backbone_grad_scale")
     if learner.config.advantage_clip is None:
         training_identity.pop("advantage_clip")
+    if not learner.config.act_stratified_gae:
+        training_identity.pop("act_stratified_gae")
+    model_identity = asdict(learner.model.config)
+    if learner.model.config.critic_version == 1:
+        model_identity.pop("critic_version")
     experiment_id = saved["experiment_id"] if saved else broadcast_object(uuid.uuid4().hex if dist_ctx.is_main else None, dist_ctx)
     contract = dict(format="two-chain-ppo-v3", experiment_id=experiment_id,
                     game_assembly_sha256=ALPHA_GAME, reward_version=reward_version, value_target_version=target_version,
                     settings=recorded_settings, starting_policy_digest=policy_digest(learner.model),
                     vocabulary_digest=learner.vocabulary.digest,
                     config_digest=_config_digest(dict(profile=profile_data, rates=asdict(rates) if rates else None,
-                                                      training=training_identity, model=asdict(learner.model.config))))
+                                                      training=training_identity, model=model_identity)))
     legacy_contract = dict(contract, settings=legacy_settings)
     if saved is not None and saved not in (contract, legacy_contract):
         raise ValueError("The starting policy or configuration of the PPO experiment changed")
@@ -518,7 +523,8 @@ def _run(output, settings, device, checkpoints, iterations, denoise, *, dist_ctx
             step_size = min(cfg.ppo_step_size, cfg.ppo_batch_size)
             train_size = max(cfg.ppo_batch_size, (sum(counts.values()) // step_size) * step_size)
             gae.price(waves, size=train_size, seed=f"{settings.seed_root}:{number}:ppo",
-                      model=actor, vocabulary=learner.vocabulary, scorer=scorer, dist_ctx=dist_ctx)
+                      model=actor, vocabulary=learner.vocabulary, scorer=scorer, dist_ctx=dist_ctx,
+                      act_stratified=cfg.act_stratified_gae)
             priced = time.monotonic()
             def start_prefetch(epoch, report):
                 nonlocal prefetch, next_runner, training_resumed

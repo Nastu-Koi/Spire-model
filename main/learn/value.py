@@ -267,8 +267,8 @@ class Values:
                         # AdamW also updates parameters with zero gradients.
                         # Outside uses public state only; combat trains combat/aux heads and the privileged tower.
                         for name, parameter in self.net.named_parameters():
-                            if (phase == "combat" and name.startswith("outside.")
-                                    or phase == "outside" and not name.startswith("outside.")):
+                            is_outside = name.startswith(("outside.", "outside_"))
+                            if (phase == "combat" and is_outside) or (phase == "outside" and not is_outside):
                                 parameter.grad = None
                     torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0, error_if_nonfinite=True)
                     self.head.step()
@@ -574,6 +574,7 @@ def warmup_value_checkpoint(
     held_runs=16,
     phase="dense",
     reset_critic=False,
+    critic_version=None,
     min_outside_ev=WARMUP_MIN_OUTSIDE_EV,
     min_combat_ev=WARMUP_MIN_COMBAT_EV,
     allow_low_value_ev=False,
@@ -608,17 +609,20 @@ def warmup_value_checkpoint(
                                 for s in map(str, metadata.get(key, ()))})
     model = learner.model
     dense = phase == "dense"
+    want_critic_version = model.config.critic_version if critic_version is None else int(critic_version)
     want_config = replace(
         model.config,
         asymmetric_value=True,
         dense_progress_rewards=dense,
         outside_win_probability=not dense,
+        critic_version=want_critic_version,
     )
     need_reset = (
         reset_critic
         or not model.config.asymmetric_value
         or model.config.dense_progress_rewards != dense
         or model.config.outside_win_probability != (not dense)
+        or model.config.critic_version != want_critic_version
     )
     model.config = want_config
     train_config = replace(learner.config, ascension=ascension)
@@ -633,6 +637,7 @@ def warmup_value_checkpoint(
                 lambda n: ValueHead(n, legacy=False),
                 outside_win_probability=want_config.outside_win_probability,
                 dense_progress_rewards=want_config.dense_progress_rewards,
+                critic_version=want_config.critic_version,
             ).to(device)
         learner = Learner(model, learner.vocabulary, train_config)
         learner.checkpoint_metadata = metadata

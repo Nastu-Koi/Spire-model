@@ -501,6 +501,11 @@ def _run_learner_loop(
         training_identity.pop("outside_value_backbone_grad_scale")
     if learner.config.advantage_clip is None:
         training_identity.pop("advantage_clip")
+    if not learner.config.act_stratified_gae:
+        training_identity.pop("act_stratified_gae")
+    model_identity = asdict(learner.model.config)
+    if learner.model.config.critic_version == 1:
+        model_identity.pop("critic_version")
     experiment_id = (
         saved["experiment_id"] if saved else broadcast_object(uuid.uuid4().hex if dist_ctx.is_main else None, dist_ctx)
     )
@@ -518,7 +523,7 @@ def _run_learner_loop(
                 profile=profile_data,
                 rates=asdict(rates) if rates else None,
                 training=training_identity,
-                model=asdict(learner.model.config),
+                model=model_identity,
             )
         ),
     )
@@ -666,6 +671,7 @@ def _run_learner_loop(
                 vocabulary=learner.vocabulary,
                 scorer=scorer,
                 dist_ctx=dist_ctx,
+                act_stratified=cfg.act_stratified_gae,
             )
             priced = time.monotonic()
             updates = gae.fit_epochs(

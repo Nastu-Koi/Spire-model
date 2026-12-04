@@ -32,6 +32,7 @@ class ModelConfig:
     outside_win_probability: bool = True
     dense_progress_rewards: bool = False
     multi_layer_readout: bool = True
+    critic_version: int = 1
 
     @property
     def reward_version(self):
@@ -80,6 +81,8 @@ class ModelConfig:
             raise ValueError("Unknown attention backend")
         if type(self.split_phase_heads) is not bool:
             raise ValueError("split_phase_heads must be a bool")
+        if self.critic_version not in (1, 2):
+            raise ValueError("critic_version must be 1 or 2")
 
     @classmethod
     def from_dict(cls, values):
@@ -92,7 +95,7 @@ class ModelConfig:
             )
         legacy_defaults = dict(hidden_size=288, layers=16, ffn_size=768, split_phase_heads=False,
                                asymmetric_value=False, outside_win_probability=False,
-                               multi_layer_readout=False)
+                               multi_layer_readout=False, critic_version=1)
         return cls(**(legacy_defaults | values))
 
     @classmethod
@@ -223,6 +226,7 @@ class TrainConfig:
     critic_backbone_grad_scale: float = 1.0
     outside_value_backbone_grad_scale: float | None = None
     advantage_clip: float | None = None
+    act_stratified_gae: bool = False
     ppo_batch_size: int = 32768
     ppo_step_size: int = 4096
     ppo_epochs: int = 2
@@ -310,6 +314,8 @@ class TrainConfig:
     def __post_init__(self):
         if type(self.async_collection) is not bool:
             raise ValueError("async_collection must be a bool")
+        if type(self.act_stratified_gae) is not bool:
+            raise ValueError("act_stratified_gae must be a bool")
         if self.ppo_epochs not in (1, 2) or self.ppo_batch_size <= 0 or type(self.ppo_step_size) is not int or self.ppo_step_size <= 0:
             raise ValueError("PPO requires positive batch and step sizes and one or two epochs")
         if type(self.ema_decay) not in (int, float) or not math.isfinite(self.ema_decay) or not 0 < self.ema_decay < 1:

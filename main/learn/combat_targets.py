@@ -129,8 +129,11 @@ class FightTargets:
         with precision_context(self.model, precision):
             hidden = self.model.hidden(batch)
             states = hidden[:, 0]
+        need_pub = getattr(self.model.config, "critic_version", 1) >= 2
+        pub = hidden if need_pub else None
+        pub_valid = self.model._public_valid(hidden, batch.lengths) if need_pub else None
         part = self.model.value_from_state(
-            states.float(), batch.in_combat, private=None, public=None, public_valid=None, any_combat=False
+            states.float(), batch.in_combat, private=None, public=pub, public_valid=pub_valid, any_combat=False
         ).tolist()
         low, high = (0., math.inf) if self.reward_version == DENSE_REWARD_VERSION else (-1., 1.)
         if not all(math.isfinite(value) and low <= value <= high for value in part):

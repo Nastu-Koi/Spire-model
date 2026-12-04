@@ -615,7 +615,8 @@ class PolicyNetwork(nn.Module):
         from main.network.critic import PhaseCritic
         self.value_head = (PhaseCritic(d, lambda n: ValueHead(n, legacy=False),
                                       outside_win_probability=config.outside_win_probability,
-                                      dense_progress_rewards=config.dense_progress_rewards)
+                                      dense_progress_rewards=config.dense_progress_rewards,
+                                      critic_version=config.critic_version)
                            if config.asymmetric_value else ValueHead(d))
         self.encoder_calls = 0
         self.decoder_calls = 0
@@ -888,11 +889,11 @@ class PolicyNetwork(nn.Module):
         return block(h, valid, bias)
 
     def value_from_state(self, state, in_combat, private=None, *, public=None, public_valid=None, with_aux=False,
-                         any_combat=None, outside_state=None):
+                         any_combat=None, outside_state=None, outside_public=None):
         if self.config.asymmetric_value:
             return self.value_head(
                 state, in_combat, private, public=public, public_valid=public_valid, with_aux=with_aux,
-                any_combat=any_combat, outside_state=outside_state,
+                any_combat=any_combat, outside_state=outside_state, outside_public=outside_public,
             )
         return self.value_head(state)
 
@@ -1032,7 +1033,8 @@ class PolicyNetwork(nn.Module):
         logits = self._score(self._query(state, in_combat, phase_mode), keys, prepared.masks)
         if with_values:
             first = prepared.first
-            public = hidden.index_select(0, first)
+            raw_public = hidden.index_select(0, first)
+            public = raw_public
             raw_val_state = state[first]
             val_state = raw_val_state
             if critic_backbone_grad_scale == 0.0:
@@ -1043,20 +1045,24 @@ class PolicyNetwork(nn.Module):
                 val_state = val_state * scale + val_state.detach() * (1.0 - scale)
                 public = public * scale + public.detach() * (1.0 - scale)
             outside_val_state = None
+            outside_val_public = None
             if outside_backbone_grad_scale is not None:
                 if outside_backbone_grad_scale == 0.0:
                     outside_val_state = raw_val_state.detach()
+                    outside_val_public = raw_public.detach()
                 elif outside_backbone_grad_scale < 1.0:
                     oscale = float(outside_backbone_grad_scale)
                     outside_val_state = raw_val_state * oscale + raw_val_state.detach() * (1.0 - oscale)
+                    outside_val_public = raw_public * oscale + raw_public.detach() * (1.0 - oscale)
                 else:
                     outside_val_state = raw_val_state
+                    outside_val_public = raw_public
             public_valid = self._public_valid(public, batch.lengths.index_select(0, first))
             val_out = self.value_from_state(
                 val_state, in_combat[first], prepared.privileged,
                 public=public, public_valid=public_valid, with_aux=with_aux,
                 any_combat={"combat": True, "outside": False}.get(phase_mode),
-                outside_state=outside_val_state,
+                outside_state=outside_val_state, outside_public=outside_val_public,
             )
             if with_aux and self.config.asymmetric_value:
                 values, aux = val_out
@@ -1192,7 +1198,11 @@ class PolicyNetwork(nn.Module):
             if value_any_combat is None:
                 value_any_combat = {"combat": True, "outside": False}.get(phase_mode)
             public = public_valid = None
-            if value_any_combat is not False and value_private is not None:
+            need_public = (
+                getattr(self.value_head, "needs_outside_public", False)
+                or (value_any_combat is not False and (value_private is not None or getattr(self.config, "critic_version", 1) >= 2))
+            )
+            if need_public:
                 public = hidden.index_select(0, value_rows)
                 public_valid = self._public_valid(public, batch.lengths.index_select(0, value_rows))
             chosen += (self.value_from_state(

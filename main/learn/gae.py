@@ -67,8 +67,9 @@ def trajectory(macros, *, bootstrap=0.0, lam=.95, practice=False, fight_targets=
     return rows
 
 
-def normalize(runs):
-    """Balance combat tails by act, then center per (character, phase, practice) and scale by within-group std."""
+def normalize(runs, *, act_stratified=False, min_act_group=16):
+    """Balance combat tails by act, then center per (character, phase, practice[, act])
+    and scale by within-group std (per (phase, practice, act) when `act_stratified=True`)."""
     tails = defaultdict(list)
     phases = defaultdict(list)
     for rows in runs.values():
@@ -87,6 +88,47 @@ def normalize(runs):
         for row in rows:
             by_group[(row.character, row.practice)].append(row)
         group_means = {key: fmean(r.advantage for r in group) for key, group in by_group.items()}
+        if act_stratified:
+            by_act_char = defaultdict(list)
+            for row in rows:
+                by_act_char[(row.character, row.practice, row.act)].append(row)
+            act_char_means = {
+                key: fmean(r.advantage for r in group)
+                for key, group in by_act_char.items()
+                if len(group) >= min_act_group
+            }
+            centered = [
+                r.advantage - act_char_means.get((r.character, r.practice, r.act), group_means[(r.character, r.practice)])
+                for r in rows
+            ]
+            by_act_prac = defaultdict(list)
+            for r, val in zip(rows, centered):
+                by_act_prac[(r.practice, r.act)].append(val)
+            global_sd = pstdev(centered)
+            act_sds = {
+                key: pstdev(vals)
+                for key, vals in by_act_prac.items()
+                if len(vals) >= min_act_group
+            }
+            mean = fmean(r.advantage for r in rows)
+            phase_name = "combat" if combat else "outside"
+            phase_stats = dict(
+                count=len(rows),
+                mean=mean,
+                std=global_sd,
+                act_stds={f"{'practice' if p else 'run'}:act{a}": round(sd, 5) for (p, a), sd in sorted(act_sds.items())},
+            )
+            named = {
+                char: group_means[(char, False)]
+                for char in sorted(c for c, prac in group_means if c is not None and not prac)
+            }
+            if named:
+                phase_stats["character_means"] = named
+            stats[phase_name] = phase_stats
+            for r, value in zip(rows, centered):
+                sd = act_sds.get((r.practice, r.act), global_sd)
+                r.advantage = value / sd if sd > 1e-8 else 0.
+            continue
         centered = [r.advantage - group_means[(r.character, r.practice)] for r in rows]
         mean = fmean(r.advantage for r in rows)
         sd = pstdev(centered)
@@ -114,7 +156,8 @@ def select_batch(runs, size, seed):
     return set(random.Random(seed).sample(keys, size))
 
 
-def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None, scorer=None, dist_ctx=None):
+def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None, scorer=None, dist_ctx=None,
+          act_stratified=False):
     from main.learn.combat_targets import FightTargets
     with ExitStack() as stack:
         stack.callback(model.train, model.training)
@@ -123,7 +166,8 @@ def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None, s
             from main.env.engine import AlphaEngine
             factory = None if engine_root is None else lambda: AlphaEngine(root=engine_root, privileged=True)
             scorer = FightTargets(model, vocabulary, stack, engine_factory=factory)
-        return _price(waves, size, seed, scorer, reward_version=model.config.reward_version, dist_ctx=dist_ctx)
+        return _price(waves, size, seed, scorer, reward_version=model.config.reward_version, dist_ctx=dist_ctx,
+                      act_stratified=act_stratified)
 
 
 # Processes that decode the waves' shards for their scalars: a round has about 20 shards,
@@ -222,7 +266,7 @@ def _distributed_scores(ctx, scorer, fight_items, bootstraps):
         return fight_values, boot_values
 
 
-def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist_ctx=None):
+def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist_ctx=None, act_stratified=False):
     """Targets remain on their native reward scale across all waves in an update."""
     import os
     from main.data.shards import RunShards
@@ -322,7 +366,7 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist
         runs[key] = trajectory(macros, bootstrap=bootstrap, fight_targets=labels, practice=practice_mode, character=character)
     chosen = select_batch(runs, size, seed)
     stats = normalize({key: [row for i, row in enumerate(rows) if (key, i) in chosen]
-                       for key, rows in runs.items()})
+                       for key, rows in runs.items()}, act_stratified=act_stratified)
     result = {}
     for name, ids in by_wave.items():
         samples = {key: [(i, row.value, row.advantage) for i, row in enumerate(runs[key]) if (key, i) in chosen] for key in ids}
