@@ -66,14 +66,21 @@ def _calibrate_group(rows):
 
 
 def calibrate(rows):
-    """Monotone empirical win rate by public entry value, stratified by (act, kind) with kind fallback."""
+    """Monotone empirical win rate by public entry value, stratified by (character, act, kind)
+    with (act, kind) and kind fallbacks when a stratum has fewer than 12 fights."""
     if not rows:
         return
-    by_act_kind = defaultdict(list)
+    by_char_act_kind = defaultdict(list)
     for row in rows:
-        by_act_kind[(row.get("act"), row.get("kind"))].append(row)
+        by_char_act_kind[(row.get("character"), row.get("act"), row.get("kind"))].append(row)
+    small_by_act_kind = defaultdict(list)
+    for (_, act, kind), group in by_char_act_kind.items():
+        if len(group) >= 12:
+            _calibrate_group(group)
+        else:
+            small_by_act_kind[(act, kind)].extend(group)
     small_by_kind = defaultdict(list)
-    for (_, kind), group in by_act_kind.items():
+    for (_, kind), group in small_by_act_kind.items():
         if len(group) >= 12:
             _calibrate_group(group)
         else:

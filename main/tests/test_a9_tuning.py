@@ -263,3 +263,22 @@ def test_practice_choose_starts_balances_characters_when_pool_is_skewed():
     nec_hits = sum(r["character"] == "Necrobinder" for r in chosen)
     reg_hits = sum(r["character"] == "Regent" for r in chosen)
     assert nec_hits == 50 and reg_hits == 50
+
+
+def test_practice_calibrate_stratifies_by_character_act_kind():
+    from main.learn.practice import calibrate
+
+    # Same public_value distribution, but Ironclad wins 90% and Necrobinder wins 50%:
+    # character-stratified calibration must keep their calibrated p_win distinct.
+    rows = [
+        dict(character="Ironclad", act=2, kind="boss", public_value=float(i) / 20.0, died=(i < 2))
+        for i in range(20)
+    ] + [
+        dict(character="Necrobinder", act=2, kind="boss", public_value=float(i) / 20.0, died=(i < 10))
+        for i in range(20)
+    ]
+    calibrate(rows)
+    iro_mean = sum(r["p_win"] for r in rows if r["character"] == "Ironclad") / 20.0
+    nec_mean = sum(r["p_win"] for r in rows if r["character"] == "Necrobinder") / 20.0
+    assert iro_mean > 0.80
+    assert 0.40 < nec_mean < 0.60
