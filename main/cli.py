@@ -169,8 +169,6 @@ def parser():
     x.add_argument("--phase", choices=("dense", "terminal"), default="dense",
                    help="Phase 1 dense progress rewards or Phase 2 signed terminal ±1")
     x.add_argument("--reset-critic", action="store_true", help="Reinitialize value_head weights before warmup")
-    x.add_argument("--critic-version", type=int, choices=(1, 2),
-                   help="Override PhaseCritic version (1=legacy, 2=combat-only priv + public query + outside cross-attn)")
     x.add_argument("--min-outside-ev", type=float, default=0.30)
     x.add_argument("--min-combat-ev", type=float, default=0.25)
     x.add_argument("--allow-low-value-ev", action="store_true")

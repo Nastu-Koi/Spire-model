@@ -80,10 +80,7 @@ class SessionPolicy:
                 state = self.encoded.hidden[:1]
                 private = pack_private([frame])
                 phase = torch.tensor([self.encoded.observation.in_combat], device=state.device)
-                choice.sampled_value = self.model.value_from_state(
-                    state, phase, private.to(state.device) if private is not None else None,
-                    public=self.encoded.hidden.unsqueeze(0),
-                ).item()
+                choice.sampled_value = self.model.value_from_state(state, phase, private.to(state.device) if private is not None else None).item()
         return choice
 
 

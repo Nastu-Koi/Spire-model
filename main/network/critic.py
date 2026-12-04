@@ -108,46 +108,10 @@ class _CriticCrossBlock(nn.Module):
         return priv
 
 
-class _OutsidePublicReadout(nn.Module):
-    """4-query public cross-attention readout for V_outside (zero privileged inputs)."""
-
-    def __init__(self, width, heads, num_queries=4):
-        super().__init__()
-        self.heads = heads
-        self.head_dim = width // heads
-        self.queries = nn.Parameter(torch.randn(1, num_queries, width) * 0.02)
-        self.block = _CriticCrossBlock(width, heads)
-        self.q_norm = nn.RMSNorm(width)
-        self.k_norm = nn.RMSNorm(width)
-        self.q_proj = nn.Linear(width, width, bias=False)
-        self.k_proj = nn.Linear(width, width, bias=False)
-        self.v_proj = nn.Linear(width, width, bias=False)
-        self.projection = nn.Linear(width, width, bias=False)
-        nn.init.zeros_(self.projection.weight)
-
-    def forward(self, state, public=None, public_valid=None):
-        state = state.float()
-        if public is None:
-            return state
-        bsz = state.shape[0]
-        q_seq = self.queries.expand(bsz, -1, -1) + state.unsqueeze(1)
-        q_valid = torch.ones((bsz, q_seq.shape[1]), dtype=torch.bool, device=state.device)
-        q_seq = self.block(q_seq, q_valid, public.float(), public_valid)
-        kv = self.k_norm(q_seq.float())
-        q = self.q_proj(self.q_norm(state)).view(bsz, self.heads, 1, self.head_dim)
-        k = self.k_proj(kv).view(bsz, q_seq.shape[1], self.heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(kv).view(bsz, q_seq.shape[1], self.heads, self.head_dim).transpose(1, 2)
-        attn = _attention(q, k, v, q_valid).transpose(1, 2).reshape(bsz, -1)
-        return state + self.projection(attn)
-
-
 class PhaseCritic(nn.Module):
-    def __init__(self, width, head, *, outside_win_probability, dense_progress_rewards=False,
-                 critic_version=1, private_dropout=0.15):
+    def __init__(self, width, head, *, outside_win_probability, dense_progress_rewards=False):
         super().__init__()
         embed_dim = 128
-        self.critic_version = int(critic_version)
-        self.private_dropout = float(private_dropout)
         self.heads = max(1, min(6, width // 64))
         while width % self.heads:
             self.heads -= 1
@@ -157,16 +121,7 @@ class PhaseCritic(nn.Module):
         # Continuous order & act positional features: [1/sqrt(order), 1/order, 1/act, log1p(order)/4].
         self.pos_proj = nn.Linear(4, embed_dim, bias=False)
         self.priv_in = nn.Linear(embed_dim, width, bias=False)
-        if self.critic_version >= 2:
-            # 2 learned public query tokens ensure self.tower always cross-attends to `public`
-            # even when `private=None` (e.g., practice start scoring).
-            self.combat_queries = nn.Parameter(torch.randn(1, 2, width) * 0.02)
-            self.outside_readout = _OutsidePublicReadout(width, self.heads, num_queries=4)
-        else:
-            self.combat_queries = None
-            self.outside_readout = None
-        # 2-layer privileged critic tower: lets draw pile & enemy moves (plus public queries in v2)
-        # interact with full public sequence.
+        # 2-layer privileged critic tower: lets draw pile & upcoming rooms interact with full public sequence.
         self.tower = nn.ModuleList([_CriticCrossBlock(width, self.heads) for _ in range(2)])
         self.q_norm = nn.RMSNorm(width)
         self.k_norm = nn.RMSNorm(width)
@@ -192,10 +147,6 @@ class PhaseCritic(nn.Module):
         self._compile_enabled = False
         self.clear_compiled()
 
-    @property
-    def needs_outside_public(self):
-        return self.outside_readout is not None
-
     def clear_compiled(self):
         self._compiled_fused = None
         self._compiled_infer_fused = None
@@ -206,38 +157,6 @@ class PhaseCritic(nn.Module):
 
     def _fused(self, state, private=None, public=None, public_valid=None):
         state = state.float()
-        bsz = state.shape[0]
-        if self.critic_version >= 2:
-            queries = self.combat_queries.expand(bsz, -1, -1) + state.unsqueeze(1)
-            q_valid = torch.ones((bsz, queries.shape[1]), dtype=torch.bool, device=state.device)
-            if private is not None and private.shape[1] > 0:
-                sym, kind, order, act = private.unbind(-1)
-                # Keep only combat-relevant private tokens: draw(1), selected_move(2), stun_followup/next_roll(7).
-                # Drops future act room queues (normal=3, elite=4, event/ancient=5, boss=6).
-                valid = (sym != 0) & ((kind == 1) | (kind == 2) | (kind == 7))
-                if self.training and torch.is_grad_enabled() and self.private_dropout > 0.0:
-                    keep_row = torch.rand((bsz, 1), device=state.device) >= self.private_dropout
-                    valid = valid & keep_row
-                ord_f = order.clamp_min(1).float()
-                act_f = act.clamp_min(1).float()
-                pos = torch.stack((torch.rsqrt(ord_f), 1.0 / ord_f, 1.0 / act_f, torch.log1p(ord_f) * 0.25), dim=-1)
-                priv = self.priv_in(self.symbol(sym) + self.kind(kind) + self.pos_proj(pos)).float() * valid.unsqueeze(-1)
-                seq = torch.cat((queries, priv), dim=1)
-                seq_valid = torch.cat((q_valid, valid), dim=1)
-            else:
-                seq = queries
-                seq_valid = q_valid
-            pub_seq = state.unsqueeze(1) if public is None else public.float()
-            pub_valid = None if public is None else public_valid
-            for block in self.tower:
-                seq = block(seq, seq_valid, pub_seq, pub_valid)
-            kv = self.k_norm(seq.float())
-            q = self.q_proj(self.q_norm(state)).view(bsz, self.heads, 1, self.head_dim)
-            k = self.k_proj(kv).view(bsz, seq.shape[1], self.heads, self.head_dim).transpose(1, 2)
-            v = self.v_proj(kv).view(bsz, seq.shape[1], self.heads, self.head_dim).transpose(1, 2)
-            attn = _attention(q, k, v, seq_valid).transpose(1, 2).reshape(bsz, -1)
-            return state + self.projection(attn)
-
         if private is None or private.shape[1] == 0:
             return state
         sym, kind, order, act = private.unbind(-1)
@@ -251,7 +170,7 @@ class PhaseCritic(nn.Module):
         for block in self.tower:
             priv = block(priv, valid, pub_seq, pub_valid)
         kv = self.k_norm(priv.float())
-        seq = sym.shape[1]
+        bsz, seq = sym.shape
         q = self.q_proj(self.q_norm(state)).view(bsz, self.heads, 1, self.head_dim)
         k = self.k_proj(kv).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(kv).view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
@@ -260,9 +179,8 @@ class PhaseCritic(nn.Module):
 
     def _read_private(self, state, private, public, public_valid):
         fused = self._fused
-        has_work = self.critic_version >= 2 or (private is not None and private.shape[1])
-        if (self._compile_enabled and has_work and private is not None and private.shape[1]
-                and state.is_cuda and torch.is_autocast_enabled("cuda")):
+        if (self._compile_enabled and private is not None and private.shape[1] and state.is_cuda
+                and torch.is_autocast_enabled("cuda")):
             if self.training and torch.is_grad_enabled():
                 if self._compiled_fused is None:
                     self._compiled_fused = torch.compile(fused, dynamic=True, fullgraph=True)
@@ -274,7 +192,7 @@ class PhaseCritic(nn.Module):
         return fused(state, private, public, public_valid)
 
     def forward(self, state, in_combat=None, private=None, *, public=None, public_valid=None, with_aux=False,
-                any_combat=None, outside_state=None, outside_public=None):
+                any_combat=None, outside_state=None):
         """`any_combat`: whether any row is in combat, where the caller knows it on the host;
         None asks the device, which makes the host wait for the pass so far."""
         if in_combat is None:
@@ -282,9 +200,6 @@ class PhaseCritic(nn.Module):
         with torch.autocast(device_type=state.device.type, enabled=False):
             state = state.float()
             out_state = state if outside_state is None else outside_state.float()
-            if self.outside_readout is not None:
-                out_pub = public if outside_public is None else outside_public
-                out_state = self.outside_readout(out_state, out_pub, public_valid)
             outside = self.outside(out_state)
             if self.outside_win_probability:
                 outside = 2 * torch.sigmoid(outside) - 1

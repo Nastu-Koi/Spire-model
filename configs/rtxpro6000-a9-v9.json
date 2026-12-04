@@ -15,8 +15,7 @@
     "checkpoint_layers": false,
     "complex_summaries": 4,
     "complex_threshold": 32,
-    "split_phase_heads": true,
-    "critic_version": 2
+    "split_phase_heads": true
   },
   "training": {
     "ascension": 9,
@@ -50,6 +49,7 @@
     "outside_value_backbone_grad_scale": 0.0,
     "advantage_clip": 3.0,
     "act_stratified_gae": true,
+    "practice_use_aux": true,
     "precision": "bf16",
     "token_buckets": [
       64,

@@ -399,7 +399,6 @@ def run_warmup_value(args, runtime):
             held_runs=args.held_runs,
             phase=args.phase,
             reset_critic=args.reset_critic,
-            critic_version=args.critic_version,
             min_outside_ev=args.min_outside_ev,
             min_combat_ev=args.min_combat_ev,
             allow_low_value_ev=args.allow_low_value_ev,

@@ -22,7 +22,7 @@
 
 使用 CUDA BF16 采样时，注意力将 query 和 key 一起转换为连续的 FP32 行，各自使用已学习的 RMSNorm 权重归一化，再转换为注意力精度。value 保留投影后的布局。结构 7 的采集批次先在 FP32 中累加同一实体对的全部关系偏置，再按层分块转换为 SDPA 所需精度。偏置行的存储跨度对齐到 8 个元素，注意力可见的键数仍取当前批次的实际宽度。
 
-特权 Critic 在 BF16 autocast 下使用 SDPA 计算两层私有到公开的交叉注意力及最后的公开到私有读取。布尔掩码按有效键广播，全空的行读取零向量。私有投影与前馈层使用 autocast 精度，归一化和残差累加使用 FP32。FP32 评估保留原点积、缩放、掩码和 softmax 的运算顺序。训练和无梯度推理分别惰性编译 CUDA 混合精度特权读取函数，局外头默认直接读取公开状态。当 `ModelConfig.critic_version=2` 时，`PhaseCritic` 在战斗路径仅保留战斗相关特权（`draw / selected_move / stun_followup`+`next_roll`，屏蔽未来房间队列）、前置 2 个可学习公开查询 token `combat_queries` 并开启训练期 `15%` 特权 dropout（使 `private=None` 的公开入场帧同样完整走 2 层公开交叉注意力塔），同时为局外头新增 4 查询纯公开交叉注意力读出 `outside_readout`（不接触特权输入，且遵循 `outside_value_backbone_grad_scale` 梯度隔离）。战斗、局外、辅助头和最终价值映射均使用 FP32。
+特权 Critic 在 BF16 autocast 下使用 SDPA 计算两层私有到公开的交叉注意力及最后的公开到私有读取。布尔掩码按有效键广播，全空的行读取零向量。私有投影与前馈层使用 autocast 精度，归一化和残差累加使用 FP32。FP32 评估保留原点积、缩放、掩码和 softmax 的运算顺序。训练和无梯度推理分别惰性编译 CUDA 混合精度特权读取函数，局外头直接读取公开状态。战斗、局外、辅助头和最终价值映射均使用 FP32。
 
 ## 优化器
 

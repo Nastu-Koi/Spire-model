@@ -304,7 +304,8 @@ def run_actor(output, settings, device, iterations, *, ipc_dir, max_lag: int = 1
                 choices = None
                 if dist_ctx.is_main:
                     choices = practice.planned_starts(
-                        output, number, actor, vocabulary, settings.fight_groups, f"{settings.seed_root}:{number}"
+                        output, number, actor, vocabulary, settings.fight_groups, f"{settings.seed_root}:{number}",
+                        **({"use_aux": True} if cfg.practice_use_aux else {}),
                     )
                 choices = broadcast_object(choices, dist_ctx)
                 planning_seconds = time.monotonic() - planning_started
@@ -503,9 +504,8 @@ def _run_learner_loop(
         training_identity.pop("advantage_clip")
     if not learner.config.act_stratified_gae:
         training_identity.pop("act_stratified_gae")
-    model_identity = asdict(learner.model.config)
-    if learner.model.config.critic_version == 1:
-        model_identity.pop("critic_version")
+    if not learner.config.practice_use_aux:
+        training_identity.pop("practice_use_aux")
     experiment_id = (
         saved["experiment_id"] if saved else broadcast_object(uuid.uuid4().hex if dist_ctx.is_main else None, dist_ctx)
     )
@@ -523,7 +523,7 @@ def _run_learner_loop(
                 profile=profile_data,
                 rates=asdict(rates) if rates else None,
                 training=training_identity,
-                model=model_identity,
+                model=asdict(learner.model.config),
             )
         ),
     )

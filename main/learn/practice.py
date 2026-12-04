@@ -19,7 +19,7 @@ def recent_entries(output, round_number):
     return starts, results
 
 
-def planned_starts(output, number, model, vocabulary, count, seed):
+def planned_starts(output, number, model, vocabulary, count, seed, *, use_aux=False):
     import json
     from main.play.rollout import write_run
 
@@ -30,7 +30,7 @@ def planned_starts(output, number, model, vocabulary, count, seed):
             raise ValueError("Practice plan disagrees with the resumed round")
         return saved["starts"]
     rows, previous = recent_entries(output, number)
-    values = entry_values(model, vocabulary, rows)
+    values = entry_values(model, vocabulary, rows, **({"use_aux": True} if use_aux else {}))
     dense_mode = bool(getattr(getattr(model, "config", None), "dense_progress_rewards", False))
     chosen = choose_starts(values, count, seed, previous=previous, dense_mode=dense_mode)
     keys = ("path", "seed", "character", "run_id", "fight", "act", "kind", "encounter", "second_boss",
@@ -123,7 +123,7 @@ def choose_starts(rows, count, seed, *, second_share=.1, previous=(), dense_mode
             raw = [(r["aux_p_win"] * (1.0 - r["aux_p_win"])) ** 2 for r in subset]
             floor_share = 0.2
         elif use_aux_calib:
-            # Critic v2 produces in-distribution aux_p_win (AUC > 0.91 on Boss/Elite).
+            # Tower-anchored PhaseCritic produces in-distribution aux_p_win (AUC > 0.91 on Boss/Elite).
             # Power 2 + elite boost keeps elite share aligned with its ~23% run-death share.
             kind_boost = {"boss": 2.0, "elite": 2.5}
             raw = [
@@ -206,7 +206,7 @@ def _load_entry_chunk(args):
     return collate(observations, vocabulary)
 
 
-def entry_values(model, vocabulary, rows, *, precision=None):
+def entry_values(model, vocabulary, rows, *, precision=None, use_aux=False):
     from contextlib import ExitStack
     import os
     import torch
@@ -225,10 +225,9 @@ def entry_values(model, vocabulary, rows, *, precision=None):
     workers = min(ENTRY_LOAD_WORKERS, os.cpu_count() or 1, len(chunks))
     model.eval()
     offset = 0
-    want_aux = bool(
-        getattr(model.config, "asymmetric_value", False)
-        and (getattr(model.config, "dense_progress_rewards", False) or getattr(model.config, "critic_version", 1) >= 2)
-    )
+    dense_mode = bool(getattr(model.config, "dense_progress_rewards", False))
+    want_aux = bool(getattr(model.config, "asymmetric_value", False) and (dense_mode or use_aux))
+    use_tower_anchor = bool(use_aux and not dense_mode and getattr(model.config, "asymmetric_value", False))
     with ExitStack() as loading, torch.inference_mode():
         if workers > 1 and len(paths) > 32:
             pool = loading.enter_context(process_pool(workers))
@@ -245,8 +244,16 @@ def entry_values(model, vocabulary, rows, *, precision=None):
                 states = hidden[:, 0]
             public_valid = model._public_valid(hidden, batch.lengths) if hasattr(model, "_public_valid") else None
             if want_aux:
+                # In Phase 2, PhaseCritic._fused returns `state` raw when `private=None`, bypassing its
+                # 2-layer cross-attention over `public`. A single constant anchor engages `self.tower`
+                # over `public` without leaking any hidden information (Boss/Elite aux_p_win AUC > 0.91).
+                anchor = (
+                    torch.tensor([[[258, 1, 1, 1]]] * count, dtype=torch.long, device=model.device)
+                    if use_tower_anchor
+                    else None
+                )
                 scores_t, aux_t = model.value_from_state(
-                    states.float(), batch.in_combat, public=hidden.float(), public_valid=public_valid, with_aux=True
+                    states.float(), batch.in_combat, anchor, public=hidden.float(), public_valid=public_valid, with_aux=True
                 )
                 scores = scores_t.tolist()
                 aux_probs = torch.sigmoid(aux_t[:, 0].float()).tolist()
