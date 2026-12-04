@@ -148,13 +148,13 @@ def test_rtxpro6000_a9_v7_packing_and_async_collection():
 def test_rtxpro6000_a9_v8_profile_and_new_knobs():
     cfg = TrainConfig.from_profile("configs/rtxpro6000-a9-v8.json")
     assert cfg.optimizer == "adamw"
-    assert cfg.ppo_step_size == 32768
+    assert cfg.ppo_step_size == 16384
     assert cfg.outside_pg_scale == pytest.approx(2.5)
     assert cfg.other_temperature == pytest.approx(1.0)
     assert cfg.critic_backbone_grad_scale == pytest.approx(1.0)
     assert cfg.outside_value_backbone_grad_scale == pytest.approx(0.0)
     assert cfg.advantage_clip == pytest.approx(3.0)
-    assert cfg.ema_decay == pytest.approx(0.99)
+    assert cfg.ema_decay == pytest.approx(0.995)
     with pytest.raises(ValueError):
         TrainConfig(outside_value_backbone_grad_scale=-0.1)
     with pytest.raises(ValueError):
