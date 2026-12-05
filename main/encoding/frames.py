@@ -398,23 +398,73 @@ BINDING_ROLES = {
 }
 
 
-def _program(value):
-    if isinstance(value, list):
-        return [_program(x) for x in value]
-    if not isinstance(value, dict):
+_PROGRAM_ALLOWED = frozenset(PROGRAM_FIELDS | BINDING_ROLES)
+_UNKNOWN_PROGRAM_KEYS = frozenset(("kind", "known", "applicable", "unit"))
+_ENTITY_ALLOWED = frozenset(
+    ENTITY_FIELDS | CONTAINERS | REFERENCE_FIELDS | {"semantic_program", "program", "cards"}
+)
+_ACTION_ALLOWED = frozenset(ACTION_FIELDS)
+_PROGRAM_KEYS = frozenset(("semantic_program", "program"))
+_MASK_CONTAINER_KEYS = frozenset(("known_masks", "applicable_masks"))
+_CONTAINER_ALLOWED = frozenset(ENTITY_FIELDS | BINDING_ROLES)
+_PUBLIC_VALUE_ALLOWED = frozenset(ENTITY_FIELDS | {"value", "unit"})
+_HIDDEN_PILES = frozenset(("draw_pile", "discard_pile", "exhaust_pile"))
+_PUBLIC_SHAPE = frozenset((
+    "ref", "entity_type", "zone", "x", "y", "row", "col", "position",
+    "count", "capacity", "known", "applicable", "revealed",
+))
+_PREV_INTENT_SHAPE = _PUBLIC_SHAPE | frozenset((
+    "owner_ref", "intent_origin_slot", "stun_sources", "replaced_intent",
+    "intent_history", "history_from_start",
+))
+_REL_KEYS = frozenset(("source", "target", "role"))
+_RULES_VARIABLES = None
+_ALPHA_GAMES = None
+_V113_GAME = None
+
+
+def _get_rules_variables():
+    global _RULES_VARIABLES
+    if _RULES_VARIABLES is None:
+        from main.encoding import rules
+        _RULES_VARIABLES = rules.variables
+    return _RULES_VARIABLES
+
+
+def _get_game_sets():
+    global _ALPHA_GAMES, _V113_GAME
+    if _ALPHA_GAMES is None:
+        from main.encoding.behavior import ALPHA_GAMES, V113_GAME
+        _ALPHA_GAMES = ALPHA_GAMES
+        _V113_GAME = V113_GAME
+    return _ALPHA_GAMES, _V113_GAME
+
+
+def _copy_json(value):
+    t = type(value)
+    if t is str or t is int or t is float or t is bool or value is None:
         return value
-    result = {
-        k: _program(v)
-        for k, v in value.items()
-        if k in PROGRAM_FIELDS or k in BINDING_ROLES
-    }
-    if result.get("known") is False:
+    if t is dict:
+        return {k: _copy_json(v) for k, v in value.items()}
+    if t is list:
+        return [_copy_json(x) for x in value]
+    return deepcopy(value)
+
+
+def _program(value):
+    t = type(value)
+    if t is dict or isinstance(value, dict):
         result = {
-            k: v
-            for k, v in result.items()
-            if k in {"kind", "known", "applicable", "unit"}
+            k: _program(v)
+            for k, v in value.items()
+            if k in _PROGRAM_ALLOWED
         }
-    return result
+        if result.get("known") is False:
+            return {k: v for k, v in result.items() if k in _UNKNOWN_PROGRAM_KEYS}
+        return result
+    if t is list or isinstance(value, list):
+        return [_program(x) for x in value]
+    return value
 
 
 def mask_hidden_health(entity):
@@ -427,33 +477,25 @@ def mask_hidden_health(entity):
 
 
 def clean_entity(value, *, action=False, alpha=False):
-    from main.encoding import rules
-
-    allowed = (
-        ACTION_FIELDS
-        if action
-        else ENTITY_FIELDS
-        | CONTAINERS
-        | REFERENCE_FIELDS
-        | {"semantic_program", "program", "cards"}
-    )
+    allowed = _ACTION_ALLOWED if action else _ENTITY_ALLOWED
     result = {}
     for key, item in value.items():
         if key not in allowed:
             continue
-        if key in {"semantic_program", "program"}:
+        if key in _PROGRAM_KEYS:
             result[key] = _program(item)
         elif key == "cards":
             result[key] = [clean_entity(x, alpha=alpha) for x in item]
         elif key == "stats":
             # A value the content's own description displays is public with it.
-            displayed = rules.variables(value.get("content_id"), alpha)
-            if alpha and value.get("content_id") == "RELIC.BEATING_REMNANT":
+            cid = value.get("content_id")
+            displayed = _get_rules_variables()(cid, alpha)
+            if alpha and cid == "RELIC.BEATING_REMNANT":
                 displayed = displayed | {"MaxHpLoss"}
             stats = {
                 k: _public_value(v)
                 for k, v in item.items()
-                if k.lower().replace("_", "") in STAT_FIELDS or k in displayed
+                if k in displayed or k.lower().replace("_", "") in STAT_FIELDS
             }
             if stats:
                 result[key] = stats
@@ -462,67 +504,69 @@ def clean_entity(value, *, action=False, alpha=False):
             if "content_id" not in item:
                 preview.pop("content_id")
             result[key] = preview
-        elif key in CONTAINERS and isinstance(item, dict):
-            result[key] = {
-                k: _public_value(v)
-                for k, v in item.items()
-                if k in ENTITY_FIELDS or k.lower() in STAT_FIELDS or k in BINDING_ROLES
-                or (key in {"known_masks", "applicable_masks"} and k == "stats")
-            }
-        elif key in CONTAINERS and isinstance(item, list):
-            result[key] = [clean_entity(x) if isinstance(x, dict) else x for x in item]
+        elif key in CONTAINERS:
+            t = type(item)
+            if t is dict or isinstance(item, dict):
+                is_mask = key in _MASK_CONTAINER_KEYS
+                result[key] = {
+                    k: _public_value(v)
+                    for k, v in item.items()
+                    if k in _CONTAINER_ALLOWED or k.lower() in STAT_FIELDS or (is_mask and k == "stats")
+                }
+            elif t is list or isinstance(item, list):
+                result[key] = [clean_entity(x) if isinstance(x, dict) else x for x in item]
+            else:
+                result[key] = _public_value(item)
         else:
-            result[key] = _public_value(item)
-    if result.get("entity_type") in ("enemy", "summon"):
+            t = type(item)
+            if t is str or t is int or t is float or t is bool or item is None:
+                result[key] = item
+            else:
+                result[key] = _public_value(item)
+    etype = result.get("entity_type")
+    if etype == "enemy" or etype == "summon":
         mask_hidden_health(result)
-    if result.get("zone") in {"draw_pile", "discard_pile", "exhaust_pile"}:
+    if result.get("zone") in _HIDDEN_PILES:
         # Publicly revealed order has a separate relation, never a raw array index.
-        for key in ("position", "slot", "row", "col"):
-            result.pop(key, None)
+        result.pop("position", None)
+        result.pop("slot", None)
+        result.pop("row", None)
+        result.pop("col", None)
     if result.get("revealed") is False or result.get("known") is False:
-        public_shape = {
-            "ref",
-            "entity_type",
-            "zone",
-            "x",
-            "y",
-            "row",
-            "col",
-            "position",
-            "count",
-            "capacity",
-            "known",
-            "applicable",
-            "revealed",
-        }
-        if result.get("entity_type") == "previous_intent":
-            public_shape.update(("owner_ref", "intent_origin_slot", "stun_sources", "replaced_intent", "intent_history", "history_from_start"))
-        result = {k: v for k, v in result.items() if k in public_shape}
+        shape = _PREV_INTENT_SHAPE if etype == "previous_intent" else _PUBLIC_SHAPE
+        result = {k: v for k, v in result.items() if k in shape}
     return result
 
 
 def _public_value(item):
-    if isinstance(item, dict):
+    t = type(item)
+    if t is str or t is int or t is float or t is bool or item is None:
+        return item
+    if t is dict or isinstance(item, dict):
         # Numeric fields may carry known/applicable masks alongside their value.
         return {
             k: _public_value(v)
             for k, v in item.items()
-            if k in ENTITY_FIELDS | {"value", "unit"}
+            if k in _PUBLIC_VALUE_ALLOWED
         }
-    if isinstance(item, list):
+    if t is list or isinstance(item, list):
         return [_public_value(x) for x in item]
     return item
 
 
 def clean_public(public, *, alpha=False):
+    raw_rels = public.get("relations", [])
+    rels = [
+        {"source": x["source"], "target": x["target"], "role": x["role"]}
+        if len(x) == 3 and "source" in x and "target" in x and "role" in x
+        else {k: v for k, v in x.items() if k in _REL_KEYS}
+        for x in raw_rels
+    ]
     result = {
         "phase": public.get("phase", "unknown"),
         "entities": [clean_entity(x, alpha=alpha) for x in public.get("entities", [])],
         "memory": [clean_entity(x, alpha=alpha) for x in public.get("memory", [])],
-        "relations": [
-            {k: v for k, v in x.items() if k in {"source", "target", "role"}}
-            for x in public.get("relations", [])
-        ],
+        "relations": rels,
     }
     for key in ("selection_context", "event_context"):
         if public.get(key):
@@ -534,19 +578,22 @@ def clean_public(public, *, alpha=False):
     return result
 
 
-def clean_frame(frame):
+def clean_frame(frame, *, copy_metadata=True):
     """Retain replay/routing metadata, but only whitelisted model input fields."""
     # The public state and the candidates, most of a frame, are built anew below: only
     # the rest is copied, in the frame's order.
-    result = {key: value if key in ("public", "legal") else deepcopy(value) for key, value in frame.items()}
-    from main.encoding.behavior import ALPHA_GAMES, V113_GAME
+    if copy_metadata:
+        result = {key: value if key == "public" or key == "legal" else _copy_json(value) for key, value in frame.items()}
+    else:
+        result = dict(frame)
+    alpha_games, v113_game = _get_game_sets()
     game = frame.get("contract", {}).get("game_assembly_sha256")
-    alpha = game if game == V113_GAME else game in ALPHA_GAMES
+    alpha = game if game == v113_game else game in alpha_games
     result["public"] = clean_public(frame["public"], alpha=alpha)
     # Public candidate semantics are cleaned by the same representation path.
     result["legal"] = {
         "candidates": [
-            clean_public({"decoder_bank": [c]}, alpha=alpha)["decoder_bank"][0]
+            clean_entity(c, action=True, alpha=alpha)
             for c in frame["legal"]["candidates"]
         ]
     }

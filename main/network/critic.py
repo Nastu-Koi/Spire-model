@@ -13,6 +13,11 @@ from main.encoding.vocabulary import native_catalog_symbols
 KINDS = ("draw", "selected_move", "normal", "elite", "event", "boss", "stun_followup")
 # Future intent uses the existing follow-up channel. Ancient events have unique event IDs.
 CHANNEL = {"next_roll": "stun_followup", "ancient": "event"}
+_KIND_ID = {
+    **{k: i + 1 for i, k in enumerate(KINDS)},
+    **{alias: KINDS.index(target) + 1 for alias, target in CHANNEL.items()},
+}
+_EMPTY_PRIVATE = np.empty((0, 4), dtype=np.int64)
 
 
 @lru_cache(maxsize=1)
@@ -27,20 +32,33 @@ def private_symbols():
 
 def encode_private(rows):
     """Encode a single native critic observation before sending it to the collector."""
+    n = len(rows)
+    if not n:
+        return _EMPTY_PRIVATE
     symbols = private_symbols()
-    tokens = []
-    for row in rows:
-        kind = KINDS.index(CHANNEL.get(row["kind"], row["kind"])) + 1
-        symbol = row["symbol"]
-        token = symbols.get(symbol)
-        order, act = int(row["order"]) + 1, int(row["act"]) + 1
-        if token is not None:
-            tokens.append((token, kind, order, act))
-        else:
-            # Unknown runtime names retain the complete ordered UTF-8 byte sequence.
-            tokens.append((1, kind, order, act))
-            tokens.extend((byte + 2, kind, order + i + 1, act) for i, byte in enumerate(symbol.encode()))
-    return np.asarray(tokens, dtype=np.int64).reshape(-1, 4)
+    kind_id = _KIND_ID
+    out = np.empty((n, 4), dtype=np.int64)
+    for i, row in enumerate(rows):
+        token = symbols.get(row["symbol"])
+        if token is None:
+            # Rare unknown runtime name: expand UTF-8 bytes using dynamic list fallback.
+            tokens = out[:i].tolist()
+            for r in rows[i:]:
+                k = kind_id[r["kind"]]
+                sym = r["symbol"]
+                tok = symbols.get(sym)
+                order, act = int(r["order"]) + 1, int(r["act"]) + 1
+                if tok is not None:
+                    tokens.append((tok, k, order, act))
+                else:
+                    tokens.append((1, k, order, act))
+                    tokens.extend((byte + 2, k, order + j + 1, act) for j, byte in enumerate(sym.encode()))
+            return np.asarray(tokens, dtype=np.int64).reshape(-1, 4)
+        out[i, 0] = token
+        out[i, 1] = kind_id[row["kind"]]
+        out[i, 2] = int(row["order"]) + 1
+        out[i, 3] = int(row["act"]) + 1
+    return out
 
 
 def pad_private(rows):

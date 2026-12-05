@@ -63,7 +63,61 @@ def _encode_field_row(row, vocabulary):
     return _encode_row(row, vocabulary)
 
 
-def encode_run_cache(run: dict, obs_by_decision: dict, vocabulary) -> bytes | None:
+def encoded_row_digest(row, vocabulary) -> tuple[bytes, int]:
+    """Cached 16-byte blake2b digest and route_slot matching obs-cache's row_digest_bytes."""
+    if type(row) is FieldRow:
+        cache = getattr(row, "_encoded", None)
+        if cache is None:
+            cache = {}
+            row._encoded = cache
+        dkey = (vocabulary.digest, "dig")
+        hit = cache.get(dkey)
+        if hit is not None:
+            return hit
+    ids, kinds, nums, _, _ = _encode_field_row(row, vocabulary)
+    ids32 = np.asarray(ids, dtype=np.int32)
+    kinds16 = np.asarray(kinds, dtype=np.int16)
+    nums32 = np.asarray(nums, dtype=np.float32).reshape(-1, NUMBER_WIDTH)
+    digest = _digest_row(ids32, kinds16, nums32)
+    route_slot = 0
+    if vocabulary.single_stack:
+        for f in row:
+            if f.name == "route_slot":
+                route_slot = int(f.number[0])
+                break
+    result = (digest, route_slot)
+    if type(row) is FieldRow:
+        cache[dkey] = result
+    return result
+
+
+def encoded_effect_digest(effect, vocabulary) -> bytes:
+    """Cached 16-byte blake2b digest matching obs-cache's prog_digest_bytes."""
+    cache = getattr(effect, "_enc_digest", None)
+    if cache is None:
+        cache = {}
+        effect._enc_digest = cache
+    hit = cache.get(vocabulary.digest)
+    if hit is not None:
+        return hit
+    edge_tbl = effect.edge_table(vocabulary).numpy().astype(np.int32, copy=False).reshape(-1, 3)
+    h = hashlib.blake2b(digest_size=16)
+    for node in effect.nodes:
+        h.update(encoded_row_digest(node, vocabulary)[0])
+    h.update(edge_tbl.tobytes())
+    digest = h.digest()
+    cache[vocabulary.digest] = digest
+    return digest
+
+
+def encode_run_cache(
+    run: dict,
+    obs_by_decision: dict,
+    vocabulary,
+    *,
+    step_meta: dict[int, tuple] | None = None,
+    priv_by_decision: dict[int, np.ndarray] | None = None,
+) -> bytes | None:
     """Encode a completed run's already-parsed observations into a compact zlib-1 blob.
 
     Returns None if any policy frame's observation is missing from `obs_by_decision`.
@@ -74,7 +128,8 @@ def encode_run_cache(run: dict, obs_by_decision: dict, vocabulary) -> bytes | No
     fld_encode = vocabulary.fields.encode
     before_unreg = set(vocabulary.unregistered())
 
-    row_index: dict[object, int] = {}
+    row_by_id: dict[int, int] = {}
+    row_index: dict[bytes, int] = {}
     row_ids_list: list[np.ndarray] = []
     row_kinds_list: list[np.ndarray] = []
     row_nums_list: list[np.ndarray] = []
@@ -84,31 +139,31 @@ def encode_run_cache(run: dict, obs_by_decision: dict, vocabulary) -> bytes | No
     unregistered: set[str] = set()
 
     def intern_row(row) -> int:
-        key = row_digest(row)
-        slot = row_index.get(key)
+        rid = id(row)
+        slot = row_by_id.get(rid)
         if slot is not None:
             return slot
         ids, kinds, nums, unk_s, unk_f = _encode_field_row(row, vocabulary)
-        ids32 = np.asarray(ids, dtype=np.int32)
-        kinds16 = np.asarray(kinds, dtype=np.int16)
-        nums32 = np.asarray(nums, dtype=np.float32).reshape(-1, NUMBER_WIDTH)
         if unk_s:
             unregistered.update(unk_s)
         if unk_f:
             unregistered.update(unk_f)
+        digest, route_slot = encoded_row_digest(row, vocabulary)
+        slot = row_index.get(digest)
+        if slot is not None:
+            row_by_id[rid] = slot
+            return slot
+        ids32 = np.asarray(ids, dtype=np.int32)
+        kinds16 = np.asarray(kinds, dtype=np.int16)
+        nums32 = np.asarray(nums, dtype=np.float32).reshape(-1, NUMBER_WIDTH)
         slot = len(row_index)
-        row_index[key] = slot
+        row_index[digest] = slot
+        row_by_id[rid] = slot
         row_ids_list.append(ids32)
         row_kinds_list.append(kinds16)
         row_nums_list.append(nums32)
         row_offsets.append(row_offsets[-1] + len(ids32))
-        row_digests.append(_digest_row(ids32, kinds16, nums32))
-        route_slot = 0
-        if single_stack:
-            for f in row:
-                if f.name == "route_slot":
-                    route_slot = int(f.number[0])
-                    break
+        row_digests.append(digest)
         row_route_slots.append(route_slot)
         return slot
 
@@ -173,28 +228,36 @@ def encode_run_cache(run: dict, obs_by_decision: dict, vocabulary) -> bytes | No
             continue
         segment = None
         first_frame = None
+        first_raw_frame = None
+        first_decision_id = None
         step_count = 0
         for step in steps:
-            frame = step["frame"]
-            if isinstance(frame, (bytes, bytearray, memoryview)):
-                frame = orjson.loads(zlib.decompress(frame))
-            current = segment_key(frame)
+            raw_frame = step["frame"]
+            meta_hit = step_meta.get(id(raw_frame)) if (step_meta is not None and isinstance(raw_frame, (bytes, bytearray, memoryview))) else None
+            if meta_hit is not None:
+                current, candidates, decision_id, is_pol = meta_hit
+                frame = None
+            else:
+                frame = orjson.loads(zlib.decompress(raw_frame)) if isinstance(raw_frame, (bytes, bytearray, memoryview)) else raw_frame
+                current = segment_key(frame)
+                candidates = frame["legal"]["candidates"]
+                is_pol = is_policy_frame(frame)
+                decision_id = frame["routing"]["decision_id"] if is_pol else None
             if segment is None:
                 segment = current
             elif segment != current:
                 raise ProtocolError("Macro crosses a decoder reset/reveal boundary")
-            candidates = frame["legal"]["candidates"]
-            refs = {c["candidate_ref"]: c for c in candidates}
-            if step["candidate_ref"] not in refs:
+            if not any(c["candidate_ref"] == step["candidate_ref"] for c in candidates):
                 raise ProtocolError("Recorded label is absent from the engine legal set")
-            if not is_policy_frame(frame):
+            if not is_pol:
                 continue
-            decision_id = frame["routing"]["decision_id"]
             obs = obs_by_decision.get(decision_id)
             if obs is None:
                 return None
-            if first_frame is None:
+            if first_decision_id is None:
                 first_frame = frame
+                first_raw_frame = raw_frame
+                first_decision_id = decision_id
             indices, members = obs.candidate_layout(candidates)
             label = next(i for c, i in zip(candidates, indices) if c["candidate_ref"] == step["candidate_ref"])
             step_n_tokens.append(len(obs.tokens))
@@ -246,7 +309,13 @@ def encode_run_cache(run: dict, obs_by_decision: dict, vocabulary) -> bytes | No
         macro_old_lp.append(math.nan if olp is None else float(olp))
         tmp = macro.get("temperature")
         macro_temp.append(math.nan if tmp is None else float(tmp))
-        priv = encode_private(first_frame.get("privileged", ())).astype(np.int32, copy=False)
+        cached_priv = priv_by_decision.get(first_decision_id) if priv_by_decision is not None else None
+        if cached_priv is not None:
+            priv = cached_priv.astype(np.int32, copy=False)
+        else:
+            if first_frame is None:
+                first_frame = orjson.loads(zlib.decompress(first_raw_frame))
+            priv = encode_private(first_frame.get("privileged", ())).astype(np.int32, copy=False)
         priv_rows_list.append(priv)
         priv_offsets.append(priv_offsets[-1] + len(priv))
 

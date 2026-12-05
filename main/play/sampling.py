@@ -38,6 +38,7 @@ import traceback
 from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from multiprocessing.connection import wait
 
+import numpy as np
 import torch
 
 from main.network.critic import encode_private, pad_private
@@ -51,7 +52,20 @@ from main.play import digests
 from main.play.fights import handed_records
 from main.play.rollout import FULL_RUNS, RolloutRunner, packed_line, play, precision_context
 from main.encoding.batch import on_device
-from main.play.wire import Sent, pack, tables, unpack
+from main.play.wire import Sent, SharedBank, pack, tables, unpack
+
+_DEFAULT_UNPACK = unpack
+
+
+def _pad_private_i32(rows):
+    width = max(map(len, rows), default=0)
+    if not width:
+        return None
+    result = np.zeros((len(rows), width, 4), dtype=np.int32)
+    for i, row in enumerate(rows):
+        if len(row):
+            result[i, :len(row)] = row
+    return result
 
 
 def _width(entry):
@@ -65,7 +79,7 @@ SILENCE_SECONDS = 60
 # While a pass runs on the GPU, how often the collecting process looks for decisions to
 # prepare the next one from, and whether the pass is done.
 POLL_SECONDS = 0.001
-# Short batch-coalescing window so compiled GPU passes fill larger batches without stalling tail runs.
+# Short batch-coalescing window so the fast fused collector packs ~16-20 decisions per pass.
 INFER_WAIT_SECONDS = 0.002
 INFER_TARGET_BATCH = 48
 # What a round's decisions are counted under (`Samplers.channels`): the policy's network,
@@ -87,6 +101,7 @@ class _Waiting:
         self.combat_frames = combat_frames
         self.keep_obs = keep_obs
         self._obs_by_job = {}
+        self._priv_by_job = {}
         self._obs_lock = threading.Lock()
         self._observe = partial(_observe, **vocabulary.reading)
         # What this process has sent the collecting process's encoder tables this round.
@@ -95,9 +110,9 @@ class _Waiting:
 
     def take_obs(self, job):
         if not self.keep_obs:
-            return None
+            return None, None
         with self._obs_lock:
-            return self._obs_by_job.pop(job, None)
+            return self._obs_by_job.pop(job, None), self._priv_by_job.pop(job, None)
 
     def policy(self, job):
         """The policy of one run: `job` says whose decisions they are."""
@@ -122,9 +137,26 @@ class _Waiting:
 
         return Remote()
 
+    def _deliver(self, waiting, observations, chosen, drawn):
+        laps = clock.Laps()
+        for number, ((_, frame, _, greedy, with_value, result), obs, choice) in enumerate(
+                zip(waiting, observations, chosen)):
+            slot, log_prob, base = choice[:3]
+            row = None if drawn is None else drawn[number]
+            if greedy and row is not None:
+                slot = int(row.argmax())
+                log_prob = base = float(row[slot])
+            indices, members = obs.candidate_layout(frame["legal"]["candidates"])
+            distribution = None if (row is None or (greedy and not self.combat_frames)) else [
+                round(v, 6) for v in native_logs(row, indices, members)]
+            result.set_result(Choice(
+                native_choice(members[int(slot)], row is not None and not greedy),
+                log_prob, base_log_prob=base, log_probs=distribution,
+                sampled_value=choice[3] if with_value else None))
+        laps("answering")
+
     def serve(self):
-        """Send the decisions that wait, if any, and hand out their choices. While the
-        collecting process works on them, the other engines queue the next ones."""
+        """Send the decisions that wait, if any, and deliver the choices when they come back."""
         try:
             waiting = [self.requests.get(timeout=0.01)]
         except queue.Empty:
@@ -140,36 +172,21 @@ class _Waiting:
             # Fields become tensors in `pack`, of what it sends alone.
             (obs,), decisions = prepare_decisions(self.vocabulary, [frame], observe=self._observe, tensors=False)
             laps("preparing")
+            priv = encode_private(frame.get("privileged", ())) if with_value else None
             if self.keep_obs:
+                dec_id = frame["routing"]["decision_id"]
                 with self._obs_lock:
-                    self._obs_by_job.setdefault(job, {})[frame["routing"]["decision_id"]] = obs
+                    self._obs_by_job.setdefault(job, {})[dec_id] = obs
+                    if priv is not None:
+                        self._priv_by_job.setdefault(job, {})[dec_id] = priv
             observations.append(obs)
-            messages.append((job, pack(decisions, [obs], self.sent), temperature, with_value,
-                             encode_private(frame.get("privileged", ())) if with_value else None))
+            messages.append((job, pack(decisions, [obs], self.sent), temperature, with_value, priv))
             laps("wire_packing")
         self.send(("decisions", messages))
         laps("sending")
         chosen, drawn = self.connection.recv()
         laps("collector_wait")
-        for number, ((_, frame, _, greedy, with_value, result), obs, choice) in enumerate(
-                zip(waiting, observations, chosen)):
-            slot, log_prob, base = choice[:3]
-            # The distribution the pass returned for the decision: none for a greedy pass.
-            row = None if drawn is None else drawn[number]
-            if greedy and row is not None:
-                # A decision not drawn in a round that samples, sent at temperature 1: the
-                # most likely slot of the distribution the pass returned for it, the first
-                # of equals as a greedy pass's `argmax` takes it, in place of the draw.
-                slot = int(row.argmax())
-                log_prob = base = float(row[slot])
-            indices, members = obs.candidate_layout(frame["legal"]["candidates"])
-            distribution = None if (row is None or (greedy and not self.combat_frames)) else [
-                round(v, 6) for v in native_logs(row, indices, members)]
-            result.set_result(Choice(
-                native_choice(members[int(slot)], row is not None and not greedy),
-                log_prob, base_log_prob=base, log_probs=distribution,
-                sampled_value=choice[3] if with_value else None))
-        laps("answering")
+        self._deliver(waiting, observations, chosen, drawn)
 
 
 def _observe(frame, **reading):
@@ -201,7 +218,7 @@ def recorded_distributions(run):
                for step in macro["steps"] if not step["forced"])
 
 
-def _handed(run, layout, *, obs_by_decision=None, vocabulary=None):
+def _handed(run, layout, *, obs_by_decision=None, priv_by_decision=None, vocabulary=None):
     """What crosses to the collecting process of a run: its summary and, where the
     round keeps the run for training rather than in a file of its own, the run
     compressed as the line it makes in a shard, with what its index row counts."""
@@ -219,15 +236,20 @@ def _handed(run, layout, *, obs_by_decision=None, vocabulary=None):
     if records is not None:
         handed["fight_records"] = handed_records(records)
     if not layout["trajectory"]:
-        handed.update(_shard_line(run))
-        if obs_by_decision is not None and vocabulary is not None and run.get("status") == "complete":
-            blob = encode_run_cache(run, obs_by_decision, vocabulary)
+        need_cache = obs_by_decision is not None and vocabulary is not None and run.get("status") == "complete"
+        step_meta = {} if need_cache else None
+        handed.update(_shard_line(run, step_meta=step_meta))
+        if need_cache:
+            blob = encode_run_cache(
+                run, obs_by_decision, vocabulary,
+                step_meta=step_meta, priv_by_decision=priv_by_decision,
+            )
             if blob is not None:
                 handed["obs_cache"] = blob
     return handed
 
 
-def _shard_line(run):
+def _shard_line(run, *, step_meta=None):
     """A run, its frames still packed, as the line it makes in a shard, with what its
     index row counts and its line of the wave's digest (`digests`), taken from the
     frames the shard line builds anyway."""
@@ -246,7 +268,7 @@ def _shard_line(run):
             # A frame the advantages cannot read: they read the wave's shards and say so there.
             unreadable.append(error)
 
-    line, phases = packed_line(run, digest)
+    line, phases = packed_line(run, digest, step_meta=step_meta)
     with_steps = steps if len(steps) == sum(bool(m.get("steps")) for m in run["macros"]) else None
     return dict(member=line, phases=phases,
                 digest=None if unreadable else digests.line(run, decisions, steps=with_steps),
@@ -278,6 +300,7 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
         # The parent's intra-op pool does not survive the fork; packing needs none.
         torch.set_num_threads(1)
         sent, sent_key = None, None
+        shared_epoch, shared_tokens, shared_programs = 0, None, None
         while True:
             try:
                 message = connection.recv()
@@ -291,11 +314,14 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
                         engine.close()
                     engines[slot] = None
                 sent, sent_key = None, None
+                shared_epoch, shared_tokens, shared_programs = 0, None, None
                 forget()
                 release_memory()
                 send(("rested", None))
                 continue
-            settings, digest, tables_epoch, jobs, sample, layout = message
+            settings, digest, tables_epoch, jobs, sample, layout, shared_payload = message
+            if shared_payload is not None:
+                shared_epoch, shared_tokens, shared_programs = shared_payload
             # Where this process's time goes in the round (`_Timing`).
             began = clock.totals()
             runner = RolloutRunner(model, vocabulary, **settings)
@@ -303,9 +329,11 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
             # not this process's to read.
             runner._digest = digest
             # Reuse the encoder tables across waves that share the same policy weights, precision and table epoch.
-            key = (digest, settings["precision"], tables_epoch)
+            key = (digest, settings["precision"], tables_epoch, shared_epoch)
             if sent is None or sent_key != key:
-                sent, sent_key = Sent(process), key
+                sent, sent_key = Sent(
+                    process, shared_tokens=shared_tokens, shared_programs=shared_programs
+                ), key
             waiting = _Waiting(connection, send, vocabulary, runner, sent,
                                combat_frames=layout.get("combat_frames", True),
                                keep_obs=not layout["trajectory"])
@@ -318,7 +346,7 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
                         taken.value += 1
                     if index >= len(jobs):
                         return
-                    obs_map = None
+                    obs_map = priv_map = None
                     try:
                         with clock.timed("playing"):
                             if engines[slot] is None:
@@ -326,9 +354,12 @@ def _sample(connection, inherited, collector, engine_factory, model, vocabulary,
                             run = play(engines[slot], runner, jobs[index], sample=sample,
                                        policy=waiting.policy(index), **layout)
                     finally:
-                        obs_map = waiting.take_obs(index)
+                        obs_map, priv_map = waiting.take_obs(index)
                     with clock.timed("handing_over"):
-                        handed = _handed(run, layout, obs_by_decision=obs_map, vocabulary=vocabulary)
+                        handed = _handed(
+                            run, layout, obs_by_decision=obs_map,
+                            priv_by_decision=priv_map, vocabulary=vocabulary,
+                        )
                     send(("run", (index, handed)))
                     finished.append(index)
 
@@ -378,9 +409,10 @@ class _Pass:
     many decisions it carries, its choices on their way to pinned host memory, and the event
     that says they are there (None: they are)."""
 
-    def __init__(self, asked, count, host, event, sample, scalar_columns):
+    def __init__(self, asked, count, host, event, sample, scalar_columns, backing=None):
         self.asked, self.count, self.host, self.event, self.sample = asked, count, host, event, sample
         self.scalar_columns = scalar_columns
+        self.backing = backing
 
     def done(self):
         return self.event is None or self.event.query()
@@ -441,7 +473,10 @@ class Samplers:
         self._tables = None
         self._tables_key = None
         self._tables_epoch = 0
+        self._shared_bank = SharedBank()
+        self._sent_shared_epoch = 0
         self._unpack_pool = None
+        self._readback_pool = deque()
         processes = min(processes, engines)
         context = multiprocessing.get_context("fork")
         self.taken = context.Value("i", 0)
@@ -480,6 +515,7 @@ class Samplers:
         if not self.samplers:
             return
         self._tables = self._tables_key = None
+        self._sent_shared_epoch = 0
         try:
             for connection in self.connections:
                 connection.send(None)
@@ -507,6 +543,7 @@ class Samplers:
             self._unpack_pool.shutdown(wait=True)
             self._unpack_pool = None
         self._tables = self._tables_key = None
+        self._sent_shared_epoch = 0
         for connection in self.connections:
             connection.close()
         end(self.samplers)
@@ -522,6 +559,9 @@ class Samplers:
             raise ValueError("The round's model and vocabulary differ from the sampling processes'")
         if not self.samplers:
             raise RuntimeError("The sampling processes have ended")
+        prev_threads = torch.get_num_threads()
+        if prev_threads > 1:
+            torch.set_num_threads(1)
         try:
             # AMP releases its cached linear weights on leaving the outermost
             # scope. A disabled outer scope keeps the copies for this round
@@ -535,26 +575,35 @@ class Samplers:
         except BaseException:
             self.close()
             raise
+        finally:
+            if prev_threads > 1:
+                torch.set_num_threads(prev_threads)
 
     def _collect(self, runner, jobs, sample, on_run, layout):
         self.model.eval()
-        # Small pools reuse a few hot shapes. Large pools spend most of their
-        # decisions in eager batches and seldom amortize small graph captures.
         if hasattr(self.model, "graphed"):
             self.model.graphed(min(self.engines, len(jobs)) <= SamplingGraphs.MAX_ROWS)
         self.taken.value = 0
         self.channels.clear()
         self.split.clear()
-        # Reuse encoder tables across waves with the same policy digest, precision and table epoch.
-        key = (runner.digest, runner.precision, self._tables_epoch)
+        # Reuse encoder tables across waves with the same policy digest, precision, table epoch and shared bank epoch.
+        shared_epoch = self._shared_bank.epoch
+        key = (runner.digest, runner.precision, self._tables_epoch, shared_epoch)
         if self._tables is None or self._tables_key != key:
-            self._tables = tables(self.model, len(self.samplers))
+            self._tables = tables(
+                self.model, len(self.samplers),
+                shared_bank=self._shared_bank if shared_epoch else None,
+            )
             self._tables_key = key
+        shared_payload = None
+        if shared_epoch != self._sent_shared_epoch:
+            shared_payload = self._shared_bank.payload()
+            self._sent_shared_epoch = shared_epoch
         settings = {name: getattr(runner, name) for name in (
             "precision", "version", "max_steps", "max_fight_steps", "timeout", "ascension", "temperatures",
             "greedy_fights", "record_outside_values", "two_chain", "value_boundaries", "reward_version", "iteration")}
         for connection in self.connections:
-            connection.send((settings, runner.digest, self._tables_epoch, jobs, sample, layout))
+            connection.send((settings, runner.digest, self._tables_epoch, jobs, sample, layout, shared_payload))
         active = dict(enumerate(self.connections))
         completed = 0
         summaries = [None] * len(jobs)
@@ -593,6 +642,7 @@ class Samplers:
                 continue
             asked = []
             seen_connections = set()
+            single_engine = self.engines == len(self.samplers)
 
             def _drain(conns):
                 nonlocal completed
@@ -603,16 +653,23 @@ class Samplers:
                     if index is None:
                         continue
                     try:
-                        # A process has one batch of decisions out at a time; the runs its
-                        # engines finished meanwhile are read with it.
-                        while index in active and connection.poll():
+                        # Connection was just reported ready by wait(): read first message
+                        # directly without a redundant poll(). A single-engine worker blocks
+                        # immediately after sending "decisions", so break without polling again.
+                        first = True
+                        while index in active and (first or connection.poll()):
+                            first = False
                             kind, value = connection.recv()
                             if kind == "decisions":
                                 asked.append((connection, value))
                                 seen_connections.add(connection)
+                                if single_engine:
+                                    break
                             elif kind == "run":
                                 job, run = value
                                 completed += 1
+                                if self._shared_bank.needs_more() and run.get("obs_cache"):
+                                    self._shared_bank.harvest_obs_cache(run["obs_cache"], self.vocabulary)
                                 if on_run:
                                     on_run(job, run)
                                 # The shard line, obs-cache and fights' saves went to `on_run`'s
@@ -631,8 +688,8 @@ class Samplers:
                         raise RuntimeError(f"Sampling process {index} exited without finishing") from None
 
             _drain(ready)
-            if asked and self.model.device.type == "cuda":
-                target = min(INFER_TARGET_BATCH, len(active))
+            if asked and INFER_WAIT_SECONDS > 0 and self.model.device.type == "cuda":
+                target = min(INFER_TARGET_BATCH, self.engines)
                 deadline = time.monotonic() + INFER_WAIT_SECONDS
                 while sum(len(entries) for _, entries in asked) < target:
                     remaining = deadline - time.monotonic()
@@ -697,13 +754,34 @@ class Samplers:
 
     def _prepare(self, tagged, stream=None):
         with torch.cuda.stream(stream) if stream is not None else nullcontext():
-            decisions, unregistered = unpack([entry[1] for entry in tagged], self._tables)
+            msgs = [entry[1] for entry in tagged]
             temps = [entry[2] for entry in tagged]
-            temperatures = 1.0 if all(t == 1.0 for t in temps) else torch.tensor(temps, dtype=torch.float32)
+            unit_temp = all(t == 1.0 for t in temps)
             requested = [row for row, entry in enumerate(tagged) if entry[3]]
+            all_values = bool(requested) and len(requested) == len(tagged)
+            if unpack is _DEFAULT_UNPACK:
+                extra = {}
+                if not unit_temp:
+                    extra["temperatures"] = np.asarray(temps, dtype=np.float32)
+                if requested:
+                    # Pad private for all rows whenever any row requests a value so even mixed
+                    # multi-step passes (1 row without value) stay inside the fused Mega-Graph.
+                    # Workers ignore choice[3] whenever with_value is False.
+                    all_values = True
+                    priv_rows = [entry[4] if entry[3] and entry[4] is not None else () for entry in tagged]
+                    priv_np = _pad_private_i32(priv_rows)
+                    if priv_np is not None:
+                        extra["private"] = priv_np
+                decisions, unregistered, moved = unpack(msgs, self._tables, extra=extra)
+                temperatures = 1.0 if unit_temp else moved["temperatures"]
+                value_rows = None
+                private = moved.get("private")
+                return decisions, unregistered, temperatures, requested, all_values, value_rows, private, True
+            decisions, unregistered = unpack(msgs, self._tables)
+            temperatures = 1.0 if unit_temp else torch.tensor(temps, dtype=torch.float32)
             value_rows = torch.tensor(requested) if requested else None
             private = pad_private([tagged[i][4] for i in requested])
-            return decisions, unregistered, temperatures, requested, value_rows, private
+            return decisions, unregistered, temperatures, requested, all_values, value_rows, private, False
 
     def _launch(self, runner, asked, sample, pending):
         """Launch one pass of the network for the decisions of several sampling processes:
@@ -731,39 +809,76 @@ class Samplers:
             prepared = future.result()
         else:
             prepared = self._prepare(tagged)
-        decisions, unregistered, temperatures, requested, value_rows, private = prepared
+        decisions, unregistered, temperatures, requested, all_values, value_rows, private, extras_on_dev = prepared
         self.vocabulary.report(unregistered)
         unpacked = time.monotonic()
         timing.unpacking += unpacked - started
         with torch.inference_mode(), precision_context(network, runner.precision):
-            if isinstance(temperatures, torch.Tensor):
-                temperatures = on_device(temperatures, network.device)
-            if requested:
-                value_rows = on_device(value_rows, network.device)
+            if not extras_on_dev:
+                if isinstance(temperatures, torch.Tensor):
+                    temperatures = on_device(temperatures, network.device)
+                if requested and value_rows is not None:
+                    value_rows = on_device(value_rows, network.device)
+                if private is not None:
+                    private = on_device(private, network.device)
             # Whether a value row is in combat, from the host's flags: asking the device would
             # make the host wait for the pass so far (one decision a message, so rows are entries).
             host_in_combat = decisions.batch.host_in_combat
-            value_any_combat = bool(host_in_combat[requested].any()) if requested and host_in_combat is not None else None
-            chosen = network.choose(decisions, sample=sample, distributions=sample, temperature=temperatures,
-                                    value_rows=value_rows, value_private=on_device(private, network.device) if private is not None else None,
-                                    value_any_combat=value_any_combat)
-            # One transfer for the whole pass: chosen slot, drawn/base log-probabilities,
-            # optional baseline, then the distribution for PPO's KL.
-            columns = [column.float().unsqueeze(1) for column in chosen[:3]]
-            if requested:
-                values = chosen[1].new_zeros(len(tagged), dtype=torch.float32)
-                values.index_copy_(0, value_rows, chosen[-1].float())
-                columns.append(values.unsqueeze(1))
-            table = torch.cat(columns + [chosen[3].float()] if sample else columns, dim=1)
+            if requested and host_in_combat is not None:
+                value_any_combat = bool(host_in_combat.any()) if all_values else bool(host_in_combat[requested].any())
+            else:
+                value_any_combat = None
+            if hasattr(network, "choose_table"):
+                table, scalar_cols = network.choose_table(
+                    decisions, sample=sample, distributions=sample, temperature=temperatures,
+                    value_rows=value_rows, value_private=private,
+                    value_any_combat=value_any_combat, all_values=all_values,
+                )
+            else:
+                chosen = network.choose(
+                    decisions, sample=sample, distributions=sample, temperature=temperatures,
+                    value_rows=value_rows if not all_values else (
+                        value_rows if value_rows is not None else torch.arange(len(tagged), device=network.device)
+                    ),
+                    value_private=private, value_any_combat=value_any_combat,
+                )
+                columns = [column.float().unsqueeze(1) for column in chosen[:3]]
+                if requested:
+                    if all_values:
+                        columns.append(chosen[-1].float().unsqueeze(1))
+                    else:
+                        values = chosen[1].new_zeros(len(tagged), dtype=torch.float32)
+                        values.index_copy_(0, value_rows, chosen[-1].float())
+                        columns.append(values.unsqueeze(1))
+                table = torch.cat(columns + [chosen[3].float()] if sample else columns, dim=1)
+                scalar_cols = len(columns)
+            backing = None
             if table.is_cuda:
-                host = torch.empty(table.shape, dtype=table.dtype, pin_memory=True)
-                host.copy_(table, non_blocking=True)
-                event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream(table.device))
+                r_rows, r_cols = table.shape
+                numel = r_rows * r_cols
+                table_c = table.contiguous()
+                host_buf = event = None
+                for i in range(len(self._readback_pool)):
+                    cand, cand_ev = self._readback_pool[i]
+                    if cand.numel() >= numel and cand.dtype == table_c.dtype:
+                        del self._readback_pool[i]
+                        host_buf, event = cand, cand_ev
+                        break
+                if host_buf is None:
+                    cap = max(8192, 1 << (numel - 1).bit_length())
+                    with torch.inference_mode(False):
+                        host_buf = torch.empty((cap,), dtype=table_c.dtype, pin_memory=True)
+                    event = torch.cuda.Event()
+                # Contiguous 1D-viewed pinned host slice + contiguous source guarantees true
+                # async cudaMemcpyAsync without implicit GPU synchronization.
+                host = host_buf[:numel].view(r_rows, r_cols)
+                host.copy_(table_c, non_blocking=True)
+                event.record(torch.cuda.current_stream(table_c.device))
+                backing = (host_buf, event)
             else:
                 host, event = table, None
         timing.choosing += time.monotonic() - unpacked
-        return _Pass(asked, len(tagged), host, event, sample, len(columns))
+        return _Pass(asked, len(tagged), host, event, sample, scalar_cols, backing=backing)
 
     def _finish(self, launched):
         """Answer the processes of a launched pass once its choices are on the host."""
@@ -783,6 +898,8 @@ class Samplers:
             end = start + len(entries)
             connection.send((rows[start:end], None if drawn is None else drawn[start:end]))
             start = end
+        if launched.backing is not None and len(self._readback_pool) < 8:
+            self._readback_pool.append(launched.backing)
         timing.passes += 1
         timing.decisions += launched.count
         timing.sending += time.monotonic() - chose

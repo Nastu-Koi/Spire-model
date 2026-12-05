@@ -102,14 +102,37 @@ def fields_of(value, prefix=""):
     return fields or [scalar_field(prefix or "empty", None)]
 
 
-def scalar_field(name, value, known=True, applicable=True):
-    known = bool(known and value is not None and applicable)
-    if not known:
-        return Field(name, "<unknown>", (0, 0, float(applicable), 0))
-    if name == "content_id" and isinstance(value, str):
-        from main.encoding.rules import canonical_content_id
+_CANONICAL_CONTENT_ID = None
 
-        value = canonical_content_id(value)
+
+def _get_canonical_content_id():
+    global _CANONICAL_CONTENT_ID
+    if _CANONICAL_CONTENT_ID is None:
+        from main.encoding.rules import canonical_content_id
+        _CANONICAL_CONTENT_ID = canonical_content_id
+    return _CANONICAL_CONTENT_ID
+
+
+def scalar_field(name, value, known=True, applicable=True):
+    if not (known and value is not None and applicable):
+        return Field(name, "<unknown>", (0, 0, float(applicable), 0))
+    t = type(value)
+    if t is str:
+        if name == "content_id":
+            value = _get_canonical_content_id()(value)
+        symbol_name = "mechanism" if (name == "enchantment.mechanism" or name == "affliction.mechanism") else name
+        return Field(name, f"{symbol_name}={value}", (0, 1, 1, 0))
+    if t is int:
+        return Field(name, name + "=<number>", (value, 1, 1, 1))
+    if t is float:
+        if not math.isfinite(value):
+            raise ProtocolError("Non-finite public number")
+        return Field(name, name + "=<number>", (value, 1, 1, 1))
+    if t is bool:
+        symbol_name = "mechanism" if (name == "enchantment.mechanism" or name == "affliction.mechanism") else name
+        return Field(name, f"{symbol_name}={value}", (0, 1, 1, 0))
+    if name == "content_id" and isinstance(value, str):
+        value = _get_canonical_content_id()(value)
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if not math.isfinite(value):
             raise ProtocolError("Non-finite public number")
@@ -185,9 +208,29 @@ def entity_key(entity):
     return items, types
 
 
+_ENTITY_KEY_SKIP = frozenset(_SKIP_FIELDS - {"known_masks", "applicable_masks"})
+
+
+def _fields_cache_key(entity):
+    """Canonical cache key over only the fields read by `fields_of`, ignoring
+    reference handles, programs, and child card lists so identical entities
+    (e.g. duplicate cards with distinct `ref`) share one cached `FieldRow`."""
+    skip = _ENTITY_KEY_SKIP
+    pairs = [(k, v) for k, v in entity.items() if k not in skip]
+    items = tuple(pairs)
+    try:
+        hash(items)
+    except TypeError:
+        return repr(items)
+    types = tuple([type(v) for _, v in pairs])
+    if float in types:
+        items = tuple([(k, v.hex() if type(v) is float else v) for k, v in pairs])
+    return items, types
+
+
 def entity_fields(entity):
     """Share read-only field rows across frames with the same entity content."""
-    key = entity_key(entity)
+    key = _fields_cache_key(entity)
     rows = _FIELD_ROWS.get(key)
     if rows is None:
         rows = FieldRow(fields_of(entity))

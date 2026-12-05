@@ -41,6 +41,7 @@ class Observation:
 
     slot_aliases: dict = field(default_factory=dict, repr=False)
     in_combat: bool = False
+    _capacity_tokens: int | None = field(default=None, repr=False, compare=False)
 
     def candidate_layout(self, candidates):
         """Map the legal native choices to model slots after equivalent picks merge."""
@@ -58,12 +59,15 @@ class Observation:
 
     @property
     def capacity_tokens(self):
-        return len(self.tokens) + sum(
-            int(f.number[0])
-            for row in self.tokens
-            for f in row
-            if f.name == "summary_count" and f.number[1]
-        )
+        cap = self._capacity_tokens
+        if cap is None:
+            extra = 0
+            for row in self.tokens:
+                for f in row:
+                    if f.name == "summary_count" and f.number[1]:
+                        extra += int(f.number[0])
+            cap = self._capacity_tokens = len(self.tokens) + extra
+        return cap
 
     @property
     def digest(self):

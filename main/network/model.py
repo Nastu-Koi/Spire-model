@@ -187,6 +187,7 @@ class SharedEncoder(nn.Module):
         else:
             self.rule_projection = nn.Linear(d, config.hidden_size, bias=False)
         self._compile_enabled = False
+        self._graphs = None
         self._compiled_fields = None
         self._compiled_local_stack = None
         self._compiled_infer_fields = None
@@ -198,6 +199,11 @@ class SharedEncoder(nn.Module):
         return x
 
     def _call_fields(self, packed):
+        if packed.ids.is_cuda and not self.training and not torch.is_grad_enabled() and self._graphs is not None:
+            graphed = self._graphs.run_fields(self.fields, packed)
+            if graphed is not None:
+                return graphed
+            return self.fields(packed)
         if self._compile_enabled and packed.ids.is_cuda:
             if self.training and torch.is_grad_enabled():
                 if self._compiled_fields is None:
@@ -258,6 +264,11 @@ class SharedEncoder(nn.Module):
         if self.single_stack and length == 1:
             return x, valid
         bias = relation_bias(self.program_relation, group.edges, valid)
+        if x.is_cuda and not self.training and not torch.is_grad_enabled() and self._graphs is not None:
+            graphed = self._graphs.run_local_stack(self._local_stack, x, valid, bias)
+            if graphed is not None:
+                return graphed, valid
+            return self._local_stack(x, valid, bias), valid
         if self._compile_enabled and x.is_cuda:
             if self.training and torch.is_grad_enabled():
                 if self._compiled_local_stack is None:
@@ -341,14 +352,24 @@ class SharedEncoder(nn.Module):
             nodes, mask = self.program_nodes(group, node_vecs, entity_table)
             # Complete alternative moves carry their own probability. Ordinary rules
             # and unknown mixtures have zero total weight and use the masked mean.
-            node_weights = group.fields.numbers[..., 7].amax(-1).float()
-            weights = node_weights.new_zeros(mask.numel()).index_copy_(0, group.nodes, node_weights).view_as(mask)
-            total = weights.sum(1, keepdim=True)
-            weights = torch.where((total - 1).abs() < 1e-5, weights, mask / group.lengths[:, None])
-            pooled = (nodes * weights.unsqueeze(-1)).sum(1)
+            if group.length == 1:
+                pooled = nodes[:, 0]
+            else:
+                node_weights = group.fields.numbers[..., 7].amax(-1).float()
+                weights = node_weights.new_zeros(mask.numel()).index_copy_(0, group.nodes, node_weights).view_as(mask)
+                total = weights.sum(1, keepdim=True)
+                weights = torch.where((total - 1).abs() < 1e-5, weights, mask / group.lengths[:, None])
+                pooled = (nodes * weights.unsqueeze(-1)).sum(1)
             vectors.index_copy_(0, group.slots, pooled.to(vectors.dtype))
             for i, program in group.route_programs:
-                route_nodes[program] = (nodes[i], mask[i])
+                mem, msk = nodes[i], mask[i]
+                mlen = mem.shape[0]
+                # Pre-pad once on cache insertion to 32 (or 64) so reads avoid repeated per-pass F.pad calls.
+                target_len = 32 if mlen <= 32 else (64 if mlen <= 64 else mlen)
+                if mlen < target_len:
+                    mem = F.pad(mem, (0, 0, 0, target_len - mlen))
+                    msk = F.pad(msk, (0, target_len - mlen), value=False)
+                route_nodes[program] = (mem, msk)
 
         base = base + vectors[batch.token_programs]
         inputs = self._referenced(base, batch)
@@ -358,36 +379,97 @@ class SharedEncoder(nn.Module):
             rows_by_program = {}
             for row in route_rows:
                 rows_by_program.setdefault(program_ids[row], []).append(row)
-            groups = {}
+            # Chunk into uniform query width (usually 4) so all route programs run in one batched bmm.
+            chunk_q = 4
+            chunks_rows = []
+            chunks_mem = []
+            chunks_mask = []
+            chunks_len = []
+            max_mem = 0
             for program, rows in rows_by_program.items():
                 memory, mask = route_nodes[program]
-                groups.setdefault((len(rows), len(memory)), []).append((rows, memory, mask))
-            # Transfer indices and slots of all shape groups in one pinned copy.
-            ordered = np.fromiter((i for group in groups.values() for rows, _, _ in group for i in rows),
-                                  dtype=np.int64, count=len(route_rows))
-            placement = on_device(np.stack((ordered, slots[ordered] - 1)), base.device)
-            offset = 0
-            for (queries, _), group in groups.items():
-                _, memories, masks = zip(*group)
-                size = len(group) * queries
-                indices, slots_in_group = placement[:, offset:offset + size].reshape(2, len(group), queries)
-                offset += size
-                q = self.route_queries[slots_in_group] + inputs[indices]
-                memory = torch.stack(memories)
-                logits = torch.bmm(q, memory.transpose(1, 2)) / math.sqrt(base.shape[-1])
-                weights = logits.float().masked_fill(~torch.stack(masks)[:, None, :], -torch.inf).softmax(-1)
-                summary = torch.bmm(weights, memory)
-                base = base.index_add(0, indices.flatten(), summary.flatten(0, 1).to(base.dtype))
-            inputs = self._referenced(base, batch)
-        # Preserve the precision of the residual stream entering the global stack.
-        return self.projection(self.local_norm(inputs.float())).float()
+                mlen = memory.shape[0]
+                if mlen > max_mem:
+                    max_mem = mlen
+                for off in range(0, len(rows), chunk_q):
+                    chunks_rows.append(rows[off:off + chunk_q])
+                    chunks_mem.append(memory)
+                    chunks_mask.append(mask)
+                    chunks_len.append(mlen)
+            n_chunks = len(chunks_rows)
+            actual_max_q = max(len(r) for r in chunks_rows)
+            idx_np = np.zeros((n_chunks, actual_max_q), dtype=np.int64)
+            slot_np = np.zeros((n_chunks, actual_max_q), dtype=np.int64)
+            q_valid_np = np.zeros((n_chunks, actual_max_q), dtype=bool)
+            for ci, rows in enumerate(chunks_rows):
+                k = len(rows)
+                arr_r = np.asarray(rows, dtype=np.int64)
+                idx_np[ci, :k] = arr_r
+                slot_np[ci, :k] = slots[arr_r] - 1
+                q_valid_np[ci, :k] = True
+            placement = on_device(np.stack((idx_np, slot_np)), base.device)
+            indices, slots_in_group = placement[0], placement[1]
+            q = self.route_queries[slots_in_group] + inputs[indices]
+            # Group chunks by pre-padded memory length (32 vs 64) to avoid any per-pass F.pad calls.
+            by_mlen = {}
+            for ci, ml in enumerate(chunks_len):
+                by_mlen.setdefault(ml, []).append(ci)
+            # If no reference_source reads from a route token, adding route summaries directly to
+            # `inputs` produces the exact same result without running `_referenced()` a second time.
+            skip_second_ref = getattr(batch, "host_route_referenced", None) is False
+            target_buf = inputs if skip_second_ref else base
+            def _route_bmm(q_in, mem_in, msk_in):
+                if (q_in.is_cuda and not self.training and not torch.is_grad_enabled()
+                        and self._graphs is not None):
+                    graphed = self._graphs.run_route(q_in, mem_in, msk_in)
+                    if graphed is not None:
+                        return graphed
+                logits = torch.bmm(q_in, mem_in.transpose(1, 2)) / math.sqrt(base.shape[-1])
+                weights = logits.float().masked_fill(~msk_in[:, None, :], -torch.inf).softmax(-1)
+                return torch.bmm(weights, mem_in).to(base.dtype)
 
-    def encode(self, batch):
+            if len(by_mlen) == 1:
+                memory = torch.stack(chunks_mem)
+                mask_t = torch.stack(chunks_mask)
+                summary = _route_bmm(q, memory, mask_t)
+                if q_valid_np.all():
+                    target_buf = target_buf.index_add(0, indices.flatten(), summary.flatten(0, 1))
+                else:
+                    q_valid = on_device(q_valid_np, base.device)
+                    target_buf = target_buf.index_add(0, indices[q_valid], summary[q_valid])
+            else:
+                all_valid = q_valid_np.all()
+                q_valid = None if all_valid else on_device(q_valid_np, base.device)
+                for ml, cis in by_mlen.items():
+                    ci_t = on_device(np.asarray(cis, dtype=np.int64), base.device)
+                    q_g = q.index_select(0, ci_t)
+                    mem_g = torch.stack([chunks_mem[i] for i in cis])
+                    msk_g = torch.stack([chunks_mask[i] for i in cis])
+                    summary = _route_bmm(q_g, mem_g, msk_g)
+                    idx_g = indices.index_select(0, ci_t)
+                    if all_valid:
+                        target_buf = target_buf.index_add(0, idx_g.flatten(), summary.flatten(0, 1))
+                    else:
+                        qv_g = q_valid.index_select(0, ci_t)
+                        target_buf = target_buf.index_add(0, idx_g[qv_g], summary[qv_g])
+            if skip_second_ref:
+                inputs = target_buf
+            else:
+                inputs = self._referenced(target_buf, batch)
+        return inputs
+
+    def encode(self, batch, *, project=True):
         if self.single_stack and self.config.encoder_precision == "inherit":
-            return self._single_tokens(batch), None, None
+            out = self._single_tokens(batch)
+            if project:
+                out = self.projection(self.local_norm(out.float())).float()
+            return out, None, None
         with torch.autocast(device_type=batch.lengths.device.type, enabled=False):
             if self.single_stack:
-                return self._single_tokens(batch), None, None
+                out = self._single_tokens(batch)
+                if project:
+                    out = self.projection(self.local_norm(out.float())).float()
+                return out, None, None
             return self._legacy_encode(batch)
 
     def _legacy_encode(self, batch):
@@ -497,14 +579,40 @@ class DecisionOutput:
 
 
 class SamplingGraphs:
-    """Replay the complete v7 global stack for recurring, bounded inference shapes."""
+    """Replay the complete v7 global stack, policy heads, and privileged critic for
+    recurring, bounded inference shapes using CUDA graphs."""
 
-    MAX_ROWS = 128
+    MAX_ROWS = 256
+    MAX_GLOBAL_ENTRIES = 64
+    MAX_HEAD_ENTRIES = 48
+    MAX_CRITIC_ENTRIES = 48
+    MAX_FIELDS_ENTRIES = 32
+    MAX_LOCAL_ENTRIES = 32
+    MAX_ROUTE_ENTRIES = 32
+    MAX_CHOOSE_ENTRIES = 128
 
     def __init__(self):
         self.entries = {}
         self.seen = {}
         self.replays = 0
+        self.head_entries = {}
+        self.head_seen = {}
+        self.head_replays = 0
+        self.critic_entries = {}
+        self.critic_seen = {}
+        self.critic_replays = 0
+        self.fields_entries = {}
+        self.fields_seen = {}
+        self.fields_replays = 0
+        self.local_entries = {}
+        self.local_seen = {}
+        self.local_replays = 0
+        self.route_entries = {}
+        self.route_seen = {}
+        self.route_replays = 0
+        self.choose_entries = {}
+        self.choose_seen = {}
+        self.choose_replays = 0
 
     @staticmethod
     def key(tensor, shape):
@@ -516,13 +624,13 @@ class SamplingGraphs:
             return None
         batch = 1 << (rows - 1).bit_length()
         width = (length + 31) // 32 * 32
-        if batch * width * width > 4_194_304:
+        if batch * width * width > 16_777_216:
             return None
         shape = batch, width
         key = self.key(tensor, shape)
         if key not in self.entries:
             self.seen[key] = self.seen.get(key, 0) + 1
-            if self.seen[key] < 2 or len(self.entries) >= 32:
+            if self.seen[key] < 2 or len(self.entries) >= self.MAX_GLOBAL_ENTRIES:
                 return None
         return shape
 
@@ -550,6 +658,324 @@ class SamplingGraphs:
         self.replays += 1
         graph.replay()
         return result.clone()
+
+    def run_heads(self, head_fn, hidden, actions_idx, in_combat, masks, temperature):
+        rows, pub_len = hidden.shape[0], hidden.shape[1]
+        act_len = actions_idx.shape[1]
+        if rows > self.MAX_ROWS or pub_len > 256 or act_len > 64 or in_combat is None:
+            return None
+        b = max(8, 1 << (rows - 1).bit_length())
+        p = max(64, (pub_len + 31) // 32 * 32)
+        a = max(16, (act_len + 15) // 16 * 16)
+        shape = (b, p, a)
+        key = self.key(hidden, shape)
+        entry = self.head_entries.get(key)
+        if entry is None:
+            self.head_seen[key] = self.head_seen.get(key, 0) + 1
+            if self.head_seen[key] < 2 or len(self.head_entries) >= self.MAX_HEAD_ENTRIES:
+                return None
+            autocast = torch.is_autocast_enabled("cuda")
+            dtype = torch.get_autocast_dtype("cuda")
+            dev = hidden.device
+            h_buf = torch.zeros((b, p, hidden.shape[-1]), dtype=hidden.dtype, device=dev)
+            a_buf = torch.zeros((b, a), dtype=actions_idx.dtype, device=dev)
+            c_buf = torch.zeros((b,), dtype=torch.bool, device=dev)
+            m_buf = torch.zeros((b, a), dtype=torch.bool, device=dev)
+            m_buf[:, 0] = True
+            t_buf = torch.ones((b,), dtype=torch.float32, device=dev)
+            stream = torch.cuda.Stream(device=dev)
+            current = torch.cuda.current_stream(dev)
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream), torch.autocast("cuda", enabled=autocast, dtype=dtype, cache_enabled=False):
+                head_fn(h_buf, a_buf, c_buf, m_buf, t_buf)
+            current.wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream), torch.autocast("cuda", enabled=autocast, dtype=dtype, cache_enabled=False):
+                out_lp, out_base = head_fn(h_buf, a_buf, c_buf, m_buf, t_buf)
+            entry = self.head_entries[key] = graph, (h_buf, a_buf, c_buf, m_buf, t_buf), (out_lp, out_base)
+        graph, (h_buf, a_buf, c_buf, m_buf, t_buf), (out_lp, out_base) = entry
+        h_buf[:rows, :pub_len].copy_(hidden)
+        a_buf[:rows, :act_len].copy_(actions_idx)
+        c_buf[:rows].copy_(in_combat.to(dtype=torch.bool))
+        m_buf[:rows, :act_len].copy_(masks)
+        if act_len < a:
+            m_buf[:rows, act_len:].zero_()
+        if isinstance(temperature, torch.Tensor):
+            t_buf[:rows].copy_(temperature.float())
+        else:
+            t_buf[:rows].fill_(float(temperature))
+        self.head_replays += 1
+        graph.replay()
+        return out_lp[:rows, :act_len].clone(), out_base[:rows, :act_len].clone()
+
+    def run_critic(self, value_head, state, in_combat, private, public, public_valid):
+        rows = state.shape[0]
+        pub_len = public.shape[1]
+        priv_len = private.shape[1]
+        if rows > self.MAX_ROWS or pub_len > 256 or priv_len == 0 or priv_len > 256:
+            return None
+        b = max(8, 1 << (rows - 1).bit_length())
+        p = max(64, (pub_len + 31) // 32 * 32)
+        pr = max(128, (priv_len + 63) // 64 * 64)
+        shape = (b, p, pr)
+        key = self.key(public, shape)
+        entry = self.critic_entries.get(key)
+        if entry is None:
+            self.critic_seen[key] = self.critic_seen.get(key, 0) + 1
+            if self.critic_seen[key] < 2 or len(self.critic_entries) >= self.MAX_CRITIC_ENTRIES:
+                return None
+            autocast = torch.is_autocast_enabled("cuda")
+            dtype = torch.get_autocast_dtype("cuda")
+            dev = state.device
+            s_buf = torch.zeros((b, state.shape[-1]), dtype=torch.float32, device=dev)
+            c_buf = torch.zeros((b,), dtype=torch.bool, device=dev)
+            pr_buf = torch.zeros((b, pr, private.shape[-1]), dtype=private.dtype, device=dev)
+            pub_buf = torch.zeros((b, p, public.shape[-1]), dtype=torch.float32, device=dev)
+            pv_buf = torch.zeros((b, p), dtype=torch.bool, device=dev)
+            # Capture eager kernels directly inside CUDA graph without dynamo overhead.
+            prev_compile = getattr(value_head, "_compile_enabled", False)
+            value_head._compile_enabled = False
+            try:
+                stream = torch.cuda.Stream(device=dev)
+                current = torch.cuda.current_stream(dev)
+                stream.wait_stream(current)
+                with torch.cuda.stream(stream), torch.autocast("cuda", enabled=autocast, dtype=dtype, cache_enabled=False):
+                    value_head(s_buf, c_buf, pr_buf, public=pub_buf, public_valid=pv_buf, any_combat=True)
+                current.wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream), torch.autocast("cuda", enabled=autocast, dtype=dtype, cache_enabled=False):
+                    out = value_head(s_buf, c_buf, pr_buf, public=pub_buf, public_valid=pv_buf, any_combat=True)
+            finally:
+                value_head._compile_enabled = prev_compile
+            entry = self.critic_entries[key] = graph, (s_buf, c_buf, pr_buf, pub_buf, pv_buf), out
+        graph, (s_buf, c_buf, pr_buf, pub_buf, pv_buf), out = entry
+        s_buf[:rows].copy_(state.float())
+        c_buf[:rows].copy_(in_combat.to(dtype=torch.bool))
+        pr_buf[:rows, :priv_len].copy_(private)
+        if priv_len < pr:
+            pr_buf[:rows, priv_len:].zero_()
+        pub_buf[:rows, :pub_len].copy_(public.float())
+        pv_buf[:rows, :pub_len].copy_(public_valid)
+        if pub_len < p:
+            pv_buf[:rows, pub_len:].zero_()
+        self.critic_replays += 1
+        graph.replay()
+        return out[:rows].clone()
+
+    def run_fields(self, fields_fn, packed):
+        n, w = packed.ids.shape[0], packed.ids.shape[1]
+        if n == 0 or n > 1024 or w == 0 or w > 96:
+            return None
+        nb = max(32, 1 << (n - 1).bit_length())
+        wb = max(16, (w + 15) // 16 * 16)
+        shape = (nb, wb)
+        key = self.key(packed.numbers, shape)
+        entry = self.fields_entries.get(key)
+        if entry is None:
+            self.fields_seen[key] = self.fields_seen.get(key, 0) + 1
+            if self.fields_seen[key] < 2 or len(self.fields_entries) >= self.MAX_FIELDS_ENTRIES:
+                return None
+            from main.encoding.batch import Fields
+            dev = packed.ids.device
+            ids_b = torch.zeros((nb, wb), dtype=packed.ids.dtype, device=dev)
+            knd_b = torch.zeros((nb, wb), dtype=packed.kinds.dtype, device=dev)
+            num_b = torch.zeros((nb, wb, packed.numbers.shape[-1]), dtype=packed.numbers.dtype, device=dev)
+            msk_b = torch.zeros((nb, wb), dtype=torch.bool, device=dev)
+            packed_b = Fields(ids_b, knd_b, num_b, msk_b)
+            stream = torch.cuda.Stream(device=dev)
+            current = torch.cuda.current_stream(dev)
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream), torch.autocast("cuda", enabled=False):
+                fields_fn(packed_b)
+            current.wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream), torch.autocast("cuda", enabled=False):
+                out = fields_fn(packed_b)
+            entry = self.fields_entries[key] = graph, (ids_b, knd_b, num_b, msk_b), out
+        graph, (ids_b, knd_b, num_b, msk_b), out = entry
+        ids_b[:n, :w].copy_(packed.ids)
+        knd_b[:n, :w].copy_(packed.kinds)
+        num_b[:n, :w].copy_(packed.numbers)
+        msk_b[:n, :w].copy_(packed.mask)
+        if w < wb:
+            msk_b[:n, w:].zero_()
+        self.fields_replays += 1
+        graph.replay()
+        return out[:n].clone()
+
+    def run_local_stack(self, local_fn, x, valid, bias):
+        p, length = x.shape[0], x.shape[1]
+        if p == 0 or p > 64 or length > 64:
+            return None
+        pb = max(4, 1 << (p - 1).bit_length())
+        shape = (pb, length)
+        key = self.key(x, shape)
+        entry = self.local_entries.get(key)
+        if entry is None:
+            self.local_seen[key] = self.local_seen.get(key, 0) + 1
+            if self.local_seen[key] < 2 or len(self.local_entries) >= self.MAX_LOCAL_ENTRIES:
+                return None
+            dev = x.device
+            x_b = torch.zeros((pb, length, x.shape[-1]), dtype=x.dtype, device=dev)
+            v_b = torch.zeros((pb, length), dtype=torch.bool, device=dev)
+            v_b[:, 0] = True
+            b_b = torch.zeros((pb, bias.shape[1], length, length), dtype=bias.dtype, device=dev)
+            stream = torch.cuda.Stream(device=dev)
+            current = torch.cuda.current_stream(dev)
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream), torch.autocast("cuda", enabled=False):
+                local_fn(x_b, v_b, b_b)
+            current.wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream), torch.autocast("cuda", enabled=False):
+                out = local_fn(x_b, v_b, b_b)
+            entry = self.local_entries[key] = graph, (x_b, v_b, b_b), out
+        graph, (x_b, v_b, b_b), out = entry
+        x_b[:p].copy_(x)
+        v_b[:p].copy_(valid)
+        b_b[:p].copy_(bias)
+        self.local_replays += 1
+        graph.replay()
+        return out[:p].clone()
+
+    def run_route(self, q, memory, mask):
+        c, qlen, d = q.shape
+        mlen = memory.shape[1]
+        if c == 0 or c > 256 or qlen > 4 or mlen not in (32, 64):
+            return None
+        cb = max(8, 1 << (c - 1).bit_length())
+        shape = (cb, qlen, mlen)
+        key = (q.device, q.dtype, memory.dtype, shape)
+        entry = self.route_entries.get(key)
+        if entry is None:
+            self.route_seen[key] = self.route_seen.get(key, 0) + 1
+            if self.route_seen[key] < 2 or len(self.route_entries) >= self.MAX_ROUTE_ENTRIES:
+                return None
+            dev = q.device
+            q_b = torch.zeros((cb, qlen, d), dtype=q.dtype, device=dev)
+            m_b = torch.zeros((cb, mlen, d), dtype=memory.dtype, device=dev)
+            k_b = torch.zeros((cb, mlen), dtype=torch.bool, device=dev)
+            k_b[:, 0] = True
+            inv_s = 1.0 / math.sqrt(d)
+
+            def _rbody():
+                logits = torch.bmm(q_b, m_b.transpose(1, 2)) * inv_s
+                weights = logits.float().masked_fill(~k_b[:, None, :], -torch.inf).softmax(-1)
+                return torch.bmm(weights, m_b).to(q_b.dtype)
+
+            stream = torch.cuda.Stream(device=dev)
+            current = torch.cuda.current_stream(dev)
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream), torch.autocast("cuda", enabled=False):
+                _rbody()
+            current.wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream), torch.autocast("cuda", enabled=False):
+                out = _rbody()
+            entry = self.route_entries[key] = (graph, (q_b, m_b, k_b), out)
+        graph, (q_b, m_b, k_b), out = entry
+        q_b[:c].copy_(q)
+        m_b[:c].copy_(memory)
+        k_b[:c].copy_(mask)
+        self.route_replays += 1
+        graph.replay()
+        return out[:c]
+
+    def get_choose_entry(
+        self, model, device, token_dtype, token_dim, actual_rows, actual_pad, act_len, priv_len,
+        *, sample, distributions, has_critic, priv_dtype,
+    ):
+        if actual_rows > self.MAX_ROWS or actual_pad > 256 or act_len == 0 or act_len > 64 or priv_len > 256:
+            return None
+        b = max(8, 1 << (actual_rows - 1).bit_length())
+        p = max(64, (actual_pad + 31) // 32 * 32)
+        if b * p * p > 16_777_216:
+            return None
+        a = 32 if act_len <= 32 else 64
+        pr = 0 if (not has_critic or priv_len == 0) else max(128, (priv_len + 63) // 64 * 64)
+        autocast = torch.is_autocast_enabled("cuda")
+        ac_dtype = torch.get_autocast_dtype("cuda")
+        key = (
+            device, token_dtype,
+            (b, p, a, pr, bool(sample), bool(distributions), bool(has_critic)),
+            autocast, ac_dtype, priv_dtype if pr > 0 else None,
+        )
+        entry = self.choose_entries.get(key)
+        if entry is None:
+            self.choose_seen[key] = self.choose_seen.get(key, 0) + 1
+            if self.choose_seen[key] < 2 or len(self.choose_entries) >= self.MAX_CHOOSE_ENTRIES:
+                return None
+            dev = device
+            d = token_dim
+            h_buf = torch.zeros((b, p, d), dtype=token_dtype, device=dev)
+            v_buf = torch.zeros((b, p), dtype=torch.bool, device=dev)
+            v_buf[:, 0] = True
+            bias_dtype = ac_dtype if (autocast and model.config.backend == "sdpa") else token_dtype
+            b_buf = torch.zeros((len(model.blocks), b, model.config.num_heads, p, p), dtype=bias_dtype, device=dev)
+            a_buf = torch.zeros((b, a), dtype=torch.long, device=dev)
+            m_buf = torch.zeros((b, a), dtype=torch.bool, device=dev)
+            m_buf[:, 0] = True
+            c_buf = torch.zeros((b,), dtype=torch.bool, device=dev)
+            t_buf = torch.ones((b,), dtype=torch.float32, device=dev)
+            pr_buf = torch.zeros((b, pr, 4), dtype=priv_dtype, device=dev) if pr > 0 else None
+            enc_inherit = model.encoder.config.encoder_precision == "inherit"
+
+            def _body():
+                if enc_inherit:
+                    h_in = model.encoder.projection(model.encoder.local_norm(h_buf.float())).float()
+                else:
+                    with torch.autocast("cuda", enabled=False):
+                        h_in = model.encoder.projection(model.encoder.local_norm(h_buf.float())).float()
+                out = model._global_layers(h_in, v_buf, b_buf)
+                if model.readout_norms is not None:
+                    hidden = torch.where(c_buf[:, None, None], out[0], out[1])
+                else:
+                    hidden = out
+                log_probs, base_log_probs = model._choose_heads_graph_fn(hidden, a_buf, c_buf, m_buf, t_buf)
+                if sample:
+                    slots = torch.multinomial(log_probs.exp(), 1).squeeze(1)
+                else:
+                    slots = log_probs.argmax(-1)
+                at = slots.unsqueeze(1)
+                chosen_lp = log_probs.gather(1, at).squeeze(1)
+                base_lp = base_log_probs.gather(1, at).squeeze(1)
+                cols = [slots.float().unsqueeze(1), chosen_lp.float().unsqueeze(1), base_lp.float().unsqueeze(1)]
+                if has_critic:
+                    if model.config.asymmetric_value:
+                        if pr_buf is not None:
+                            vals = model.value_head(
+                                hidden[:, 0], c_buf, pr_buf,
+                                public=hidden, public_valid=v_buf, any_combat=True,
+                            )
+                        else:
+                            vals = model.value_head(hidden[:, 0], c_buf, None, any_combat=False)
+                    else:
+                        vals = model.value_head(hidden[:, 0])
+                    cols.append(vals.float().unsqueeze(1))
+                if distributions:
+                    cols.append(log_probs.float())
+                return torch.cat(cols, dim=1)
+
+            prev_compile = getattr(model.value_head, "_compile_enabled", False)
+            if has_critic and model.config.asymmetric_value:
+                model.value_head._compile_enabled = False
+            try:
+                stream = torch.cuda.Stream(device=dev)
+                current = torch.cuda.current_stream(dev)
+                stream.wait_stream(current)
+                with torch.cuda.stream(stream), torch.autocast("cuda", enabled=autocast, dtype=ac_dtype, cache_enabled=False):
+                    _body()
+                current.wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream), torch.autocast("cuda", enabled=autocast, dtype=ac_dtype, cache_enabled=False):
+                    out_table = _body()
+            finally:
+                if has_critic and model.config.asymmetric_value:
+                    model.value_head._compile_enabled = prev_compile
+            entry = self.choose_entries[key] = (
+                graph, (h_buf, v_buf, b_buf, a_buf, m_buf, c_buf, t_buf, pr_buf), out_table, (b, p, a, pr)
+            )
+        return entry
 
 
 class PolicyNetwork(nn.Module):
@@ -620,6 +1046,7 @@ class PolicyNetwork(nn.Module):
         self.encoder_calls = 0
         self.decoder_calls = 0
         self._graphs = None
+        self._relation_weight_cache = {}
         self._compile_enabled = False
         self._compiled_global_layers = None
         self._compiled_infer_global_layers = None
@@ -653,11 +1080,17 @@ class PolicyNetwork(nn.Module):
     def train(self, mode=True):
         if mode:
             self._graphs = None
+            self._relation_weight_cache.clear()
+            if hasattr(self, "encoder"):
+                self.encoder._graphs = None
         return super().train(mode)
 
     def _apply(self, fn, recurse=True):
         # A captured graph retains pointers to parameters on its original device.
         self._graphs = None
+        self._relation_weight_cache.clear()
+        if hasattr(self, "encoder"):
+            self.encoder._graphs = None
         self._compiled_global_layers = None
         self._compiled_infer_global_layers = None
         if hasattr(self, "encoder"):
@@ -685,12 +1118,22 @@ class PolicyNetwork(nn.Module):
         return self
 
     def graphed(self, enabled=True):
+        self._relation_weight_cache.clear()
         if enabled and self.encoder.single_stack:
             if self._graphs is None:
                 self._graphs = SamplingGraphs()
+            self.encoder._graphs = self._graphs
         else:
             self._graphs = None
+            self.encoder._graphs = None
         return self
+
+    def _cached_relation_weight(self, dtype):
+        w = self._relation_weight_cache.get(dtype)
+        if w is None:
+            w = torch.cat([table.weight for table in self.relation], dim=1).to(dtype)
+            self._relation_weight_cache[dtype] = w
+        return w
 
     def readout_weights(self):
         """Normalized phase-specific multi-layer readout weights for diagnostics."""
@@ -771,7 +1214,7 @@ class PolicyNetwork(nn.Module):
                 if self._compiled_global_layers is None:
                     self._compiled_global_layers = torch.compile(self._global_layers, dynamic=True)
                 out = self._compiled_global_layers(h, valid, biases)
-            elif self._compile_enabled and not torch.is_grad_enabled() and h.is_cuda:
+            elif self._compile_enabled and not torch.is_grad_enabled() and h.is_cuda and self._graphs is None:
                 if self._compiled_infer_global_layers is None:
                     self._compiled_infer_global_layers = torch.compile(self._global_layers, dynamic=True)
                 out = self._compiled_infer_global_layers(h, valid, biases)
@@ -890,6 +1333,15 @@ class PolicyNetwork(nn.Module):
     def value_from_state(self, state, in_combat, private=None, *, public=None, public_valid=None, with_aux=False,
                          any_combat=None, outside_state=None):
         if self.config.asymmetric_value:
+            if (self._graphs is not None and not self.training and not torch.is_grad_enabled()
+                    and state.is_cuda and not with_aux and any_combat is not False
+                    and private is not None and public is not None and public_valid is not None
+                    and outside_state is None):
+                graphed = self._graphs.run_critic(
+                    self.value_head, state, in_combat, private, public, public_valid
+                )
+                if graphed is not None:
+                    return graphed
             return self.value_head(
                 state, in_combat, private, public=public, public_valid=public_valid, with_aux=with_aux,
                 any_combat=any_combat, outside_state=outside_state,
@@ -1143,6 +1595,16 @@ class PolicyNetwork(nn.Module):
                 result.append(aux)
         return tuple(result)
 
+    def _choose_heads_graph_fn(self, hidden, actions_idx, in_combat, masks, temperature):
+        state = hidden[:, 0]
+        actions = hidden.gather(1, actions_idx.unsqueeze(-1).expand(-1, -1, hidden.shape[-1]))
+        pm = "mixed" if self.config.split_phase_heads else None
+        keys = self._keys(actions, in_combat, pm)
+        scores = self._score(self._query(state, in_combat, pm), keys, masks)
+        base_log_probs = scores.log_softmax(-1)
+        log_probs = (scores / temperature.view(-1, 1)).log_softmax(-1)
+        return log_probs, base_log_probs
+
     def choose(self, decisions, *, sample=True, temperature=1.0, distributions=False, value_rows=None, value_private=None,
                value_any_combat=None):
         """One action for every decision of a packed batch, in a single pass.
@@ -1163,18 +1625,27 @@ class PolicyNetwork(nn.Module):
         state = hidden[:, 0]
         in_combat = getattr(batch, "in_combat", None)
         phase_mode = getattr(batch, "phase_mode", None)
-        actions = self._actions(hidden, batch)
-        keys = self._keys(actions, in_combat, phase_mode)
-        scores = self._score(self._query(state, in_combat, phase_mode), keys, decisions.masks)
         unit_temperature = isinstance(temperature, (int, float)) and temperature == 1.0
-        if unit_temperature:
-            base_log_probs = log_probs = scores.log_softmax(-1)
-        else:
-            temperature = torch.as_tensor(
-                temperature, dtype=scores.dtype, device=scores.device
+        graphed_heads = None
+        if (self._graphs is not None and not self.training and not torch.is_grad_enabled()
+                and hidden.is_cuda and in_combat is not None):
+            graphed_heads = self._graphs.run_heads(
+                self._choose_heads_graph_fn, hidden, batch.actions, in_combat, decisions.masks, temperature
             )
-            log_probs = (scores / temperature.view(-1, 1)).log_softmax(-1)
-            base_log_probs = scores.log_softmax(-1)
+        if graphed_heads is not None:
+            log_probs, base_log_probs = graphed_heads
+        else:
+            actions = self._actions(hidden, batch)
+            keys = self._keys(actions, in_combat, phase_mode)
+            scores = self._score(self._query(state, in_combat, phase_mode), keys, decisions.masks)
+            if unit_temperature:
+                base_log_probs = log_probs = scores.log_softmax(-1)
+            else:
+                temperature = torch.as_tensor(
+                    temperature, dtype=scores.dtype, device=scores.device
+                )
+                log_probs = (scores / temperature.view(-1, 1)).log_softmax(-1)
+                base_log_probs = scores.log_softmax(-1)
         if sample:
             slots = torch.multinomial(log_probs.exp(), 1).squeeze(1)
         else:
@@ -1201,6 +1672,103 @@ class PolicyNetwork(nn.Module):
             ),)
         laps("network_heads")
         return chosen
+
+    def choose_table(
+        self, decisions, *, sample=True, temperature=1.0, distributions=False,
+        value_rows=None, value_private=None, value_any_combat=None, all_values=False,
+    ):
+        """Fused sampling pass returning `(readback_table, scalar_columns)`.
+
+        When CUDA graphs are active and all rows share the same critic requirement
+        (`all_values` or `value_rows is None`), executes the entire global transformer,
+        policy head, sampling/argmax, gather, PhaseCritic, and readback table packing
+        in a single CUDA Graph replay, writing encoder outputs and relation biases
+        directly into the graph's static input buffers.
+        """
+        batch = decisions.batch
+        in_combat = getattr(batch, "in_combat", None)
+        has_critic = bool(all_values) or (value_rows is not None)
+        can_fuse = (
+            self._graphs is not None
+            and not self.training
+            and not torch.is_grad_enabled()
+            and self.encoder.single_stack
+            and batch.lengths.is_cuda
+            and in_combat is not None
+            and (all_values or value_rows is None)
+        )
+        if can_fuse:
+            lengths = batch.lengths
+            actual_rows = len(lengths)
+            actual_pad = max(batch.host_lengths) if batch.host_lengths is not None else batch.pad
+            act_len = batch.actions.shape[1]
+            priv_len = value_private.shape[1] if (has_critic and value_private is not None) else 0
+            priv_dtype = value_private.dtype if (has_critic and value_private is not None) else torch.int32
+            dev = lengths.device
+            entry = self._graphs.get_choose_entry(
+                self, dev, torch.float32, self.config.local_size,
+                actual_rows, actual_pad, act_len, priv_len,
+                sample=sample, distributions=distributions, has_critic=has_critic, priv_dtype=priv_dtype,
+            )
+            if entry is not None:
+                laps = Laps()
+                self.encoder_calls += 1
+                tokens, _, _ = self.encoder.encode(batch, project=False)
+                laps("network_encoder")
+                graph, (h_buf, v_buf, b_buf, a_buf, m_buf, c_buf, t_buf, pr_buf), out_table, (b, p, a, pr) = entry
+                row = torch.repeat_interleave(
+                    torch.arange(actual_rows, device=dev), lengths, output_size=len(tokens)
+                )
+                starts = lengths.cumsum(0) - lengths
+                positions = torch.arange(len(tokens), device=dev) - starts[row]
+                flat = row * p + positions
+                h_buf.zero_()
+                h_buf.view(-1, tokens.shape[-1]).index_copy_(0, flat, tokens)
+                v_buf[:actual_rows].copy_(torch.arange(p, device=dev)[None, :] < lengths[:, None])
+                if actual_rows < b:
+                    v_buf[actual_rows:].zero_()
+                    v_buf[actual_rows:, 0] = True
+                laps("network_layout")
+                relation_biases(
+                    self.relation, batch.relations, v_buf,
+                    out=b_buf, weight_cat=self._cached_relation_weight(b_buf.dtype),
+                )
+                a_buf[:actual_rows, :act_len].copy_(batch.actions)
+                m_buf[:actual_rows, :act_len].copy_(decisions.masks)
+                if act_len < a:
+                    m_buf[:actual_rows, act_len:].zero_()
+                c_buf[:actual_rows].copy_(in_combat.to(dtype=torch.bool))
+                if isinstance(temperature, torch.Tensor):
+                    t_buf[:actual_rows].copy_(temperature.float())
+                else:
+                    t_buf[:actual_rows].fill_(float(temperature))
+                if pr_buf is not None:
+                    pr_buf[:actual_rows, :priv_len].copy_(value_private)
+                    if priv_len < pr:
+                        pr_buf[:actual_rows, priv_len:].zero_()
+                self._graphs.choose_replays += 1
+                self.decoder_calls += actual_rows
+                graph.replay()
+                laps("network_layers")
+                scalar_cols = 4 if has_critic else 3
+                total_cols = scalar_cols + (act_len if distributions else 0)
+                return out_table[:actual_rows, :total_cols], scalar_cols
+        if has_critic and value_rows is None and all_values:
+            value_rows = torch.arange(len(batch.lengths), device=batch.lengths.device)
+        chosen = self.choose(
+            decisions, sample=sample, distributions=distributions, temperature=temperature,
+            value_rows=value_rows, value_private=value_private, value_any_combat=value_any_combat,
+        )
+        columns = [column.float().unsqueeze(1) for column in chosen[:3]]
+        if has_critic:
+            if all_values:
+                columns.append(chosen[-1].float().unsqueeze(1))
+            else:
+                values = chosen[1].new_zeros(len(batch.lengths), dtype=torch.float32)
+                values.index_copy_(0, value_rows, chosen[-1].float())
+                columns.append(values.unsqueeze(1))
+        table = torch.cat(columns + [chosen[3].float()] if distributions else columns, dim=1)
+        return table, len(columns)
 
     def decode(self, encoded, legal_mask):
         return self.decode_batch([encoded], [legal_mask])[0]

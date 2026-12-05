@@ -4,7 +4,9 @@ Packing needs the vocabulary but no weights, so it can run in data-loading
 worker processes while the GPU is busy with the previous batch.
 """
 
+from collections import deque
 from dataclasses import dataclass, field as dataclass_field, fields
+from threading import local
 
 import numpy as np
 import torch
@@ -14,13 +16,54 @@ from main.encoding.fields import field_tensors, row_digest
 from main.encoding.vocabulary import REFERENCE_ROLES
 
 
+class _HostPinnedRing(local):
+    """Per-thread reusable flat pinned host staging buffers to avoid per-call cudaHostAlloc."""
+
+    MAX_SLOTS = 16
+    MAX_NUMEL = 65536
+
+    def __init__(self):
+        self.slots = {}
+
+    def to_device(self, tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+        numel = tensor.numel()
+        if numel == 0 or numel > self.MAX_NUMEL or not torch.is_inference_mode_enabled():
+            return tensor.pin_memory().to(device, non_blocking=True)
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        key = (dev_idx, tensor.dtype)
+        ring = self.slots.get(key)
+        if ring is None:
+            ring = self.slots[key] = deque()
+        buf = event = None
+        if ring and (len(ring) >= self.MAX_SLOTS or ring[0][1].query()):
+            cand, cand_ev = ring.popleft()
+            cand_ev.synchronize()
+            if cand.numel() >= numel:
+                buf, event = cand, cand_ev
+        if buf is None:
+            cap = max(numel, 4096)
+            cap = 1 << (cap - 1).bit_length()
+            with torch.inference_mode(False):
+                buf = torch.empty((cap,), device="cpu", dtype=tensor.dtype, pin_memory=True)
+            event = torch.cuda.Event()
+        view = buf[:numel].view(tensor.shape)
+        with torch.inference_mode(False):
+            view.copy_(tensor)
+        out = view.to(device, non_blocking=True)
+        event.record(torch.cuda.current_stream(device))
+        ring.append((buf, event))
+        return out
+
+
+_host_pinned = _HostPinnedRing()
+
+
 def _move(value, device, *, pin_host=True):
     if isinstance(value, torch.Tensor):
-        if pin_host and value.device.type == "cpu" and torch.device(device).type == "cuda" and not value.is_pinned():
-            # A copy from pageable memory makes the host wait for everything queued on the
-            # stream; one from pinned memory is queued behind it.
-            value = value.pin_memory()
-        return value.to(device, non_blocking=True)
+        dev = torch.device(device)
+        if pin_host and value.device.type == "cpu" and dev.type == "cuda" and not value.is_pinned():
+            return _host_pinned.to_device(value, dev)
+        return value.to(dev, non_blocking=True)
     if isinstance(value, list):
         return [_move(item, device, pin_host=pin_host) for item in value]
     if isinstance(value, Packed):
@@ -154,6 +197,8 @@ class Batch(Packed):
     phase_mode: str | None = dataclass_field(default=None, kw_only=True)
     # `in_combat` on the host (numpy), where the batch was laid out from host flags.
     host_in_combat: object = dataclass_field(default=None, kw_only=True)
+    # Whether any `reference_sources` index points to a route-summary token (`slots != 0`).
+    host_route_referenced: bool | None = dataclass_field(default=None, kw_only=True)
 
 
 @dataclass
@@ -261,7 +306,7 @@ def collate(observations, vocabulary, pad_to=None, *, tensors=True, distinct=Fal
 
     items, token_programs = program_items(observations)
     host_rules, wanted_routes = None, set()
-    if vocabulary.single_stack:
+    if vocabulary.single_stack and tensors:
         route_slots = np.fromiter((next((int(f.number[0]) for f in row if f.name == "route_slot"), 0)
                                    for row in token_rows), dtype=np.int64)
         programs = np.asarray(token_programs, dtype=np.int64)

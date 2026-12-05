@@ -45,6 +45,7 @@ def relation_biases(
     allowed=None,
     out=None,
     summary_links=None,
+    weight_cat=None,
 ):
     """The biases of several layers' tables at once, equal in value to `relation_bias`
     of each: the tables are looked up side by side, so that a pass makes a few
@@ -89,11 +90,14 @@ def relation_biases(
     )
     for start in range(0, len(tables), chunk):
         part = tables[start : start + chunk]
-        weight = (
-            torch.cat([table.weight for table in part], dim=1)
-            if len(part) > 1
-            else part[0].weight
-        )
+        if weight_cat is not None and start == 0 and len(part) == len(tables):
+            weight = weight_cat
+        else:
+            weight = (
+                torch.cat([table.weight for table in part], dim=1)
+                if len(part) > 1
+                else part[0].weight
+            )
         if out is None:
             bias = weight.new_zeros(
                 (len(part), sequences, heads, tokens, tokens),

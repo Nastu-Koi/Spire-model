@@ -114,9 +114,10 @@ def _unpack(packed):
 # Stands in a run's text for a packed frame: a string JSON writes as "\u0000<n>",
 # which no frame or field of a run holds.
 _FRAME = re.compile(r'"\\u0000(\d+)"')
+_FRAME_BYTES = re.compile(rb'"\\u0000(\d+)"')
 
 
-def packed_line(run, on_policy=None):
+def packed_line(run, on_policy=None, *, step_meta=None):
     """A run whose frames are still packed (`run(..., packed=True)`) as the line it makes
     in a shard (`index.member`), with the count of its policy macro-actions by phase.
     `on_policy(index, macro, frame)` is told of every policy macro-action, the
@@ -132,6 +133,19 @@ def packed_line(run, on_policy=None):
         frames.append(frame)
         return f"\0{len(frames) - 1}"
 
+    def unpack_step(raw):
+        parsed = _unpack(raw)
+        if step_meta is not None:
+            # Record only tiny metadata (~100B vs 30KB full frame) so encode_run_cache
+            # avoids decompressing and parsing the same step frames a second time.
+            step_meta[id(raw)] = (
+                segment_key(parsed),
+                parsed["legal"]["candidates"],
+                parsed["routing"]["decision_id"],
+                is_policy_frame(parsed),
+            )
+        return parsed
+
     phases = Counter()
     macros = []
     for index, macro in enumerate(run["macros"]):
@@ -139,11 +153,11 @@ def packed_line(run, on_policy=None):
             macros.append(macro)
             continue
         # One frame built at a time, as `control.policy_macros` reads them.
-        first = _unpack(macro["steps"][0]["frame"]) if macro["steps"] else None
+        first = unpack_step(macro["steps"][0]["frame"]) if macro["steps"] else None
         if macro["steps"] and (
             is_policy_frame(first)
             or any(
-                is_policy_frame(_unpack(step["frame"])) for step in macro["steps"][1:]
+                is_policy_frame(unpack_step(step["frame"])) for step in macro["steps"][1:]
             )
         ):
             phases[macro["phase"]] += 1
@@ -163,19 +177,21 @@ def packed_line(run, on_policy=None):
             dict(action, frame=stand_in(action["frame"]))
             for action in run["environment_actions"]
         ]
-    pieces = _FRAME.split(
-        json.dumps(skeleton, ensure_ascii=False, allow_nan=False) + "\n"
-    )
+    try:
+        raw_skeleton = orjson.dumps(skeleton, option=orjson.OPT_NON_STR_KEYS) + b"\n"
+    except TypeError:
+        raw_skeleton = (json.dumps(skeleton, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    pieces = _FRAME_BYTES.split(raw_skeleton)
     if [int(number) for number in pieces[1::2]] != list(range(len(frames))):
         raise ValueError("A run's text holds a frame's stand-in of its own")
-    compressor = zlib.compressobj(COMPRESSION, zlib.DEFLATED, 31)  # a gzip member
+    compressor = zlib.compressobj(1, zlib.DEFLATED, 31)  # fast gzip member matching _pack & obs-cache
     line = []
     for position, piece in enumerate(pieces):
         line.append(
             compressor.compress(
                 zlib.decompress(frames[int(piece)])
                 if position % 2
-                else piece.encode("utf-8")
+                else piece
             )
         )
     line.append(compressor.flush())
@@ -541,7 +557,7 @@ class RolloutRunner:
                             trace["outcome"] = "loss"
                         break
                     with timed("cleaning"):
-                        frame = clean_frame(frame)
+                        frame = clean_frame(frame, copy_metadata=False)
                     if self.two_chain:
                         frame["episode_mode"] = "practice" if until_fight_end else "run"
                     if boundaries and fights.won:
