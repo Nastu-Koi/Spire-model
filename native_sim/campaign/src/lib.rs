@@ -1194,6 +1194,11 @@ pub fn handle(
         "fight_value_boundary" => {
             values::finish(game, req["died"].as_bool().ok_or("Expected died")?)
         }
+        "fight_value_boundary_frames" => values::finish_frames(
+            game,
+            req["died"].as_bool().ok_or("Expected died")?,
+            req["need_context_save"].as_bool().unwrap_or(false),
+        ),
         "public_map" => Ok(map_public::snapshot(&game.game)),
         "milestones" => Ok(json!(milestones::events(&game.game)?)),
         "audit_items" => Ok(items_public::inventory(&game.game)),

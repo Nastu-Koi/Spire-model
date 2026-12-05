@@ -26,6 +26,7 @@ pub struct DecisionInput<'a> {
     pub legal_mask: &'a [bool],
     pub temperature: f32,
     pub with_value: bool,
+    pub is_boundary: bool,
     pub priv_rows: &'a [[i32; 4]],
 }
 
@@ -184,6 +185,7 @@ pub fn assemble_batch_into_slabs(
     let mut unit_temp = true;
     let mut any_value = false;
     let mut priv_w: usize = 0;
+    let mut decision_rows: usize = 0;
 
     for d in items_in {
         offsets.push(total_tokens);
@@ -191,11 +193,14 @@ pub fn assemble_batch_into_slabs(
         lengths.push(nt as i64);
         total_tokens += nt;
         cap_max = cap_max.max(d.obs.capacity_tokens());
-        max_act = max_act.max(d.obs.action_indices.len());
+        max_act = max_act.max(d.obs.action_indices.len()).max(d.legal_mask.len());
         let ic = d.obs.in_combat;
         in_combat_vec.push(u8::from(ic));
         all_combat &= ic;
         any_combat |= ic;
+        if !d.is_boundary {
+            decision_rows += 1;
+        }
         if d.temperature != 1.0 {
             unit_temp = false;
         }
@@ -660,6 +665,7 @@ pub fn assemble_batch_into_slabs(
         "kind": "batch",
         "batch_id": batch_id,
         "rows": b,
+        "decision_rows": decision_rows,
         "pad": cap_max,
         "i64_gpu_end": s_hrslots, // everything before host_route_slots goes to GPU in 1 H2D copy!
         "i32_gpu_end": slabs.i32_pos,

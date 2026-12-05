@@ -410,14 +410,23 @@ impl NativeTrainingEngine {
     }
 
     fn build_public_and_legal(&self, packet: &Value, completed_map: bool) -> Result<(Value, Value), String> {
-        let core = &packet["core"];
-        let actors = packet["actors"].as_array().ok_or("Missing actors")?;
         let deck_snap = if let Some(ds) = &self.deck_cache {
             ds
         } else {
             return Err("Missing deck snapshot".into());
         };
         let map_snap = self.map_cache.as_ref().ok_or("Missing map snapshot")?;
+        Self::build_public_and_legal_with(packet, deck_snap, map_snap, completed_map)
+    }
+
+    fn build_public_and_legal_with(
+        packet: &Value,
+        deck_snap: &DeckSnapshot,
+        map_snap: &Value,
+        completed_map: bool,
+    ) -> Result<(Value, Value), String> {
+        let core = &packet["core"];
+        let actors = packet["actors"].as_array().ok_or("Missing actors")?;
         let bindings = &packet["actions"];
         let hand_bindings = bindings
             .get("hand")
@@ -931,6 +940,55 @@ impl NativeTrainingEngine {
             &mut self.slots,
             &json!({"cmd": "fight_value_boundary", "died": died}),
         )
+    }
+
+    pub fn fight_value_boundary_frames(
+        &mut self,
+        died: bool,
+        need_context_save: bool,
+    ) -> Result<Value, String> {
+        self.activate();
+        handle(
+            &mut self.current,
+            &mut self.slots,
+            &json!({
+                "cmd": "fight_value_boundary_frames",
+                "died": died,
+                "need_context_save": need_context_save,
+            }),
+        )
+    }
+
+    /// Assemble a `value_map` frame from an in-memory campaign packet without mutating engine caches.
+    pub fn build_value_map_frame(&self, packet: &Value) -> Result<Value, String> {
+        let raw_deck = packet
+            .get("deck")
+            .and_then(|v| v.as_array())
+            .ok_or("Missing deck in value_map packet")?;
+        let deck_snap = deck(raw_deck)?;
+        let map_snap = packet
+            .get("map")
+            .ok_or("Missing map in value_map packet")?;
+        let completed_map = packet["core"]["legal"]
+            .as_array()
+            .is_none_or(|a| a.is_empty());
+        let (public, legal) =
+            Self::build_public_and_legal_with(packet, &deck_snap, map_snap, completed_map)?;
+        if public.get("phase").and_then(|v| v.as_str()) != Some("map") {
+            return Err("Invalid privileged map valuation frame: phase is not map".into());
+        }
+        let priv_v = packet
+            .get("privileged")
+            .filter(|v| !v.is_null())
+            .ok_or("Invalid privileged map valuation frame: missing privileged")?;
+        Ok(json!({
+            "type": if completed_map { "value_map" } else { "decision_frame" },
+            "contract": contract(self.ascension, Some("act-resume-v1")),
+            "public": public,
+            "legal": legal,
+            "privileged": priv_v,
+            "episode_mode": "run",
+        }))
     }
 
     pub fn reseed(&mut self, seed: u64) -> Result<Value, String> {

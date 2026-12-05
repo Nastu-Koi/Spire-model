@@ -227,6 +227,123 @@ pub fn finish(game: &mut Campaign, died: bool) -> Result<Value, String> {
     )
 }
 
+fn apply_entry_resources(state: &mut RunState, old: &RunState) {
+    state.current_hp = old.current_hp;
+    state.max_hp = old.max_hp;
+    state.gold = old.gold;
+    state.max_potion_slots = old.max_potion_slots;
+    state.potions.clone_from(&old.potions);
+    state
+        .potion_slot_indices
+        .clone_from(&old.potion_slot_indices);
+    state.master_deck.clone_from(&old.master_deck);
+    state.relics.clone_from(&old.relics);
+    state.relic_counters.clone_from(&old.relic_counters);
+    state.relic_floors.clone_from(&old.relic_floors);
+    state.archaic_cards = old.archaic_cards;
+    state.orobas_relics = old.orobas_relics;
+}
+
+fn prepare_value_map_clone(clone: &mut Campaign) {
+    clone.game.emitted_milestones.clear();
+    clone.game.milestone_sequence = 0;
+    clone.empty_rewards = false;
+    clone.combat_rewards = false;
+    clone.selected = None;
+    clone.grant_selected.clear();
+    clone.deck_selected.clear();
+    clone.combat_selected.clear();
+    clone.shop_removal = false;
+    clone.sphere = None;
+    clone.game.load_value_map();
+    install_map(clone);
+    let rs = &clone.game.run_state;
+    clone.value.completed_map = rs
+        .current_act_map
+        .as_ref()
+        .and_then(|m| {
+            m.get_point(*rs.visited_map_coords.last()?).map(|node| {
+                node.point_type == sts2_core::map::MapPointType::Boss
+                    && node.children.is_empty()
+            })
+        })
+        .unwrap_or(false);
+}
+
+/// Build in-memory `value_map` observation packets directly from the live `Campaign`
+/// without replaying `game.history` from step 0.
+pub fn finish_frames(
+    game: &mut Campaign,
+    died: bool,
+    need_context_save: bool,
+) -> Result<Value, String> {
+    let (entry_step, entry) = game
+        .value
+        .entry
+        .take()
+        .ok_or("Missing fight entry resources")?;
+    let entry_player = player(&entry);
+    let after_current_hp = if died {
+        entry.current_hp
+    } else {
+        game.game.run_state.current_hp
+    };
+    let context = if need_context_save {
+        let (step, state) = if died {
+            (entry_step, entry.as_ref())
+        } else {
+            (game.history.len(), &game.game.run_state)
+        };
+        let reseeds = game.reseeds.partition_point(|(idx, _)| *idx <= step);
+        Some(save(
+            action_save(game, step, reseeds),
+            player(state),
+            public_history(state),
+            floor(state),
+            None,
+        ))
+    } else {
+        None
+    };
+
+    let obs_req = json!({"observation": "training", "privileged": true});
+    let (same_resources, before_packet, after_packet) = if died {
+        let mut before_clone = game.clone();
+        before_clone.game.run_state = (*entry).clone();
+        prepare_value_map_clone(&mut before_clone);
+        let bp = before_clone.observation(&obs_req)?;
+        (false, Some(bp), None)
+    } else {
+        let after_player = player(&game.game.run_state);
+        if entry_player == after_player {
+            (true, None, None)
+        } else {
+            let mut after_clone = game.clone();
+            prepare_value_map_clone(&mut after_clone);
+            let ap = after_clone.observation(&obs_req)?;
+
+            let mut before_clone = game.clone();
+            apply_entry_resources(&mut before_clone.game.run_state, &entry);
+            prepare_value_map_clone(&mut before_clone);
+            let bp = before_clone.observation(&obs_req)?;
+            (false, Some(bp), Some(ap))
+        }
+    };
+
+    let mut out = json!({
+        "type": "fight_value_boundary_frames",
+        "entry_player": entry_player,
+        "after_current_hp": after_current_hp,
+        "same_resources": same_resources,
+        "before_packet": before_packet,
+        "after_packet": after_packet,
+    });
+    if let Some(ctx) = context {
+        out["context"] = ctx;
+    }
+    Ok(out)
+}
+
 pub fn standalone(save: &Value) -> Result<&Value, String> {
     if save["spire_alpha"]["version"] != 1 || save["spire_alpha"]["game"] != GAME {
         return Err("Incompatible map checkpoint".into());

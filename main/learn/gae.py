@@ -159,6 +159,7 @@ def select_batch(runs, size, seed):
 def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None, scorer=None, dist_ctx=None,
           act_stratified=False):
     from main.learn.combat_targets import FightTargets
+    from main.play.rollout import policy_digest
     with ExitStack() as stack:
         stack.callback(model.train, model.training)
         model.eval()
@@ -166,8 +167,9 @@ def price(waves, *, model, vocabulary, size=None, seed=None, engine_root=None, s
             from main.env.engine import AlphaEngine
             factory = None if engine_root is None else lambda: AlphaEngine(root=engine_root, privileged=True)
             scorer = FightTargets(model, vocabulary, stack, engine_factory=factory)
+        digest = policy_digest(model) if hasattr(model, "state_dict") else None
         return _price(waves, size, seed, scorer, reward_version=model.config.reward_version, dist_ctx=dist_ctx,
-                      act_stratified=act_stratified)
+                      act_stratified=act_stratified, policy_digest_str=digest)
 
 
 # Processes that decode the waves' shards for their scalars: a round has about 20 shards,
@@ -239,6 +241,43 @@ def _fight_outcome(record):
     return float(not record["died"]), round(max(-1., min(1., hp_delta)), 6)
 
 
+def _precomputed_fight_target(record, *, expected_digest, reward_version):
+    """Return the precomputed combat boundary delta when `record` carries inline outside
+    values computed by the exact same `policy_digest`, or `None` to fall back to `FightTargets`."""
+    if not expected_digest or record.get("valued_policy_digest") != expected_digest:
+        return None
+    from main.env.rewards import terminal_rewards
+
+    died = bool(record["died"])
+    final = bool(record["final"])
+    if not died and not final and record.get("same_resources"):
+        return 0.0
+    v_before = record.get("v_before")
+    if v_before is None:
+        return None
+    v_before = float(v_before)
+    low, high = (0., math.inf) if reward_version == DENSE_REWARD_VERSION else (-1., 1.)
+    if not (math.isfinite(v_before) and low <= v_before <= high):
+        raise ValueError(f"Outside values must be finite and within the {reward_version} scale")
+    win, death = terminal_rewards(reward_version)
+    if died:
+        endpoint = death
+    elif final:
+        endpoint = win
+    else:
+        v_after = record.get("v_after")
+        if v_after is None:
+            return None
+        v_after = float(v_after)
+        if not (math.isfinite(v_after) and low <= v_after <= high):
+            raise ValueError(f"Outside values must be finite and within the {reward_version} scale")
+        endpoint = v_after
+    delta = endpoint - v_before
+    if not math.isfinite(delta):
+        raise ValueError("Non-finite combat boundary valuation")
+    return delta
+
+
 def _distributed_scores(ctx, scorer, fight_items, bootstraps):
     from torch.distributed import scatter_object_list
 
@@ -250,6 +289,8 @@ def _distributed_scores(ctx, scorer, fight_items, bootstraps):
     if not fights:
         values = []
     elif hasattr(scorer, "score_parts"):
+        if hasattr(scorer, "start"):
+            scorer.start()
         values = scorer.score_parts([fights])
     elif hasattr(scorer, "score_many"):
         values = scorer.score_many(fights)
@@ -266,7 +307,8 @@ def _distributed_scores(ctx, scorer, fight_items, bootstraps):
         return fight_values, boot_values
 
 
-def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist_ctx=None, act_stratified=False):
+def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist_ctx=None, act_stratified=False,
+           policy_digest_str=None):
     """Targets remain on their native reward scale across all waves in an update."""
     import os
     from main.data.shards import RunShards
@@ -275,8 +317,6 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist
 
     ctx = dist_ctx or current_context()
     if ctx.is_distributed:
-        if hasattr(scorer, "start"):
-            scorer.start()
         if not ctx.is_main:
             _distributed_scores(ctx, scorer, None, None)
             barrier(ctx)
@@ -295,19 +335,21 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist
                 jobs.append((name, path, names))
     workers = min(DECODE_WORKERS, os.cpu_count() or 1, len(jobs))
     shards = [(p, n, reward_version) for _, p, n in jobs]
-    if not ctx.is_distributed and hasattr(scorer, "start"):
+    if jobs and not ctx.is_distributed and hasattr(scorer, "start"):
         # The engines start while the shards are decoded.
         scorer.start()
 
     runs, by_wave = {}, {name: [] for name in waves}
     wave_runs = []
     bootstraps = []
-    fight_items = []
+    fight_values = []
+    to_score_slots = []
+    to_score_items = []
     fight_outcomes = {}
     seen_keys = set()
 
     def _consume(name, shard_runs):
-        first = len(fight_items)
+        first = len(to_score_items)
         for key, character, macros, practice_mode, frame, boundaries in shard_runs:
             if key in seen_keys:
                 raise ValueError(f"Duplicate episode or incompatible rewards in {key}")
@@ -319,18 +361,27 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist
             fight_slots = {}
             outcomes = {}
             for f, rec in boundaries.items():
-                fight_slots[f] = len(fight_items)
-                fight_items.append(rec)
+                slot = len(fight_values)
+                fight_slots[f] = slot
+                pre = _precomputed_fight_target(
+                    rec, expected_digest=policy_digest_str, reward_version=reward_version
+                )
+                fight_values.append(pre)
+                if pre is None:
+                    to_score_slots.append(slot)
+                    to_score_items.append(rec)
                 outcomes[f] = _fight_outcome(rec)
             fight_outcomes[key] = {i: outcomes[m["fight"]] for i, m in enumerate(macros) if m["fight"] in outcomes}
             wave_runs.append((key, character, macros, practice_mode, boot_slot, fight_slots))
             by_wave[name].append(key)
-        return fight_items[first:]
+        return to_score_items[first:]
 
     def parts():
-        """The fight records of each shard in order, as soon as it is decoded."""
+        """The unvalued fight records of each shard in order, as soon as it is decoded."""
         for name, shard_runs in fast_waves:
-            yield _consume(name, shard_runs)
+            chunk = _consume(name, shard_runs)
+            if chunk:
+                yield chunk
         if not jobs:
             return
         with ExitStack() as decoding:
@@ -340,24 +391,37 @@ def _price(waves, size, seed, scorer, *, reward_version=GAE_REWARD_VERSION, dist
             else:
                 decoded = map(_read_wave_shard, shards)
             for (name, _, _), shard_runs in zip(jobs, decoded):
-                yield _consume(name, shard_runs)
+                chunk = _consume(name, shard_runs)
+                if chunk:
+                    yield chunk
 
     with closing(parts()) as decoded:
         if ctx.is_distributed:
             for _ in decoded:
                 pass
-            fight_values, boot_values = _distributed_scores(ctx, scorer, fight_items, bootstraps)
+            scored_values, boot_values = _distributed_scores(ctx, scorer, to_score_items, bootstraps)
         elif hasattr(scorer, "score_parts"):
-            # The fights' map saves are read while the later shards are still being decoded.
-            fight_values = scorer.score_parts(decoded)
+            # Only start and run map-reading engines when at least one unvalued fight exists.
+            first_part = next(decoded, None)
+            if first_part is not None:
+                if hasattr(scorer, "start"):
+                    scorer.start()
+                def _nonempty():
+                    yield first_part
+                    yield from decoded
+                scored_values = scorer.score_parts(_nonempty())
+            else:
+                scored_values = []
         else:
             for _ in decoded:
                 pass
-            fight_values = (
-                scorer.score_many(fight_items)
+            scored_values = (
+                scorer.score_many(to_score_items)
                 if hasattr(scorer, "score_many")
-                else [scorer.score(rec) for rec in fight_items]
-            ) if fight_items else []
+                else [scorer.score(rec) for rec in to_score_items]
+            ) if to_score_items else []
+    for slot, value in zip(to_score_slots, scored_values, strict=True):
+        fight_values[slot] = value
     if not ctx.is_distributed:
         boot_values = scorer.map_values(bootstraps) if bootstraps else []
     for key, character, macros, practice_mode, boot_slot, fight_slots in wave_runs:

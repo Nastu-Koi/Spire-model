@@ -443,3 +443,105 @@ def test_cache_only_wave_no_json_shards_with_resume_and_replay(tmp_path: Path):
     assert merged_shards.macros == shards.macros
     assert (merged_dir / "contracts.json").is_file()
 
+
+def test_inline_boundary_values_parity_and_gae_fast_path(tmp_path: Path):
+    _require_native_lib()
+    from contextlib import ExitStack
+    from main.learn import advantage, gae
+    from main.learn.combat_targets import FightTargets
+    from main.play.groups import WaveWriter
+    from main.play.rollout import policy_digest
+
+    model, vocab = _tiny_policy(asymmetric_value=True, seed=31)
+    model.eval()
+    digest = policy_digest(model)
+    runner = RolloutRunner(
+        model,
+        vocab,
+        precision="no",
+        version=1,
+        max_steps=180,
+        ascension=9,
+        temperatures={"combat": 0.45, "other": 0.85},
+        two_chain=True,
+        value_boundaries=True,
+        reward_version=model.config.reward_version,
+        iteration=1,
+    )
+    wave_dir = tmp_path / "runs-000"
+    jobs = [
+        (
+            char,
+            {"seed": f"inline-bnd-{char}", "run_id": f"inline-bnd-{char}", "group": f"inline-bnd-{char}", "until_act": 2},
+            None,
+        )
+        for char in ("Ironclad", "Silent")
+    ]
+    layout = dict(
+        SEGMENTS,
+        combat_frames=True,
+        fight_entries=True,
+        entry_saves=False,
+        shard_frames=True,
+        inline_boundary_values=True,
+    )
+    writer = WaveWriter(wave_dir, fight_entries=True, async_io=False)
+    try:
+        with NativeSamplers(model, vocab, engines=2, threads=2, max_batch=8) as pool:
+            pool.collect(runner, jobs, sample=False, on_run=lambda _, r: writer.add(r), layout=layout)
+    finally:
+        writer.close_files()
+
+    records = []
+    inline_deltas = []
+    with gzip.open(wave_dir / "gae-scalars.jsonl.gz", "rb") as f:
+        for line in f:
+            row = orjson.loads(line)
+            for fk, rec in sorted(row["value_boundaries"].items(), key=lambda kv: int(kv[0])):
+                assert rec["valued_policy_digest"] == digest
+                delta = gae._precomputed_fight_target(
+                    rec, expected_digest=digest, reward_version=model.config.reward_version
+                )
+                assert delta is not None
+                records.append(rec)
+                inline_deltas.append(delta)
+    assert len(records) >= 2, "Expected completed fights to verify inline boundary parity"
+
+    with ExitStack() as stack:
+        scorer = FightTargets(model, vocab, stack, engine_factory=lambda: NativeRustEngine(privileged=True), workers=2)
+        ref_deltas = scorer.score_many(records)
+    for d_in, d_ref in zip(inline_deltas, ref_deltas, strict=True):
+        assert abs(d_in - d_ref) < 1e-4, f"inline={d_in} vs ref={d_ref}"
+
+    class FailScorer:
+        def start(self):
+            raise AssertionError("scorer.start() must not run when all fight boundaries are pre-valued")
+
+        def score_parts(self, _):
+            raise AssertionError("scorer.score_parts() must not run when all fight boundaries are pre-valued")
+
+        def map_values(self, _):
+            return [0.0]
+
+    # Fast path: matching policy_digest skips FightTargets completely.
+    gae.price({"runs-000": wave_dir}, size=None, seed="fast", model=model, vocabulary=vocab, scorer=FailScorer())
+    assert len(advantage.read([wave_dir])) > 0
+
+    # Safety fallback: different policy weights must NOT reuse stale inline values.
+    other_model, _ = _tiny_policy(asymmetric_value=True, seed=99)
+    other_model.eval()
+    called = {"count": 0}
+
+    class CountingScorer:
+        def score_parts(self, parts):
+            items = [rec for part in parts for rec in part]
+            called["count"] += len(items)
+            return [0.0] * len(items)
+
+        def map_values(self, frames):
+            return [0.0] * len(frames)
+
+    gae.price({"runs-000": wave_dir}, size=None, seed="stale", model=other_model, vocabulary=vocab, scorer=CountingScorer())
+    assert called["count"] == len(records)
+
+

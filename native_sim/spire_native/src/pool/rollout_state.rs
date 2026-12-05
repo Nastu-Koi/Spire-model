@@ -62,6 +62,8 @@ pub struct RoundConfig {
     pub keep_obs_cache: bool,
     #[serde(default = "default_true")]
     pub keep_shard_frames: bool,
+    #[serde(default)]
+    pub inline_boundary_values: bool,
     pub fight_entries_default: bool,
     pub entry_saves_default: bool,
 }
@@ -820,6 +822,100 @@ impl ValueBoundaries {
         );
         Ok(())
     }
+
+    pub fn finish_inline(
+        &mut self,
+        engine: &mut NativeTrainingEngine,
+        died: bool,
+        won_run: bool,
+        final_hp: Option<i64>,
+        policy_digest: &str,
+        need_context_save: bool,
+    ) -> Result<Option<InlineBoundaryFrames>, String> {
+        let Some(entry) = self.open.take() else {
+            return Ok(None);
+        };
+        let final_fight = won_run && !died && entry.kind == "boss" && entry.act == Some(3);
+        let native = engine.fight_value_boundary_frames(died || final_fight, need_context_save)?;
+        if native.get("type").and_then(|v| v.as_str()) != Some("fight_value_boundary_frames") {
+            return Err(format!("Missing map valuation boundary frames: {native}"));
+        }
+        let player = native["entry_player"]
+            .as_object()
+            .ok_or("Missing entry_player")?;
+        let end_hp = if died {
+            Some(0)
+        } else if final_fight {
+            final_hp
+        } else {
+            native["after_current_hp"].as_i64()
+        }
+        .ok_or("Missing confirmed exit HP at the final combat boundary")?;
+        let mut entry_res = Map::new();
+        for &k in PLAYER_RESOURCES {
+            if let Some(v) = player.get(k) {
+                entry_res.insert(k.to_owned(), v.clone());
+            }
+        }
+        let same_resources = native["same_resources"].as_bool().unwrap_or(false);
+        let before_frame = if let Some(bp) = native.get("before_packet").filter(|v| !v.is_null()) {
+            Some(engine.build_value_map_frame(bp)?)
+        } else {
+            None
+        };
+        let after_frame = if let Some(ap) = native.get("after_packet").filter(|v| !v.is_null()) {
+            Some(engine.build_value_map_frame(ap)?)
+        } else {
+            None
+        };
+        if let (Some(bf), Some(af)) = (&before_frame, &after_frame) {
+            if bf.get("privileged") != af.get("privileged") {
+                return Err("Combat boundary valuations have different privileged backgrounds".into());
+            }
+        }
+        let fight_key = entry.fight.to_string();
+        let mut rec = Map::new();
+        rec.insert("final".into(), json!(final_fight));
+        rec.insert("died".into(), json!(died));
+        rec.insert("exit_hp".into(), json!(end_hp));
+        rec.insert("entry".into(), Value::Object(entry_res));
+        rec.insert("valued_policy_digest".into(), json!(policy_digest));
+        rec.insert("same_resources".into(), json!(same_resources));
+        if let Some(ctx) = native.get("context").filter(|v| !v.is_null()) {
+            rec.insert("context".into(), ctx.clone());
+        }
+        self.records.insert(fight_key.clone(), Value::Object(rec));
+        if before_frame.is_none() && after_frame.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(InlineBoundaryFrames {
+            fight_key,
+            before_frame,
+            after_frame,
+        }))
+    }
+
+    pub fn set_inline_values(
+        &mut self,
+        fight_key: &str,
+        v_before: Option<f64>,
+        v_after: Option<f64>,
+    ) {
+        if let Some(Value::Object(map)) = self.records.get_mut(fight_key) {
+            if let Some(vb) = v_before {
+                map.insert("v_before".into(), json!(vb));
+            }
+            if let Some(va) = v_after {
+                map.insert("v_after".into(), json!(va));
+            }
+        }
+    }
+}
+
+pub struct InlineBoundaryFrames {
+    pub fight_key: String,
+    pub before_frame: Option<Value>,
+    pub after_frame: Option<Value>,
 }
 
 pub struct FightRecordItem {

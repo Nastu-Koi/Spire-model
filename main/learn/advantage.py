@@ -13,6 +13,8 @@ import json
 import math
 from pathlib import Path
 
+import orjson
+
 FILE = "advantages.json.gz"
 FORMAT = "rollout-advantages-v1"
 
@@ -33,6 +35,8 @@ def write(directory, identity, runs, *, targets=None, aux=None):
     advantage)."""
     path = Path(directory) / FILE
     decisions = [entry for entries in runs.values() for entry in entries]
+    if any(not (math.isfinite(entry[1]) and math.isfinite(entry[2])) for entry in decisions):
+        raise ValueError("Out of range float values are not JSON compliant")
     document = dict(format=FORMAT, **identity, runs=len(runs), decisions=len(decisions),
                     advantage=summary([entry[2] for entry in decisions]),
                     advantages={run: [[index, round(value, 6), round(advantage, 6)]
@@ -42,10 +46,8 @@ def write(directory, identity, runs, *, targets=None, aux=None):
     if aux is not None:
         document["aux"] = aux
     temporary = path.with_name(path.name + ".tmp")
-    # One write of the whole text, at gzip's level 6: piece by piece at level 9 it took
-    # seconds a wave (`json.dump` writes a stream of small chunks).
-    with gzip.open(temporary, "wt", encoding="utf-8", compresslevel=6) as stream:
-        stream.write(json.dumps(document, allow_nan=False, separators=(",", ":")))
+    with gzip.open(temporary, "wb", compresslevel=1) as stream:
+        stream.write(orjson.dumps(document, option=orjson.OPT_NON_STR_KEYS))
     temporary.replace(path)
     return {key: value for key, value in document.items() if key not in ("advantages", "targets", "aux")}
 

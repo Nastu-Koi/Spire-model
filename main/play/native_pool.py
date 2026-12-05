@@ -208,11 +208,12 @@ class _PinnedSlabs:
 
 
 class _InFlightPass:
-    __slots__ = ("batch_id", "rows", "host", "event", "scalar_cols", "total_cols", "has_drawn", "backing")
+    __slots__ = ("batch_id", "rows", "decision_rows", "host", "event", "scalar_cols", "total_cols", "has_drawn", "backing")
 
-    def __init__(self, batch_id, rows, host, event, scalar_cols, total_cols, has_drawn, backing):
+    def __init__(self, batch_id, rows, decision_rows, host, event, scalar_cols, total_cols, has_drawn, backing):
         self.batch_id = batch_id
         self.rows = rows
+        self.decision_rows = decision_rows
         self.host = host
         self.event = event
         self.scalar_cols = scalar_cols
@@ -544,7 +545,7 @@ class NativeSamplers:
         if launched.backing is not None and len(self._readback_pool) < 8:
             self._readback_pool.append(launched.backing)
         timing.passes += 1
-        timing.decisions += launched.rows
+        timing.decisions += launched.decision_rows
         timing.sending += time.monotonic() - chose
 
     def collect(self, runner, jobs, *, sample=True, on_run=None, layout=None):
@@ -581,6 +582,9 @@ class NativeSamplers:
         trajectory_mode = "none" if traj is False else ("summary" if traj == "summary" else "full")
         combat_frames = bool(layout.get("combat_frames", True))
         shard_frames = bool(layout.get("shard_frames", True))
+        inline_boundary_values = bool(
+            layout.get("inline_boundary_values", runner.two_chain and runner.value_boundaries)
+        )
         fight_entries_default = bool(layout.get("fight_entries", False))
         entry_saves_default = bool(layout.get("entry_saves", True))
 
@@ -605,6 +609,7 @@ class NativeSamplers:
             "combat_frames": combat_frames,
             "keep_obs_cache": (trajectory_mode == "none"),
             "keep_shard_frames": shard_frames,
+            "inline_boundary_values": inline_boundary_values,
             "fight_entries_default": fight_entries_default,
             "entry_saves_default": entry_saves_default,
         }
@@ -721,7 +726,8 @@ class NativeSamplers:
 
             t_choose = time.monotonic()
             rows = int(meta["rows"])
-            self.channels[POLICY] += rows
+            decision_rows = int(meta.get("decision_rows", rows))
+            self.channels[POLICY] += decision_rows
             with torch.inference_mode(), precision_context(network, runner.precision):
                 table, scalar_cols = network.choose_table(
                     decisions,
@@ -762,6 +768,7 @@ class NativeSamplers:
                 _InFlightPass(
                     int(meta["batch_id"]),
                     rows,
+                    decision_rows,
                     host,
                     event,
                     int(scalar_cols),

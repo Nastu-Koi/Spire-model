@@ -13,7 +13,7 @@ pub mod table_alloc;
 pub mod zlib_ffi;
 
 use crate::enc::critic::encode_private;
-use crate::enc::representation::{observation_split, RustObservation};
+use crate::enc::representation::{observation, observation_split, RustObservation};
 use crate::enc::vocab::EncAssets;
 use crate::enc::EncCache;
 use crate::pool::batcher::{assemble_batch_into_slabs, DecisionInput, PackOutcome, SlabWriters};
@@ -21,9 +21,9 @@ use crate::pool::obs_cache::CachedStepInput;
 use crate::pool::rollout_state::{
     clean_frame_in_place_opt, controller_for, extract_player_round, finalize_run_payload,
     potion_of, public_inventory_state, segment_key, serialize_split_frame_and_digest, stand_split,
-    treasure_candidate, vitals, CompletedRunPayload, FightLog, FightTracker, JobSpec, MacroRec,
-    MilestoneLedger, RoundConfig, StepRec, ValueBoundaries, DENSE_REWARD_VERSION, EVENT_RULE,
-    TREASURE_RULE,
+    treasure_candidate, vitals, CompletedRunPayload, FightLog, FightTracker, InlineBoundaryFrames,
+    JobSpec, MacroRec, MilestoneLedger, RoundConfig, StepRec, ValueBoundaries,
+    DENSE_REWARD_VERSION, EVENT_RULE, TREASURE_RULE,
 };
 use crate::pool::table_alloc::GlobalTables;
 use crate::pool::zlib_ffi::{gzip_compress, sha256_hex};
@@ -57,7 +57,15 @@ impl FastRng {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    Policy,
+    BoundaryBefore,
+    BoundaryAfter,
+}
+
 pub struct PendingDecision {
+    pub kind: PendingKind,
     pub worker_id: usize,
     pub slot_id: usize,
     pub obs: RustObservation,
@@ -93,6 +101,11 @@ enum WorkerReply {
         obs: RustObservation,
         legal_mask: Vec<bool>,
         priv_rows: Vec<[i32; 4]>,
+    },
+    BoundaryValue {
+        slot_id: usize,
+        is_after: bool,
+        value: f64,
     },
     CrystalChoice {
         slot_id: usize,
@@ -229,12 +242,32 @@ struct ActiveRun {
     cur_act: Option<i64>,
     cur_temp: Option<f64>,
     cur_with_value: bool,
+    resumed_after_boundary: bool,
+}
+
+enum BoundaryContinuation {
+    ContinueMidRun,
+    FinishTerminal {
+        victory: bool,
+        outcome: Option<&'static str>,
+        timed_out: bool,
+    },
+}
+
+struct PendingBoundaryWait {
+    fight_key: String,
+    need_before: bool,
+    need_after: bool,
+    v_before: Option<f64>,
+    v_after: Option<f64>,
+    continuation: BoundaryContinuation,
 }
 
 enum SlotState {
     Idle,
     Ready(Box<ActiveRun>),
     WaitingGpu(Box<ActiveRun>),
+    WaitingBoundary(Box<ActiveRun>, PendingBoundaryWait),
     WaitingCrystal(Box<ActiveRun>),
 }
 
@@ -368,13 +401,67 @@ fn start_job_on_slot(
         cur_act: None,
         cur_temp: None,
         cur_with_value: false,
+        resumed_after_boundary: false,
     })
 }
 
 enum AdvanceResult {
     Finished(CompletedRunPayload),
     NeedGpu(Box<ActiveRun>, PendingDecision),
+    NeedBoundary(Box<ActiveRun>, PendingBoundaryWait, Vec<PendingDecision>),
     NeedCrystal(Box<ActiveRun>, CrystalRequest),
+}
+
+fn build_boundary_pendings(
+    worker_id: usize,
+    slot_id: usize,
+    assets: &EncAssets,
+    cache: &mut EncCache,
+    shared: &SharedState,
+    frames: InlineBoundaryFrames,
+    continuation: BoundaryContinuation,
+) -> Result<(PendingBoundaryWait, Vec<PendingDecision>), String> {
+    let mut pendings = Vec::with_capacity(2);
+    let need_before = frames.before_frame.is_some();
+    let need_after = frames.after_frame.is_some();
+    for (kind, frame_opt) in [
+        (PendingKind::BoundaryBefore, frames.before_frame),
+        (PendingKind::BoundaryAfter, frames.after_frame),
+    ] {
+        if let Some(frame) = frame_opt {
+            let t_ob = Instant::now();
+            let obs = observation(assets, &frame, cache, None)?;
+            shared
+                .prof
+                .obs_ns
+                .fetch_add(t_ob.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let cap_tokens = obs.capacity_tokens();
+            pendings.push(PendingDecision {
+                kind,
+                worker_id,
+                slot_id,
+                obs,
+                legal_mask: vec![true],
+                cand_indices: Vec::new(),
+                cand_members: Vec::new(),
+                cand_refs: Vec::new(),
+                priv_rows: Vec::new(),
+                temperature: 1.0,
+                greedy: false,
+                with_value: true,
+                capacity_tokens: cap_tokens,
+            });
+        }
+    }
+    let wait = PendingBoundaryWait {
+        fight_key: frames.fight_key,
+        need_before,
+        need_after,
+        v_before: None,
+        v_after: None,
+        continuation,
+    };
+    Ok((wait, pendings))
 }
 
 fn finish_active_run(
@@ -460,6 +547,10 @@ fn advance_run(
             }
         };
 
+        let resumed_mid = run.resumed_after_boundary;
+        run.resumed_after_boundary = false;
+
+        if !resumed_mid {
         let boundary = sf
             .frame
             .get("boundary")
@@ -551,8 +642,63 @@ fn advance_run(
 
         if boundary == "terminal" {
             run.fights.finish(victory_val);
+            if let Some(ref mut fl) = run.fight_log {
+                fl.ended(&sf.frame, victory_val);
+            }
+            let out_str = if run.job.resume.is_some() || run.job.until_act.is_some() {
+                Some(if victory_val { "win" } else { "loss" })
+            } else {
+                None
+            };
+            let inline_bnd = run.cfg.inline_boundary_values;
+            let pd = run.cfg.policy_digest.clone();
+            let keep_ctx = run.cfg.keep_shard_frames;
             if let Some(ref mut bnd) = run.boundaries {
-                if let Err(e) = bnd.finish(engine, !victory_val, victory_val, vitals(&sf.frame).0) {
+                if inline_bnd {
+                    match bnd.finish_inline(
+                        engine,
+                        !victory_val,
+                        victory_val,
+                        vitals(&sf.frame).0,
+                        &pd,
+                        keep_ctx,
+                    ) {
+                        Ok(Some(frames)) => {
+                            match build_boundary_pendings(
+                                worker_id,
+                                slot_id,
+                                assets,
+                                cache,
+                                shared,
+                                frames,
+                                BoundaryContinuation::FinishTerminal {
+                                    victory: victory_val,
+                                    outcome: out_str,
+                                    timed_out: false,
+                                },
+                            ) {
+                                Ok((wait, pendings)) => {
+                                    return AdvanceResult::NeedBoundary(run, wait, pendings);
+                                }
+                                Err(e) => {
+                                    return AdvanceResult::Finished(finish_active_run(
+                                        shared, assets, *run, "error", None, None, None, false,
+                                        Some(&e), None, None, None,
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return AdvanceResult::Finished(finish_active_run(
+                                shared, assets, *run, "error", None, None, None, false,
+                                Some(&e), None, None, None,
+                            ));
+                        }
+                    }
+                } else if let Err(e) =
+                    bnd.finish(engine, !victory_val, victory_val, vitals(&sf.frame).0)
+                {
                     return AdvanceResult::Finished(finish_active_run(
                         shared,
                         assets,
@@ -569,14 +715,6 @@ fn advance_run(
                     ));
                 }
             }
-            if let Some(ref mut fl) = run.fight_log {
-                fl.ended(&sf.frame, victory_val);
-            }
-            let out_str = if run.job.resume.is_some() || run.job.until_act.is_some() {
-                Some(if victory_val { "win" } else { "loss" })
-            } else {
-                None
-            };
             return AdvanceResult::Finished(finish_active_run(
                 shared,
                 assets,
@@ -624,9 +762,6 @@ fn advance_run(
                 run.initial_reward += defeat;
             }
             run.fights.finish(false);
-            if let Some(ref mut bnd) = run.boundaries {
-                let _ = bnd.finish(engine, true, false, None);
-            }
             if let Some(ref mut fl) = run.fight_log {
                 fl.ended(&sf.frame, false);
             }
@@ -635,6 +770,42 @@ fn advance_run(
             } else {
                 None
             };
+            let inline_bnd = run.cfg.inline_boundary_values;
+            let pd = run.cfg.policy_digest.clone();
+            let keep_ctx = run.cfg.keep_shard_frames;
+            if let Some(ref mut bnd) = run.boundaries {
+                if inline_bnd {
+                    if let Ok(Some(frames)) =
+                        bnd.finish_inline(engine, true, false, None, &pd, keep_ctx)
+                    {
+                        match build_boundary_pendings(
+                            worker_id,
+                            slot_id,
+                            assets,
+                            cache,
+                            shared,
+                            frames,
+                            BoundaryContinuation::FinishTerminal {
+                                victory: false,
+                                outcome: out_str,
+                                timed_out: true,
+                            },
+                        ) {
+                            Ok((wait, pendings)) => {
+                                return AdvanceResult::NeedBoundary(run, wait, pendings);
+                            }
+                            Err(e) => {
+                                return AdvanceResult::Finished(finish_active_run(
+                                    shared, assets, *run, "error", None, None, None, false,
+                                    Some(&e), None, None, None,
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    let _ = bnd.finish(engine, true, false, None);
+                }
+            }
             return AdvanceResult::Finished(finish_active_run(
                 shared,
                 assets,
@@ -663,9 +834,51 @@ fn advance_run(
             });
         }
         if run.fights.won {
+            let inline_bnd = run.cfg.inline_boundary_values;
+            let pd = run.cfg.policy_digest.clone();
+            let keep_ctx = run.cfg.keep_shard_frames;
+            let won_run = run.ledger.outcome() == Some(true);
             if let Some(ref mut bnd) = run.boundaries {
-                let won_run = run.ledger.outcome() == Some(true);
-                if let Err(e) = bnd.finish(engine, false, won_run, vitals(&sf.frame).0) {
+                if inline_bnd {
+                    match bnd.finish_inline(
+                        engine,
+                        false,
+                        won_run,
+                        vitals(&sf.frame).0,
+                        &pd,
+                        keep_ctx,
+                    ) {
+                        Ok(Some(frames)) => {
+                            match build_boundary_pendings(
+                                worker_id,
+                                slot_id,
+                                assets,
+                                cache,
+                                shared,
+                                frames,
+                                BoundaryContinuation::ContinueMidRun,
+                            ) {
+                                Ok((wait, pendings)) => {
+                                    run.current_frame = Some(sf);
+                                    return AdvanceResult::NeedBoundary(run, wait, pendings);
+                                }
+                                Err(e) => {
+                                    return AdvanceResult::Finished(finish_active_run(
+                                        shared, assets, *run, "error", None, None, None, false,
+                                        Some(&e), None, None, None,
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return AdvanceResult::Finished(finish_active_run(
+                                shared, assets, *run, "error", None, None, None, false,
+                                Some(&e), None, None, None,
+                            ));
+                        }
+                    }
+                } else if let Err(e) = bnd.finish(engine, false, won_run, vitals(&sf.frame).0) {
                     return AdvanceResult::Finished(finish_active_run(
                         shared,
                         assets,
@@ -683,6 +896,7 @@ fn advance_run(
                 }
             }
         }
+        } // end if !resumed_mid
 
         let (act, floor, length) = stand_split(&sf);
         let phase = sf.frame["public"]["phase"]
@@ -1076,6 +1290,7 @@ fn advance_run(
         run.cur_with_value = with_value;
 
         let pending = PendingDecision {
+            kind: PendingKind::Policy,
             worker_id,
             slot_id,
             obs,
@@ -1119,6 +1334,69 @@ fn worker_thread_main(
                 WorkerReply::Shutdown => return,
                 WorkerReply::NewRound => {
                     // Nothing special needed; loop will grab jobs below
+                }
+                WorkerReply::BoundaryValue {
+                    slot_id,
+                    is_after,
+                    value,
+                } => {
+                    let prev = std::mem::replace(&mut slots[slot_id].state, SlotState::Idle);
+                    if let SlotState::WaitingBoundary(mut run, mut wait) = prev {
+                        if is_after {
+                            wait.v_after = Some(value);
+                        } else {
+                            wait.v_before = Some(value);
+                        }
+                        let ready = (!wait.need_before || wait.v_before.is_some())
+                            && (!wait.need_after || wait.v_after.is_some());
+                        if !ready {
+                            slots[slot_id].state = SlotState::WaitingBoundary(run, wait);
+                        } else {
+                            if let Some(ref mut bnd) = run.boundaries {
+                                bnd.set_inline_values(
+                                    &wait.fight_key,
+                                    wait.v_before,
+                                    wait.v_after,
+                                );
+                            }
+                            match wait.continuation {
+                                BoundaryContinuation::ContinueMidRun => {
+                                    run.resumed_after_boundary = true;
+                                    slots[slot_id].state = SlotState::Ready(run);
+                                }
+                                BoundaryContinuation::FinishTerminal {
+                                    victory,
+                                    outcome,
+                                    timed_out,
+                                } => {
+                                    let payload = finish_active_run(
+                                        &shared,
+                                        &shared.assets,
+                                        *run,
+                                        "complete",
+                                        Some(victory),
+                                        outcome,
+                                        None,
+                                        timed_out,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                    shared.prof.n_runs.fetch_add(1, Ordering::Relaxed);
+                                    shared.completed.lock().unwrap().push_back(payload);
+                                    let rem =
+                                        shared.active_jobs.fetch_sub(1, Ordering::AcqRel) - 1;
+                                    if rem == 0 {
+                                        shared.gpu_cv.notify_one();
+                                    }
+                                    if cache.rules.len() > 8192 {
+                                        cache.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 WorkerReply::CrystalChoice {
                     slot_id,
@@ -1371,6 +1649,14 @@ fn worker_thread_main(
                         let mut gq = shared.gpu_q.lock().unwrap();
                         gq.decisions.push_back(pending);
                         shared.waiting_gpu_slots.fetch_add(1, Ordering::Release);
+                        shared.gpu_cv.notify_one();
+                    }
+                    AdvanceResult::NeedBoundary(run, wait, pendings) => {
+                        let n_p = pendings.len();
+                        slots[s].state = SlotState::WaitingBoundary(run, wait);
+                        let mut gq = shared.gpu_q.lock().unwrap();
+                        gq.decisions.extend(pendings);
+                        shared.waiting_gpu_slots.fetch_add(n_p, Ordering::Release);
                         shared.gpu_cv.notify_one();
                     }
                     AdvanceResult::NeedCrystal(run, req) => {
@@ -1661,6 +1947,7 @@ impl NativePool {
                 legal_mask: &d.legal_mask,
                 temperature: d.temperature,
                 with_value: d.with_value,
+                is_boundary: d.kind != PendingKind::Policy,
                 priv_rows: &d.priv_rows,
             })
             .collect();
@@ -1758,6 +2045,19 @@ impl NativePool {
 
         for (r, d) in batch.into_iter().enumerate() {
             let row_slice = &table_f32[r * total_cols..(r + 1) * total_cols];
+            if d.kind != PendingKind::Policy {
+                let val = if scalar_cols >= 4 {
+                    row_slice[3] as f64
+                } else {
+                    f64::NAN
+                };
+                self.shared.inboxes[d.worker_id].push(WorkerReply::BoundaryValue {
+                    slot_id: d.slot_id,
+                    is_after: d.kind == PendingKind::BoundaryAfter,
+                    value: val,
+                });
+                continue;
+            }
             let mut slot_idx = row_slice[0] as usize;
             let mut log_prob = row_slice[1] as f64;
             let mut base_log_prob = row_slice[2] as f64;
