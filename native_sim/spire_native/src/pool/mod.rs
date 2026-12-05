@@ -1544,11 +1544,13 @@ fn worker_thread_main(
                                 first_priv_rows: Vec::new(),
                                 has_policy_step: false,
                             };
+                            if keep_step_frame || (run.cfg.keep_obs_cache && (run.combat_frames || fight.is_none())) {
+                                m.first_priv_rows = priv_rows;
+                            }
                             if keep_step_frame {
                                 let t_dg = Instant::now();
                                 m.first_digest_info = first_digest_info;
                                 m.first_player_round = extract_player_round(&sf.frame);
-                                m.first_priv_rows = priv_rows;
                                 shared.prof.digest_ns.fetch_add(t_dg.elapsed().as_nanos() as u64, Ordering::Relaxed);
                             }
                             run.macros.push(m);

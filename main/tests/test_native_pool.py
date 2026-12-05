@@ -638,4 +638,57 @@ def test_practice_entry_cache_parity_and_fallback(tmp_path, monkeypatch):
     assert all("public_value" in c and "aux_p_win" in c for c in chosen)
 
 
+def test_native_samplers_shard_frames_false_preserves_priv_rows(tmp_path):
+    """Skipping JSON shards (`shard_frames=False`) must still write non-empty privileged rows
+    into SPOC1 `obs-cache` identical to `shard_frames=True` so asymmetric combat critic replay
+    does not lose its privileged cross-attention tower."""
+    import numpy as np
+    from main.data.obs_cache import ObsCacheReader
+    from main.play.groups import WaveWriter
+    from main.play.rollout import RolloutRunner, SEGMENTS
+
+    model, vocab = _tiny_policy(asymmetric_value=True, seed=19)
+    model.eval()
+    runner = RolloutRunner(
+        model,
+        vocab,
+        precision="fp32",
+        ascension=9,
+        max_steps=40,
+        two_chain=True,
+        value_boundaries=True,
+        greedy_fights=False,
+    )
+    jobs = [
+        ("Ironclad", {"seed": "priv-ic", "run_id": "priv-ic", "group": "priv-ic", "until_act": 2}, None),
+    ]
+    base_layout = dict(SEGMENTS, combat_frames=True, fight_entries=False, entry_saves=False)
+
+    dirs = {}
+    for sf in (True, False):
+        d = tmp_path / f"sf-{sf}"
+        writer = WaveWriter(d, fight_entries=False, async_io=False)
+        try:
+            with NativeSamplers(model, vocab, engines=1, threads=1, max_batch=4) as pool:
+                pool.collect(
+                    runner,
+                    jobs,
+                    sample=False,
+                    on_run=lambda _, r: writer.add(r),
+                    layout=dict(base_layout, shard_frames=sf),
+                )
+        finally:
+            writer.close_files()
+        dirs[sf] = d
+
+    ref = ObsCacheReader([dirs[True]]).read_run("priv-ic", vocab)
+    fast = ObsCacheReader([dirs[False]]).read_run("priv-ic", vocab)
+    assert ref is not None and fast is not None
+    assert ref.arrays["priv_rows"].shape[0] > 0
+    assert fast.arrays["priv_rows"].shape == ref.arrays["priv_rows"].shape
+    assert np.array_equal(fast.arrays["priv_offsets"], ref.arrays["priv_offsets"])
+    assert np.array_equal(fast.arrays["priv_rows"], ref.arrays["priv_rows"])
+
+
+
 
