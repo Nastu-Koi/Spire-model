@@ -1497,6 +1497,15 @@ def test_fit_epochs_streams_shards_once_and_replays_cached_batches(tmp_path, mon
     assert all(r["distinct_decisions"] == 8 and r["optimizer_steps"] == 2 for r in reports)
     assert agent.updates == 4
 
+    # Above MAX_CACHED_EPOCH_DECISIONS, fit_epochs re-streams each epoch instead of pinning shm tensors.
+    stream_calls = 0
+    monkeypatch.setattr(gae, "MAX_CACHED_EPOCH_DECISIONS", 4)
+    reports_restream = gae.fit_epochs(agent, {"wave": wave}, epochs=2, clip=0.2, window_shards=1, seed="ep2")
+    assert stream_calls == 2
+    assert len(reports_restream) == 2
+    assert all(r["distinct_decisions"] == 8 and r["optimizer_steps"] == 2 for r in reports_restream)
+    assert agent.updates == 8
+
 
 def test_phase_critic_cross_attention_and_aux_combat_head():
     import torch

@@ -179,6 +179,11 @@ DECODE_WORKERS = 16
 
 GAE_SCALARS_FILE = "gae-scalars.jsonl.gz"
 
+# Above this per-epoch decision count, re-stream each PPO epoch instead of holding all
+# /dev/shm-backed Replay tensors in `cached` across epochs (393k decisions at 262k batch
+# would otherwise pin >32 GB in /dev/shm simultaneously).
+MAX_CACHED_EPOCH_DECISIONS = 200_000
+
 
 def _extract_run_scalars(run, reward_version):
     key = run["run_id"]
@@ -505,7 +510,7 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
         rank_keys = set(table)
     local_accumulate = step_size // (pack_size * ctx.world_size)
     weigh = with_advantages(table, "two_chain", 1., targets=targets, aux=aux_targets or None)
-    cached = [] if epochs > 1 else None
+    cached = [] if epochs > 1 and size <= MAX_CACHED_EPOCH_DECISIONS else None
     order = None
     rng = random.Random(seed) if seed is not None else random
     reports = []
@@ -513,7 +518,7 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
     try:
         for epoch in range(epochs):
             seen = set()
-            if epoch == 0:
+            if epoch == 0 or cached is None:
                 replay = stream(data, learner.vocabulary, stream_cfg, window_shards=window_shards, shuffle=True,
                                 weights=weights, include=rank_keys)
 
@@ -526,9 +531,11 @@ def fit_epochs(learner, waves, *, epochs, clip, window_shards, seed=None, target
                                 raise ValueError("Incomplete or duplicate decision in PPO replay")
                             seen.update(items)
                             weighted = weigh(batch)[0]
+                            batch = None
                             if cached is not None:
                                 cached.append(weighted)
                             yield weighted
+                            weighted = None
                     finally:
                         replay.close()
             else:
