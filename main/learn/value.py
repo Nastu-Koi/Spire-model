@@ -592,6 +592,7 @@ def warmup_value_checkpoint(
     from main.learn.trainer import Learner
     from main.network.critic import PhaseCritic
     from main.network.model import ValueHead
+    from main.play.native_pool import NativeSamplers, is_native_rust_engine
     from main.play.rollout import RolloutRunner, policy_digest
     from main.play.sampling import Samplers, bias_budget
 
@@ -658,7 +659,11 @@ def warmup_value_checkpoint(
     wave_dirs = []
     collected = 0
     slot = 0
-    with Samplers(engine_factory, model, learner.vocabulary, engines=workers, bias_budget=bias_budget(model.config)) as pool:
+    with (
+        NativeSamplers(model, learner.vocabulary, engines=workers, bias_budget=bias_budget(model.config))
+        if is_native_rust_engine(engine_root)
+        else Samplers(engine_factory, model, learner.vocabulary, engines=workers, bias_budget=bias_budget(model.config))
+    ) as pool:
         while collected < target_decisions:
             slot += 1
             seeds = round_seeds(f"{seed_root}:warmup", slot, runs_per_wave, excluded, list(characters))

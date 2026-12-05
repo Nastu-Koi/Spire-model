@@ -59,3 +59,12 @@ A10 双链按幕分段时，目标幕的第一个地图决策作为下一段起�
 A10/A9 战斗练习池保留当前轮及前两轮整局入场存档，以当前模型的公开价值（开启 `TrainConfig.practice_use_aux=true` 时，在公开入场帧用单常量锚点激活 `PhaseCritic.tower` 读出 `aux_p_win`）按 `(character, act, kind)` 分层排序并按分箱实测胜率校准（样本不足 12 场时依次回退至 `(act, kind)` 与 `kind`）。相同分值共享一个校准概率。普通练习在剔除低胜率尾部后按池中可用角色均分名额（缺额由其他角色补足），并在各角色内混合 95% 不确定性权重（默认按 $[\hat{p}(1-\hat{p})]^3$、Boss 2×/精英 1.5×；启用 `aux_p_win` 校准时按 $[\hat{p}(1-\hat{p})]^2$、Boss 2×/精英 2.5×）和 5% 均匀抽样保底。二号 Boss 有可用存档时占 10% 名额，先按遭遇近期败率平方选遭遇，再抽对应存档。每轮预先保存所选局面、胜率与新种子，重启复用同一计划。开发报告记录各幕到达次数、双 Boss 链和第二战各自的入场次数与胜率。
 
 A10 的采样进程将特权观测编码为有序整数行，并随 `RolloutRunner` 对新鲜引擎帧使用 `clean_frame(..., copy_metadata=False)` 跳过冗余元数据深拷贝；`entity_fields` 按 `fields_of` 实际读取字段建缓存键使同内容不同 `ref` 的卡牌副本共享同一 `FieldRow`。收集进程在批内有价值请求时对全批填充 `int32` 特权行并随 `wire.unpack` 同包异步送入设备。策略读取公开观测，价值头单独消费对应的特权行。采样进程在写出训练波分片（`packed_line` 采用 `orjson` 与 level-1 gzip 流式压缩）的同时，向 `encode_run_cache` 传递轻量 `step_meta`（避免重复解压解析步骤帧）与已编码的 `priv_by_decision` 并复用 `FieldRow` 缓存的 16 字节摘要，直接将本局公开观测、去重后的字段行与效果程序、合法动作掩码、标签、采样分布和特权行压缩为每局紧凑二进制块（`main/data/obs_cache.py`，`obs-cache/` 旁路与 `index.jsonl`），随 `WaveWriter` 原子追加并在多卡 `merge_rank_waves` 时通过硬链接与索引重映射合并。
+
+## 进程内 Rust 原生采样池
+
+当 CLI 传入 `--native-rust`（或 `--engine-root native-rust`）时，`iterate`、`ppo`、`async_ppo`、`warmup-value`、`evaluate`、`fight-eval` 与 `compare_a10_checkpoints` 切换至 `main/play/native_pool.py` 的 `NativeSamplers` 与 `NativeRustEngine`（驱动 `native_sim/target/campaign/release/libspire_native.so`，由 `native_sim/tools/build_campaign.py --offline` 构建）。
+
+- **全链路进程内化**：OS 线程池（`mimalloc` + `local_dynamic_tls`）直接在 Rust 内执行 `spire-campaign` 模拟器、公开态投影（`sim/`，支持 A9 五角色与 A10 六角色含愚者，并补齐 `FromSimpleGrid` 同 ID 异属性卡牌按完整 `offered_face` + `selection_sort_key` 排序）、纯 Rust v7 编码与 `turn_preview`（`enc/`）、`SplitFrame` 静态牌组/地图零拷贝复用、单趟紧凑 JSON 拼接与硬件 SHA-NI `frame_key` 摘要、以及离主线程的 `SPOC1` `obs-cache` / `digest` / `gae_scalars` / gzip 分片打包。
+- **零拷贝三缓冲 pinned-host 合批与 GPU 路由表**：工作线程将已编码的 `TableBatch` 索引、`edges`/`bindings` 与新增行/程序写入三缓冲 pinned-host 槽位，Python 仅按偏移构造张量视图并异步 H2D 送入 `PolicyNetwork` CUDA Graphs；`main/network/model.py` 在 `EncoderTables` 中以连续 GPU 路由表（`put_route` / `route_buffers`）与双缓冲 pinned staging 替代逐批 `torch.stack` 与同步 H2D。
+- **GAE 战前地图估值**：`FightTargets` 在 `--native-rust` 下使用 `NativeRustEngine`（`sim_resume_packet("value_map", ...)`），不依赖 `.NET AlphaEngine` 进程。
+

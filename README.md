@@ -29,6 +29,7 @@ A10 使用一个共享主干和战斗、局外两组动作头与价值头。蒸�
 | `public_history/` | 无头与 Steam 共用的公开历史状态机（[env](docs/implementation/env.md#公开历史c)） |
 | `steam_takeover/` | Steam Mod：实机接管的控制桥接（[steam](docs/implementation/steam.md)） |
 | `alpha_host/` | AlphaDefect v0.114.0 原生无头引擎适配宿主（由 `scripts/build_alpha_host.py` 构建） |
+| `native_sim/` | 进程内 Rust 模拟器、公开态投影、纯 Rust v7 编码器与多线程采样池 `libspire_native.so`（[play](docs/implementation/play.md#进程内-rust-原生采样池)） |
 | `configs/` | 结构7模型与训练配置（`rtxpro6000.json`、`rtxpro6000-a0.json`、`rtxpro6000-a9.json`）及显式学习率文件 |
 
 源码、测试夹具、配置与文档入库；`data/`、`runs/`、`checkpoints/`、`build/` 和第三方 DLL 不入库。以下命令都在仓库根目录运行；`--device` 是 `python -m main` 的参数，要写在子命令前（默认 `cpu`）。
@@ -53,6 +54,15 @@ python scripts/build_alpha_host.py --game-dir "$GAME_DIR"
 ```
 
 Steam Mod 按 [steam](docs/implementation/steam.md) 从游戏原始程序集单独构建。原 `combat_solver_cli/` 已退役删除，后续树搜索与 MCTS 求解方向归口至独立 Rust 模拟器 `../Spire-simulator/src/search.rs`。
+
+可选使用进程内 Rust 采样池（`libspire_native.so`）替代 `.NET AlphaEngine + JSON IPC + Python 编码` 管线，支持 A9 与 A10（含愚者）：
+
+```bash
+python native_sim/tools/build_campaign.py --offline          # 构建 native_sim/target/campaign/release/libspire_native.so
+python native_sim/tools/build_campaign.py --offline --test   # 运行 spire-campaign 与 spire-native Rust 单测
+```
+
+在 `iterate`、`warmup-value`、`evaluate`、`fight-eval` 上附加 `--native-rust`（或 `--engine-root native-rust`）即可启用 `NativeSamplers` 与 `NativeRustEngine`（`--workers` 控制并发槽位，`--processes` 控制 Rust 工作线程数，建议 RTX PRO 6000 / 16 核机器用 `--workers 256 --processes 32`）。
 
 ## 测试
 

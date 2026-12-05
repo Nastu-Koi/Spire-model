@@ -70,6 +70,11 @@ def parser():
     x.add_argument("--processes", type=int)
     x.add_argument("--max-steps", type=int, default=10000)
     x.add_argument("--engine-root")
+    x.add_argument(
+        "--native-rust",
+        action="store_true",
+        help="Use the in-process Rust simulator + encoder pool (equivalent to --engine-root native-rust)",
+    )
     x.add_argument("--batch", type=int, default=1024)
     x.add_argument("--window-shards", type=int, default=8)
     x.add_argument("--clip", type=float, default=0.2)
@@ -174,6 +179,11 @@ def parser():
     x.add_argument("--allow-low-value-ev", action="store_true")
     x.add_argument("--workers", type=int, default=64)
     x.add_argument("--engine-root")
+    x.add_argument(
+        "--native-rust",
+        action="store_true",
+        help="Use the in-process Rust simulator + encoder pool (equivalent to --engine-root native-rust)",
+    )
     x.add_argument("--exclude-seeds", nargs="*", default=EXCLUDED_SEEDS)
 
     x = sub.add_parser(
@@ -199,6 +209,11 @@ def parser():
         help="Precision of the network's global layers: bf16 (autocast) or fp32; default the checkpoint's",
     )
     x.add_argument("--engine-root")
+    x.add_argument(
+        "--native-rust",
+        action="store_true",
+        help="Use the in-process Rust simulator + encoder pool (equivalent to --engine-root native-rust)",
+    )
     x.add_argument("--output", required=True)
     x.add_argument("--max-steps", type=int, default=10000)
     x.add_argument(
@@ -281,6 +296,11 @@ def parser():
         help="Play only the set's fights of these characters",
     )
     x.add_argument("--engine-root")
+    x.add_argument(
+        "--native-rust",
+        action="store_true",
+        help="Use the in-process Rust simulator + encoder pool (equivalent to --engine-root native-rust)",
+    )
     x.add_argument(
         "--output",
         required=True,

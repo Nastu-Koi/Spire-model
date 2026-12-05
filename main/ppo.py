@@ -31,6 +31,7 @@ from main.network.model import PolicyNetwork
 from main.network.checkpoint import archive_checkpoint
 from main.play.evaluation import compare_a10_checkpoints
 from main.play.groups import WaveWriter, merge_rank_waves, start_jobs
+from main.play.native_pool import NativeRustEngine, NativeSamplers, is_native_rust_engine
 from main.play.rollout import RolloutRunner, SEGMENTS, policy_digest, write_run
 from main.play.sampling import Samplers, bias_budget
 
@@ -442,10 +443,24 @@ def _run(output, settings, device, checkpoints, iterations, denoise, *, dist_ctx
             actor.enable_compile(cfg.compile_model)
         prefetch = next_runner = None
         training_resumed = training_finished = 0.
+        use_native = is_native_rust_engine(settings.engine_root)
+        engine_factory = (
+            (lambda: NativeRustEngine(privileged=True))
+            if use_native
+            else (lambda: AlphaEngine(root=settings.engine_root, privileged=True))
+        )
         pool = (
             stack.enter_context(
-                Samplers(
-                    lambda: AlphaEngine(root=settings.engine_root, privileged=True),
+                NativeSamplers(
+                    actor,
+                    learner.vocabulary,
+                    engines=settings.workers,
+                    processes=settings.processes,
+                    bias_budget=bias_budget(learner.model.config),
+                )
+                if use_native
+                else Samplers(
+                    engine_factory,
                     actor,
                     learner.vocabulary,
                     engines=settings.workers,
@@ -460,7 +475,7 @@ def _run(output, settings, device, checkpoints, iterations, denoise, *, dist_ctx
             start_replay_server()
             workers = {"workers": max(4, VALUE_READ_ENGINES // dist_ctx.world_size)} if dist_ctx.is_distributed else {}
             scorer = FightTargets(actor, learner.vocabulary, stack,
-                                  engine_factory=lambda: AlphaEngine(root=settings.engine_root, privileged=True), **workers)
+                                  engine_factory=engine_factory, **workers)
             if cfg.async_collection:
                 executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
                 stack.callback(executor.shutdown, wait=True, cancel_futures=True)

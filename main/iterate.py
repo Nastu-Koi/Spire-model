@@ -486,9 +486,14 @@ class Driver:
             )
         )
         if engine is None:
-            from main.env.engine import AlphaEngine
+            from main.play.native_pool import NativeRustEngine, is_native_rust_engine
 
-            engine = lambda: AlphaEngine(root=settings.engine_root)  # noqa: E731
+            if is_native_rust_engine(settings.engine_root):
+                engine = lambda: NativeRustEngine(privileged=True)  # noqa: E731
+            else:
+                from main.env.engine import AlphaEngine
+
+                engine = lambda: AlphaEngine(root=settings.engine_root)  # noqa: E731
         self.base_engine = engine
         from main.play.potion_points import DISABLED, PointEngine
 
@@ -1431,14 +1436,25 @@ class Driver:
             self.open_values()
             # Forked now, the processes share the heap of a policy just loaded; forked after an
             # update, each copies page by page the trainer's heap it allocates in.
-            self.pool = Samplers(
-                self.engine,
-                self.learner.model,
-                self.learner.vocabulary,
-                engines=self.settings.workers,
-                processes=self.settings.processes,
-                bias_budget=bias_budget(self.learner.model.config),
-            )
+            from main.play.native_pool import NativeSamplers, is_native_rust_engine
+
+            if is_native_rust_engine(self.settings.engine_root):
+                self.pool = NativeSamplers(
+                    self.learner.model,
+                    self.learner.vocabulary,
+                    engines=self.settings.workers,
+                    processes=self.settings.processes,
+                    bias_budget=bias_budget(self.learner.model.config),
+                )
+            else:
+                self.pool = Samplers(
+                    self.engine,
+                    self.learner.model,
+                    self.learner.vocabulary,
+                    engines=self.settings.workers,
+                    processes=self.settings.processes,
+                    bias_budget=bias_budget(self.learner.model.config),
+                )
             if self.settings.ranked_combat and not self.resumed:
                 self.prepare()
             self.history.status("running", updates=self.learner.updates)

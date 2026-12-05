@@ -20,3 +20,4 @@ obj/
 /.scratch
 /docs/agents
 /.aws
+/native_sim/target/

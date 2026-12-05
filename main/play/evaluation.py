@@ -325,8 +325,9 @@ def compare_a10_checkpoints(directory, starting, trained, device, settings, *, b
     from main.env.engine import AlphaEngine
     from main.env.seeds import validate_evaluation_seeds
     from main.network.checkpoint import load_model
+    from main.play.native_pool import NativeSamplers, is_native_rust_engine
     from main.play.rollout import RolloutRunner, SUMMARY_RUNS, write_run
-    from main.play.sampling import Samplers
+    from main.play.sampling import Samplers, bias_budget
 
     directory = Path(directory)
     seeds = json.loads(Path(settings.dev_seeds).read_text())
@@ -365,8 +366,23 @@ def compare_a10_checkpoints(directory, starting, trained, device, settings, *, b
             elapsed = json.loads(timing.read_text()) if timing.exists() else dict(seconds=0., decisions=0)
             if todo:
                 start = time.monotonic()
-                with Samplers(lambda: AlphaEngine(root=settings.engine_root), model, vocabulary,
-                              engines=settings.workers, processes=settings.processes) as pool:
+                with (
+                    NativeSamplers(
+                        model,
+                        vocabulary,
+                        engines=settings.workers,
+                        processes=settings.processes,
+                        bias_budget=bias_budget(model.config),
+                    )
+                    if is_native_rust_engine(settings.engine_root)
+                    else Samplers(
+                        lambda: AlphaEngine(root=settings.engine_root),
+                        model,
+                        vocabulary,
+                        engines=settings.workers,
+                        processes=settings.processes,
+                    )
+                ) as pool:
                     pool.collect(runner, todo, sample=False, layout=SUMMARY_RUNS)
                 elapsed["seconds"] += time.monotonic() - start
                 elapsed["decisions"] += sum(json.loads(job[2].read_text())["policy_macros"] for job in todo)

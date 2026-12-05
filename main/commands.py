@@ -14,8 +14,9 @@ from main.env.seeds import validate_evaluation_seeds
 from main.learn.trainer import Learner
 from main.network.checkpoint import checkpoints_for
 from main.play.evaluation import compare_evaluations, evaluate_runs
+from main.play.native_pool import NativeSamplers, is_native_rust_engine
 from main.play.rollout import SUMMARY_RUNS, RolloutRunner, collect_round
-from main.play.sampling import Samplers
+from main.play.sampling import Samplers, bias_budget
 
 
 def emit(value):
@@ -45,10 +46,11 @@ def run_iterate(args, runtime):
     dev = args.dev_seeds or saved.get("dev_seeds") or ("configs/dev-a10-six.json" if "Fool" in characters else
         "configs/seeds/seeds-dev-defect-500.json" if characters == ["Defect"] else
         "configs/seeds/seeds-dev.json")
+    engine_root = "native-rust" if getattr(args, "native_rust", False) and not args.engine_root else args.engine_root
     common = dict(checkpoint=checkpoint, distill_run=distill, config=args.config,
                   runs_per_character=(args.runs_per_character if args.runs_per_character is not None else saved.get("runs_per_character", 320)),
                   characters=characters, seed_root=args.seed_root, exclude_seeds=args.exclude_seeds, workers=args.workers,
-                  processes=args.processes, max_steps=args.max_steps, engine_root=args.engine_root, ascensions=[ascension, ascension],
+                  processes=args.processes, max_steps=args.max_steps, engine_root=engine_root, ascensions=[ascension, ascension],
                   window_shards=args.window_shards, learning_rates=args.learning_rates, clip=args.clip, dev_seeds=dev,
                   fight_groups=args.fight_groups if args.fight_groups is not None else saved.get("fight_groups", 64))
     if asymmetric or args.fresh_dense:
@@ -159,13 +161,24 @@ def run_evaluate(args, runtime):
             temperatures=learner.config.temperatures,
             iteration=None,
         )
+        engine_root = "native-rust" if getattr(args, "native_rust", False) and not args.engine_root else args.engine_root
         began = time.monotonic()
-        with Samplers(
-            lambda: AlphaEngine(root=args.engine_root),
-            learner.model,
-            learner.vocabulary,
-            engines=args.workers,
-            processes=args.processes,
+        with (
+            NativeSamplers(
+                learner.model,
+                learner.vocabulary,
+                engines=args.workers,
+                processes=args.processes,
+                bias_budget=bias_budget(learner.model.config),
+            )
+            if is_native_rust_engine(engine_root)
+            else Samplers(
+                lambda: AlphaEngine(root=engine_root),
+                learner.model,
+                learner.vocabulary,
+                engines=args.workers,
+                processes=args.processes,
+            )
         ) as samplers:
             paths = collect_round(
                 samplers, runner, local_seeds, directory, sample=False, layout=SUMMARY_RUNS
@@ -275,13 +288,24 @@ def run_fight_eval(args, runtime):
         iteration=None,
     )
     temperature = learner.config.temperatures["combat"]
+    engine_root = "native-rust" if getattr(args, "native_rust", False) and not args.engine_root else args.engine_root
     began = time.monotonic()
-    with Samplers(
-        lambda: CliEngine(root=args.engine_root),
-        learner.model,
-        learner.vocabulary,
-        engines=args.workers,
-        processes=args.processes,
+    with (
+        NativeSamplers(
+            learner.model,
+            learner.vocabulary,
+            engines=args.workers,
+            processes=args.processes,
+            bias_budget=bias_budget(learner.model.config),
+        )
+        if is_native_rust_engine(engine_root)
+        else Samplers(
+            lambda: CliEngine(root=engine_root),
+            learner.model,
+            learner.vocabulary,
+            engines=args.workers,
+            processes=args.processes,
+        )
     ) as samplers:
         rows = play_set(samplers, runner, fights, temperature=temperature)
         timing = samplers.timing
@@ -386,6 +410,7 @@ def run_play_steam(args, runtime):
 def run_warmup_value(args, runtime):
     from main.learn.value import warmup_value_checkpoint
 
+    engine_root = "native-rust" if getattr(args, "native_rust", False) and not args.engine_root else args.engine_root
     emit(
         warmup_value_checkpoint(
             args.checkpoint,
@@ -403,7 +428,7 @@ def run_warmup_value(args, runtime):
             min_combat_ev=args.min_combat_ev,
             allow_low_value_ev=args.allow_low_value_ev,
             workers=args.workers,
-            engine_root=args.engine_root,
+            engine_root=engine_root,
             exclude_seeds=args.exclude_seeds,
             save_checkpoint_path=args.save_checkpoint,
         )

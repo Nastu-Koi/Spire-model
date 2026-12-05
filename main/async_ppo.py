@@ -53,6 +53,7 @@ from main.network.checkpoint import archive_checkpoint
 from main.network.config import LearningRates, ModelConfig, TrainConfig
 from main.network.model import PolicyNetwork
 from main.play.evaluation import compare_a10_checkpoints
+from main.play.native_pool import NativeRustEngine, NativeSamplers, is_native_rust_engine
 from main.play.rollout import RolloutRunner, policy_digest, write_run
 from main.play.sampling import Samplers, bias_budget
 from main.ppo import (
@@ -233,7 +234,15 @@ def run_actor(output, settings, device, iterations, *, ipc_dir, max_lag: int = 1
         rounds = count(last + 1) if iterations is None else range(last + 1, iterations + 1)
         with ExitStack() as stack:
             pool = stack.enter_context(
-                Samplers(
+                NativeSamplers(
+                    actor,
+                    vocabulary,
+                    engines=workers,
+                    processes=settings.processes,
+                    bias_budget=bias_budget(actor.config),
+                )
+                if is_native_rust_engine(settings.engine_root)
+                else Samplers(
                     lambda: AlphaEngine(root=settings.engine_root, privileged=True),
                     actor,
                     vocabulary,
@@ -635,7 +644,11 @@ def _run_learner_loop(
                 learner.model,
                 learner.vocabulary,
                 stack,
-                engine_factory=lambda: AlphaEngine(root=settings.engine_root, privileged=True),
+                engine_factory=(
+                    (lambda: NativeRustEngine(privileged=True))
+                    if is_native_rust_engine(settings.engine_root)
+                    else (lambda: AlphaEngine(root=settings.engine_root, privileged=True))
+                ),
                 **workers,
             )
 
