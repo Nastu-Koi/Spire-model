@@ -320,6 +320,11 @@ def _window_samples(shards, names, weights, include, exclude, combat=None):
 # of two cost a round 15 epoch 3 s more (37 s against 34) for 4 GB less at its peak.
 PACKING_WINDOWS = 2
 
+# Maximum packed logical batches kept in flight (in /dev/shm) by the cached feeder.
+# Each 2,048-row logical batch uses ~180-220 MB of shared memory; capping at 16 bounds
+# peak /dev/shm to ~3 GB while maintaining several seconds of GPU prefetch lookahead.
+CACHED_INFLIGHT_BATCHES = 16
+
 # How long a packer that has sent its last batch is given to exit.
 EXIT_SECONDS = 10
 
@@ -355,10 +360,10 @@ class _Packers:
     these still work, and decode in the meantime: a `DataLoader`'s queues would write
     from threads of its own."""
 
-    def __init__(self, dataset, workers, producers):
+    def __init__(self, dataset, workers, producers, indices=None):
         self.dataset, self.workers = dataset, workers
         self.producers = producers
-        self.owed = set(range(len(dataset)))
+        self.owed = set(range(len(dataset)) if indices is None else indices)
         self.processes = {}
         self._start()
 
@@ -543,7 +548,7 @@ def _pack_remainders(connection, remainders, producers, vocabulary, config, skip
         connection.close()
 
 
-def _feed_cached(connection, producers, directories, run_ids, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False, include=None, combat=None):
+def _feed_cached(connection, producers, directories, run_ids, weights, vocabulary, config, shuffle, seed, skip=None, first_only=False, include=None, combat=None, ack=None):
     """Single forkserver feeder that decodes compact `obs-cache/` blobs once and forks packers."""
     packers = None
     try:
@@ -569,13 +574,35 @@ def _feed_cached(connection, producers, directories, run_ids, weights, vocabular
             workers = min(max(config.loader_workers, 1), 8)
             dataset = _CachedLogicals(items, runs_by_id, vocabulary, config,
                                       None if first_only else skip, first_only=first_only)
-            packers = _Packers(dataset, workers, producers)
-            packers.finish(connection)
+            if ack is None:
+                packers = _Packers(dataset, workers, producers)
+                packers.finish(connection)
+                packers = None
+            else:
+                total = len(dataset)
+                limit = max(1, int(CACHED_INFLIGHT_BATCHES))
+                chunk_size = max(1, min(workers, max(1, limit // 2)))
+                credits = limit
+                for start in range(0, total, chunk_size):
+                    batch_indices = range(start, min(start + chunk_size, total))
+                    need = len(batch_indices)
+                    while credits < need:
+                        try:
+                            ack.recv_bytes()
+                        except (EOFError, OSError):
+                            return
+                        credits += 1
+                    credits -= need
+                    packers = _Packers(dataset, min(workers, need), producers, indices=batch_indices)
+                    packers.finish(connection)
+                    packers = None
     except BaseException:
         _send(connection, ("error", traceback.format_exc()))
     finally:
         if packers is not None:
             packers.end()
+        if ack is not None:
+            ack.close()
         _send(connection, ("done", 0))
         connection.close()
 
@@ -633,18 +660,22 @@ def _stream_cached(shards, vocabulary, config, *, weights, shuffle, skip, first_
         registry = tempfile.TemporaryDirectory(prefix="spire-loader-")
         producers = Path(registry.name)
         receiver, sender = context.Pipe(duplex=False)
+        ack_recv, ack_send = context.Pipe(duplex=False)
         process = None
         try:
             try:
+                kwargs = {k: v for k, v in (("include", include), ("combat", combat)) if v is not None}
+                kwargs["ack"] = ack_recv
                 process = context.Process(
                     target=_feed_cached,
                     args=(sender, producers, directories, run_ids, weights, vocabulary, config,
                           shuffle, random.getrandbits(64), skip, first_only),
-                    kwargs={k: v for k, v in (("include", include), ("combat", combat)) if v is not None},
+                    kwargs=kwargs,
                 )
                 process.start()
             finally:
                 sender.close()
+                ack_recv.close()
             short_batch = None
             while True:
                 ready = wait([receiver], timeout=FEEDER_SILENCE_SECONDS)
@@ -667,15 +698,23 @@ def _stream_cached(shards, vocabulary, config, *, weights, shuffle, skip, first_
                     short_batch = value
                     continue
                 yield value
+                value = None
+                try:
+                    ack_send.send_bytes(b"1")
+                except OSError:
+                    pass
             if short_batch is not None:
                 yield short_batch
+                short_batch = None
             return True
         finally:
+            ack_send.close()
             receiver.close()
             if process is not None:
                 end([process])
             try:
-                _release_shared(entry.name for entry in producers.iterdir())
+                if producers.exists():
+                    _release_shared(entry.name for entry in producers.iterdir())
             finally:
                 registry.cleanup()
 

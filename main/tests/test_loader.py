@@ -552,3 +552,82 @@ def test_pack_cleaned_mutation_preserves_every_replay_tensor(monkeypatch):
                 assert np.asarray(a).tobytes() == np.asarray(b).tobytes()
             else:
                 assert a == b
+
+
+def test_stream_cached_bounds_inflight_batches(monkeypatch, tmp_path):
+    import multiprocessing
+    import time
+
+    marker_dir = tmp_path / "packed"
+    marker_dir.mkdir()
+
+    class MarkerRun:
+        def __init__(self, run_id, count):
+            self.run_id = run_id
+            self.count = count
+            self.marker_dir = str(marker_dir)
+
+        def samples(self, weights, include=None, exclude=None, combat=None, first_only=False):
+            return [Item(self.run_id, i) for i in range(self.count)]
+
+    class MarkerReader:
+        def __init__(self, directories):
+            self.directories = directories
+
+        def has_all(self, run_ids):
+            return True
+
+        def read_run(self, rid, vocabulary):
+            return MarkerRun(rid, 4)
+
+    class FakeShards:
+        directories = [tmp_path]
+        rows = [{"run_id": f"r{i}"} for i in range(12)]
+
+    def pack_with_marker(logical, start, runs_by_id, vocabulary, config, skip=None, *, first_only=False):
+        import torch
+
+        any_run = next(iter(runs_by_id.values()))
+        (Path(any_run.marker_dir) / f"batch-{start:04d}").write_text(str(os.getpid()))
+        batch = SimpleNamespace(unregistered=(), tensor=torch.zeros(1024, dtype=torch.float32))
+        return [(list(range(start, start + len(logical))), SimpleNamespace(batch=batch))]
+
+    monkeypatch.setattr(loader, "ObsCacheReader", MarkerReader)
+    monkeypatch.setattr(loader, "pack_cached_logical", pack_with_marker)
+    monkeypatch.setattr(loader, "CACHED_INFLIGHT_BATCHES", 4)
+    ctx = multiprocessing.get_context("fork")
+    monkeypatch.setattr(loader, "_feeders", lambda preload=(): ctx)
+
+    cfg = Config(loader_workers=4, logical_batch_size=4)
+    gen = loader._stream_cached(
+        FakeShards(), Vocabulary(), cfg,
+        weights=None, shuffle=False, skip=None, first_only=False, include=None, combat=None, inline=False,
+    )
+    assert gen is not None
+    try:
+        first = next(gen)
+        assert len(first) == 1
+        # Give packers plenty of time to race ahead if unbounded.
+        time.sleep(0.4)
+        packed_so_far = len(list(marker_dir.iterdir()))
+        assert packed_so_far <= 4, f"Expected <= 4 inflight packed batches, saw {packed_so_far} of 12"
+
+        received = [first]
+        received.extend(gen)
+        assert len(received) == 12
+        assert len(list(marker_dir.iterdir())) == 12
+    finally:
+        gen.close()
+
+    # Early termination must close cleanly without deadlocking the credit pipe.
+    for p in marker_dir.iterdir():
+        p.unlink()
+    gen2 = loader._stream_cached(
+        FakeShards(), Vocabulary(), cfg,
+        weights=None, shuffle=False, skip=None, first_only=False, include=None, combat=None, inline=False,
+    )
+    try:
+        assert next(gen2) is not None
+    finally:
+        gen2.close()
+
