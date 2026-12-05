@@ -498,7 +498,7 @@ fn finish_active_run(
         &run.ledger,
         &run.fights,
         run.boundaries.as_ref(),
-        run.fight_log.as_ref(),
+        run.fight_log,
         &run.stands,
         run.macros,
         run.env_actions,
@@ -1023,7 +1023,16 @@ fn advance_run(
 
         if let Some(ref mut fl) = run.fight_log {
             let t_mc = Instant::now();
-            let res = fl.entered_split(engine, &sf, fight, entry.as_ref(), floor);
+            let res = fl.entered_split(
+                engine,
+                &sf,
+                fight,
+                entry.as_ref(),
+                floor,
+                assets,
+                cache,
+                run.cfg.keep_shard_frames,
+            );
             shared.prof.map_cp_ns.fetch_add(t_mc.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if let Err(e) = res {
                 return AdvanceResult::Finished(finish_active_run(

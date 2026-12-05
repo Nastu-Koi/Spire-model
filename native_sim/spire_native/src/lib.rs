@@ -497,7 +497,7 @@ pub extern "C" fn pool_pop_completed(ptr: *mut PoolHandle) -> i32 {
 }
 
 /// Accessors for the currently popped completed run (`pool.last_completed`).
-/// `kind`: 0=summary_json, 1=member_gz, 2=digest_gz, 3=gae_scalars_gz, 4=obs_cache_spoc1
+/// `kind`: 0=summary_json, 1=member_gz, 2=digest_gz, 3=gae_scalars_gz, 4=obs_cache_spoc1, 5=entry_cache_spoc1
 #[no_mangle]
 pub extern "C" fn pool_completed_blob(
     ptr: *mut PoolHandle,
@@ -519,6 +519,7 @@ pub extern "C" fn pool_completed_blob(
         2 => c.digest_gz.as_deref(),
         3 => c.gae_scalars_gz.as_deref(),
         4 => c.obs_cache_spoc1.as_deref(),
+        5 => c.entry_cache_spoc1.as_deref(),
         _ => None,
     };
     unsafe {

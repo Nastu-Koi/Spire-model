@@ -657,11 +657,22 @@ impl Campaign {
             Candidate::Grant(i) => self.grant_selected.push(i),
             Candidate::ConfirmGrant => {
                 let indices = std::mem::take(&mut self.grant_selected);
+                let grants_before = self.game.run_state.pending_card_grants.len();
                 for (n, &original) in indices.iter().enumerate() {
                     let removed = indices[..n].iter().filter(|&&i| i < original).count();
                     self.apply_rule(RunAction::GrantDeckCard {
                         idx: original - removed,
                     })?;
+                }
+                // Optional multi-pick card grants (`min_pick == 0`, e.g. Orobas's Sea Glass)
+                // are closed in `sts2_core` via `GrantDeckCard { idx: grant.options.len() }`.
+                if self.game.run_state.pending_card_grants.len() == grants_before {
+                    if let Some(g) = self.game.run_state.pending_card_grants.first() {
+                        if g.min_pick == 0 {
+                            let close_idx = g.options.len();
+                            self.apply_rule(RunAction::GrantDeckCard { idx: close_idx })?;
+                        }
+                    }
                 }
                 if self
                     .game
@@ -1235,3 +1246,66 @@ pub fn handle(
 
 #[cfg(test)]
 mod meat_lifecycle_test;
+
+#[cfg(test)]
+mod confirm_grant_test {
+    use super::*;
+    use sts2_core::cards::{Card, CardId};
+    use sts2_core::runstate::PendingCardGrant;
+    use sts2_core::CardUid;
+
+    fn mk_card(uid: u32, id: CardId) -> Card {
+        Card {
+            uid: CardUid(std::num::NonZeroU32::new(uid).unwrap()),
+            card_id: id,
+            ..Card::pod_defaults()
+        }
+    }
+
+    #[test]
+    fn confirm_grant_closes_optional_partial_and_empty_selections() {
+        let mut c = Campaign::reset("CHARACTER.IRONCLAD", "confirm-grant-test", 9).expect("campaign");
+        let deck_before = c.game.run_state.master_deck.len();
+        c.game.run_state.pending_card_grants.push(PendingCardGrant {
+            options: vec![
+                mk_card(9001, CardId::StrikeIronclad),
+                mk_card(9002, CardId::DefendIronclad),
+                mk_card(9003, CardId::Bash),
+            ],
+            pick: 3,
+            min_pick: 0,
+        });
+        // Pick 1 of 3 then confirm -> should add 1 card and close the optional grant.
+        let pick_idx = c
+            .candidates()
+            .iter()
+            .position(|a| matches!(a, Candidate::Grant(1)))
+            .expect("grant option 1");
+        c.advance(pick_idx).expect("pick 1");
+        let confirm_idx = c
+            .candidates()
+            .iter()
+            .position(|a| matches!(a, Candidate::ConfirmGrant))
+            .expect("confirm grant");
+        c.advance(confirm_idx).expect("confirm partial");
+        assert!(c.game.run_state.pending_card_grants.is_empty());
+        assert_eq!(c.game.run_state.master_deck.len(), deck_before + 1);
+
+        // Push two optional grants; confirming 0 picks closes only the first grant.
+        for base in [9100u32, 9200u32] {
+            c.game.run_state.pending_card_grants.push(PendingCardGrant {
+                options: vec![mk_card(base, CardId::Bash), mk_card(base + 1, CardId::Bash)],
+                pick: 2,
+                min_pick: 0,
+            });
+        }
+        let confirm0 = c
+            .candidates()
+            .iter()
+            .position(|a| matches!(a, Candidate::ConfirmGrant))
+            .expect("confirm empty");
+        c.advance(confirm0).expect("confirm 0 picks");
+        assert_eq!(c.game.run_state.pending_card_grants.len(), 1);
+        assert_eq!(c.game.run_state.master_deck.len(), deck_before + 1);
+    }
+}

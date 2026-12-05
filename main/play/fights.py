@@ -40,6 +40,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from main.data.obs_cache import ENTRY_CACHE_DIR
 from main.encoding.entities import number
 from main.env.clock import timed
 from main.env.saves import continue_save
@@ -320,6 +321,9 @@ class FightWriter:
                 frame_path = path.with_name(path.name.replace(".json.gz", ".frame.json.gz"))
                 frame_path.write_bytes(record["public_entry"])
                 row["public_entry"] = str(frame_path)
+            if path and record.get("entry_cache_step") is not None:
+                row["entry_cache"] = str(self.directory / ENTRY_CACHE_DIR)
+                row["entry_cache_step"] = int(record["entry_cache_step"])
             self.stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             self.rows += 1
             self.kinds[row["kind"]] += 1

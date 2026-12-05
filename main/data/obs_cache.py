@@ -35,6 +35,8 @@ from main.network.policy import Replay, group_logs
 
 CACHE_DIR = "obs-cache"
 CACHE_INDEX = "obs-cache/index.jsonl"
+ENTRY_CACHE_DIR = "entry-cache"
+ENTRY_CACHE_INDEX = "entry-cache/index.jsonl"
 CACHE_MAGIC = b"SPOC1"
 _HEADER_STRUCT = struct.Struct("<5sI")
 _BLOB_ROLL_BYTES = 64 * 1024 * 1024
@@ -761,13 +763,14 @@ def pack_cached_replay(macros_spec: list[tuple[CachedRun, int]], vocabulary, *, 
         token_fields = _pack_fields_from_refs(all_token_refs)
         token_index = None
 
-    action_width = max(len(a) for a in action_slices)
+    action_width = max((len(a) for a in action_slices), default=0)
     actions_np = np.zeros((obs_index, action_width), dtype=np.int64)
     masks_np = np.zeros((obs_index, action_width), dtype=bool)
     for i, (a, m) in enumerate(zip(action_slices, mask_slices)):
         w = len(a)
-        actions_np[i, :w] = a
-        masks_np[i, :w] = m
+        if w:
+            actions_np[i, :w] = a
+            masks_np[i, :w] = m
 
     drawn_tensor = None
     if drawn_slices is not None:
@@ -862,28 +865,43 @@ def pack_cached_logical(logical: list[Sample], start: int, runs_by_id: dict[str,
     return parts
 
 
+def pack_cached_batch(items: list[tuple[CachedRun, int]], vocabulary, *, pad_to: int | None = None) -> Batch:
+    """Assemble a bit-exact public `Batch` directly from decoded `CachedRun` step entries."""
+    return pack_cached_replay(items, vocabulary, pad_to=pad_to, first_only=True).batch
+
+
 class ObsCacheWriter:
     """Append-only binary sidecar writer aligned with `WaveWriter`."""
 
-    def __init__(self, directory, *, resume: bool = False):
+    def __init__(self, directory, *, resume: bool = False, subdir: str = CACHE_DIR, lazy: bool = False):
         self.directory = Path(directory)
-        self.cache_dir = self.directory / CACHE_DIR
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.index_path = self.directory / CACHE_INDEX
-        self.index = self.index_path.open("ab" if resume else "wb")
+        self.subdir = subdir
+        self.cache_dir = self.directory / subdir
+        self.index_path = self.cache_dir / "index.jsonl"
+        self._resume = resume
+        self.index = None
         self._bin_num = 0
-        if resume:
-            existing = sorted(self.cache_dir.glob("*.bin"))
-            if existing:
-                self._bin_num = int(existing[-1].stem) + 1
         self._bin_name: str | None = None
         self._bin_stream = None
         self._bin_size = 0
+        if not lazy or (resume and self.index_path.is_file()):
+            self._open_index()
+
+    def _open_index(self):
+        if self.index is not None:
+            return
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.index = self.index_path.open("ab" if self._resume else "wb")
+        if self._resume:
+            existing = sorted(self.cache_dir.glob("*.bin"))
+            if existing:
+                self._bin_num = int(existing[-1].stem) + 1
 
     def tell(self) -> int:
-        return self.index.tell()
+        return 0 if self.index is None else self.index.tell()
 
     def _ensure_bin(self):
+        self._open_index()
         if self._bin_stream is None or self._bin_size >= _BLOB_ROLL_BYTES:
             if self._bin_stream is not None:
                 self._bin_stream.close()
@@ -909,36 +927,44 @@ class ObsCacheWriter:
         if self._bin_stream is not None:
             self._bin_stream.close()
             self._bin_stream = None
-        if not self.index.closed:
+        if self.index is not None and not self.index.closed:
             self.index.close()
 
 
 class ObsCacheReader:
-    """Random-access reader over one or more wave directories' `obs-cache/` sidecars."""
+    """Random-access reader over one or more wave directories' `obs-cache/` (or `entry-cache/`) sidecars."""
 
-    def __init__(self, directories):
+    def __init__(self, directories, *, subdir: str = CACHE_DIR):
         if isinstance(directories, (str, os.PathLike)):
             directories = [directories]
+        self.subdir = subdir
         self.entries: dict[str, tuple[Path, int, int]] = {}
+        self.entries_by_dir: dict[Path, dict[str, tuple[Path, int, int]]] = {}
         for d in directories:
             dpath = Path(d)
-            idx_path = dpath / CACHE_INDEX
+            cache_dir = dpath / subdir
+            idx_path = cache_dir / "index.jsonl"
             if not idx_path.is_file() or idx_path.stat().st_size == 0:
                 continue
-            cache_dir = dpath / CACHE_DIR
+            by_dir = self.entries_by_dir.setdefault(cache_dir.resolve(), {})
             with idx_path.open("rb") as stream:
                 for line in stream:
                     line = line.strip()
                     if not line:
                         continue
                     row = json.loads(line)
-                    self.entries[row["run_id"]] = (cache_dir / row["file"], int(row["offset"]), int(row["length"]))
+                    loc = (cache_dir / row["file"], int(row["offset"]), int(row["length"]))
+                    self.entries[row["run_id"]] = loc
+                    by_dir[row["run_id"]] = loc
 
     def has_all(self, run_ids) -> bool:
         return all(rid in self.entries for rid in run_ids)
 
-    def read_run(self, run_id: str, vocabulary) -> CachedRun | None:
-        loc = self.entries.get(run_id)
+    def read_run(self, run_id: str, vocabulary, *, cache_dir: str | os.PathLike | None = None) -> CachedRun | None:
+        if cache_dir is not None:
+            loc = self.entries_by_dir.get(Path(cache_dir).resolve(), {}).get(run_id)
+        else:
+            loc = self.entries.get(run_id)
         if loc is None:
             return None
         path, offset, length = loc
@@ -952,16 +978,16 @@ class ObsCacheReader:
         return decode_run_cache(blob, vocabulary)
 
 
-def merge_obs_cache(stage_dir: Path, rank_dirs: list[Path]):
-    """Merge per-rank `obs-cache/` sidecars into `stage_dir / obs-cache` using hard links."""
-    stage_cache = stage_dir / CACHE_DIR
+def merge_obs_cache(stage_dir: Path, rank_dirs: list[Path], *, subdir: str = CACHE_DIR):
+    """Merge per-rank `obs-cache/` (or `entry-cache/`) sidecars into `stage_dir / subdir` using hard links."""
+    stage_cache = stage_dir / subdir
     existing_bins = sorted(stage_cache.glob("*.bin")) if stage_cache.is_dir() else []
     next_num = (int(existing_bins[-1].stem) + 1) if existing_bins else 0
-    stage_index = stage_dir / CACHE_INDEX
+    stage_index = stage_cache / "index.jsonl"
 
     for source in rank_dirs:
-        src_cache = source / CACHE_DIR
-        src_index = source / CACHE_INDEX
+        src_cache = source / subdir
+        src_index = src_cache / "index.jsonl"
         if not src_index.is_file() or src_index.stat().st_size == 0:
             continue
         stage_cache.mkdir(parents=True, exist_ok=True)

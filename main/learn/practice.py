@@ -206,6 +206,29 @@ def _load_entry_chunk(args):
     return collate(observations, vocabulary)
 
 
+def _load_cached_entry_chunk(args):
+    from main.data.obs_cache import ENTRY_CACHE_DIR, ObsCacheReader, pack_cached_batch
+
+    wave_dirs, entries, vocabulary = args
+    reader = ObsCacheReader(wave_dirs, subdir=ENTRY_CACHE_DIR)
+    decoded = {}
+    items = []
+    ok_positions = []
+    for pos, (ec_dir, rid, step) in enumerate(entries):
+        key = (ec_dir, rid)
+        if key not in decoded:
+            try:
+                decoded[key] = reader.read_run(rid, vocabulary, cache_dir=ec_dir)
+            except Exception:
+                decoded[key] = None
+        run_obj = decoded[key]
+        if run_obj is not None and step in run_obj.macro_pos:
+            items.append((run_obj, step))
+            ok_positions.append(pos)
+    batch = pack_cached_batch(items, vocabulary) if items else None
+    return batch, ok_positions
+
+
 def entry_values(model, vocabulary, rows, *, precision=None, use_aux=False):
     from contextlib import ExitStack
     import os
@@ -213,58 +236,110 @@ def entry_values(model, vocabulary, rows, *, precision=None, use_aux=False):
     from main.learn.loader import process_pool
     from main.play.rollout import precision_context
 
-    waiting = [r for r in rows if r.get("public_entry")]
+    waiting = [
+        r for r in rows
+        if (r.get("entry_cache") and r.get("entry_cache_step") is not None) or r.get("public_entry")
+    ]
     if not waiting:
         return waiting
     if precision is None:
         precision = "bf16" if model.device.type == "cuda" else "fp32"
 
-    paths = [r["public_entry"] for r in waiting]
-    chunk_size = min(ENTRY_VALUE_BATCH, max(16, math.ceil(len(paths) / max(1, min(ENTRY_VALUE_WORKERS, os.cpu_count() or 1)))))
-    chunks = [(paths[i : i + chunk_size], vocabulary) for i in range(0, len(paths), chunk_size)]
-    workers = min(ENTRY_LOAD_WORKERS, os.cpu_count() or 1, len(chunks))
     model.eval()
-    offset = 0
     dense_mode = bool(getattr(model.config, "dense_progress_rewards", False))
     want_aux = bool(getattr(model.config, "asymmetric_value", False) and (dense_mode or use_aux))
     use_tower_anchor = bool(use_aux and not dense_mode and getattr(model.config, "asymmetric_value", False))
-    with ExitStack() as loading, torch.inference_mode():
-        if workers > 1 and len(paths) > 32:
-            pool = loading.enter_context(process_pool(workers))
-            # In order, each as soon as it is loaded: the forward passes of the first
-            # chunks run while the later ones are still loading.
-            batches = pool.map(_load_entry_chunk, chunks)
+
+    def _score_batch(batch, target_rows):
+        count = len(batch.lengths)
+        batch = batch.to(model.device)
+        with precision_context(model, precision):
+            hidden = model.hidden(batch)
+            states = hidden[:, 0]
+        public_valid = model._public_valid(hidden, batch.lengths) if hasattr(model, "_public_valid") else None
+        if want_aux:
+            # In Phase 2, PhaseCritic._fused returns `state` raw when `private=None`, bypassing its
+            # 2-layer cross-attention over `public`. A single constant anchor engages `self.tower`
+            # over `public` without leaking any hidden information (Boss/Elite aux_p_win AUC > 0.91).
+            anchor = (
+                torch.tensor([[[258, 1, 1, 1]]] * count, dtype=torch.long, device=model.device)
+                if use_tower_anchor
+                else None
+            )
+            scores_t, aux_t = model.value_from_state(
+                states.float(), batch.in_combat, anchor, public=hidden.float(), public_valid=public_valid, with_aux=True
+            )
+            scores = scores_t.tolist()
+            aux_probs = torch.sigmoid(aux_t[:, 0].float()).tolist()
+            for row, value, p_fight in zip(target_rows, scores, aux_probs):
+                row["public_value"] = value
+                row["aux_p_win"] = p_fight
         else:
-            batches = map(_load_entry_chunk, chunks)
-        for batch in batches:
-            count = len(batch.lengths)
-            batch = batch.to(model.device)
-            with precision_context(model, precision):
-                hidden = model.hidden(batch)
-                states = hidden[:, 0]
-            public_valid = model._public_valid(hidden, batch.lengths) if hasattr(model, "_public_valid") else None
-            if want_aux:
-                # In Phase 2, PhaseCritic._fused returns `state` raw when `private=None`, bypassing its
-                # 2-layer cross-attention over `public`. A single constant anchor engages `self.tower`
-                # over `public` without leaking any hidden information (Boss/Elite aux_p_win AUC > 0.91).
-                anchor = (
-                    torch.tensor([[[258, 1, 1, 1]]] * count, dtype=torch.long, device=model.device)
-                    if use_tower_anchor
-                    else None
-                )
-                scores_t, aux_t = model.value_from_state(
-                    states.float(), batch.in_combat, anchor, public=hidden.float(), public_valid=public_valid, with_aux=True
-                )
-                scores = scores_t.tolist()
-                aux_probs = torch.sigmoid(aux_t[:, 0].float()).tolist()
-                for row, value, p_fight in zip(waiting[offset : offset + count], scores, aux_probs):
-                    row["public_value"] = value
-                    row["aux_p_win"] = p_fight
-            else:
-                scores = model.value_from_state(
-                    states.float(), batch.in_combat, public=hidden.float(), public_valid=public_valid
-                ).tolist()
-                for row, value in zip(waiting[offset : offset + count], scores):
-                    row["public_value"] = value
-            offset += count
+            scores = model.value_from_state(
+                states.float(), batch.in_combat, public=hidden.float(), public_valid=public_valid
+            ).tolist()
+            for row, value in zip(target_rows, scores):
+                row["public_value"] = value
+
+    # Partition into compact SPOC1 entry-cache rows vs legacy `.frame.json.gz` rows.
+    cache_candidates = []
+    json_rows = []
+    for r in waiting:
+        ec = r.get("entry_cache")
+        step = r.get("entry_cache_step")
+        if ec and step is not None and r.get("run_id"):
+            cache_candidates.append((r, str(Path(ec).resolve()), r["run_id"], int(step)))
+        elif r.get("public_entry"):
+            json_rows.append(r)
+
+    with torch.inference_mode():
+        if cache_candidates:
+            # Chunk into ENTRY_VALUE_BATCH slices; rows from the same run stay contiguous so
+            # each worker decodes each run's SPOC1 blob only once with zero GIL contention.
+            cached_chunks = []
+            chunk_row_lists = []
+            for start in range(0, len(cache_candidates), ENTRY_VALUE_BATCH):
+                sl = cache_candidates[start : start + ENTRY_VALUE_BATCH]
+                chunk_wdirs = sorted({str(Path(ec_dir).parent) for _, ec_dir, _, _ in sl})
+                entries = [(ec_dir, rid, step) for _, ec_dir, rid, step in sl]
+                cached_chunks.append((chunk_wdirs, entries, vocabulary))
+                chunk_row_lists.append([it[0] for it in sl])
+
+            workers = min(8, os.cpu_count() or 1, len(cached_chunks))
+            with ExitStack() as loading:
+                if workers > 1 and len(cache_candidates) > ENTRY_VALUE_BATCH:
+                    pool = loading.enter_context(process_pool(workers))
+                    loaded = pool.map(_load_cached_entry_chunk, cached_chunks)
+                else:
+                    loaded = map(_load_cached_entry_chunk, cached_chunks)
+                for chunk_rows, (batch, ok_positions) in zip(chunk_row_lists, loaded):
+                    if batch is not None:
+                        _score_batch(batch, [chunk_rows[p] for p in ok_positions])
+                    if len(ok_positions) < len(chunk_rows):
+                        ok_set = set(ok_positions)
+                        for idx, row in enumerate(chunk_rows):
+                            if idx not in ok_set and row.get("public_entry"):
+                                json_rows.append(row)
+
+        if json_rows:
+            paths = [r["public_entry"] for r in json_rows]
+            chunk_size = min(
+                ENTRY_VALUE_BATCH,
+                max(16, math.ceil(len(paths) / max(1, min(ENTRY_VALUE_WORKERS, os.cpu_count() or 1)))),
+            )
+            chunks = [(paths[i : i + chunk_size], vocabulary) for i in range(0, len(paths), chunk_size)]
+            workers = min(ENTRY_LOAD_WORKERS, os.cpu_count() or 1, len(chunks))
+            offset = 0
+            with ExitStack() as loading:
+                if workers > 1 and len(paths) > 32:
+                    pool = loading.enter_context(process_pool(workers))
+                    # In order, each as soon as it is loaded: the forward passes of the first
+                    # chunks run while the later ones are still loading.
+                    batches = pool.map(_load_entry_chunk, chunks)
+                else:
+                    batches = map(_load_entry_chunk, chunks)
+                for batch in batches:
+                    count = len(batch.lengths)
+                    _score_batch(batch, json_rows[offset : offset + count])
+                    offset += count
     return waiting

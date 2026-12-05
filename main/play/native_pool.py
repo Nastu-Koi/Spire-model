@@ -463,6 +463,7 @@ class NativeSamplers:
             digest_gz = get_opt_blob(2)
             gae_gz = get_opt_blob(3)
             obs_cache = get_opt_blob(4)
+            entry_cache = get_opt_blob(5)
 
             if member_gz is not None:
                 run["member"] = member_gz
@@ -472,6 +473,8 @@ class NativeSamplers:
                 run["gae_scalars"] = gae_gz
             if obs_cache is not None:
                 run["obs_cache"] = obs_cache
+            if entry_cache is not None:
+                run["entry_cache"] = entry_cache
 
             # Attach binary fight saves + public_entry frames onto fight_records
             if "fight_records" in run and run["fight_records"] is not None:
@@ -520,7 +523,7 @@ class NativeSamplers:
                 on_run(job_idx, run)
             summaries[job_idx] = {
                 k: v for k, v in run.items()
-                if k not in ("member", "fight_records", "obs_cache")
+                if k not in ("member", "fight_records", "obs_cache", "entry_cache")
             }
 
     def _finish_pass(self, launched: _InFlightPass, combat_frames: bool):

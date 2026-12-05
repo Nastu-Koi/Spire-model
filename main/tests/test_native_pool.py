@@ -545,3 +545,97 @@ def test_inline_boundary_values_parity_and_gae_fast_path(tmp_path: Path):
     assert called["count"] == len(records)
 
 
+def test_practice_entry_cache_parity_and_fallback(tmp_path, monkeypatch):
+    """SPOC1 entry-cache matches legacy `.frame.json.gz` valuation (both plain and use_aux=True),
+    skips `.frame.json.gz` when `shard_frames=False`, survives `merge_rank_waves`, and falls back
+    gracefully on corrupt cache blobs."""
+    from main.learn import practice
+    from main.play.fights import fight_rows
+    from main.play.groups import WaveWriter, merge_rank_waves
+    from main.play.rollout import RolloutRunner, SEGMENTS
+
+    model, vocab = _tiny_policy(asymmetric_value=True, seed=13)
+    model.eval()
+    runner = RolloutRunner(
+        model,
+        vocab,
+        precision="fp32",
+        ascension=9,
+        max_steps=40,
+        two_chain=True,
+        value_boundaries=True,
+        greedy_fights=False,
+    )
+    jobs = [
+        (
+            char,
+            {"seed": f"ec-{char}", "run_id": f"ec-{char}", "group": f"ec-{char}", "until_act": 2},
+            None,
+        )
+        for char in ("Ironclad", "Silent")
+    ]
+
+    # 1. shard_frames=True writes both entry-cache and `.frame.json.gz` so we can verify bit-level parity.
+    both_dir = tmp_path / "both" / "runs-000"
+    layout_both = dict(
+        SEGMENTS,
+        combat_frames=True,
+        fight_entries=True,
+        entry_saves=True,
+        shard_frames=True,
+        inline_boundary_values=True,
+    )
+    writer = WaveWriter(both_dir, fight_entries=True, async_io=False)
+    try:
+        with NativeSamplers(model, vocab, engines=2, threads=2, max_batch=8) as pool:
+            pool.collect(runner, jobs, sample=False, on_run=lambda _, r: writer.add(r), layout=layout_both)
+    finally:
+        writer.close_files()
+
+    rows = fight_rows(both_dir.parent, "runs-000")
+    eligible = [r for r in rows if r.get("entry_cache") and r.get("public_entry")]
+    assert len(eligible) >= 2, "Expected fight entries with both entry_cache and public_entry"
+    assert (both_dir / "entry-cache" / "index.jsonl").stat().st_size > 0
+
+    for use_aux in (False, True):
+        fast_rows = [dict(r) for r in eligible]
+        ref_rows = [{k: v for k, v in r.items() if k not in ("entry_cache", "entry_cache_step")} for r in eligible]
+        practice.entry_values(model, vocab, fast_rows, precision="fp32", use_aux=use_aux)
+        practice.entry_values(model, vocab, ref_rows, precision="fp32", use_aux=use_aux)
+        for fr, rr in zip(fast_rows, ref_rows, strict=True):
+            assert abs(fr["public_value"] - rr["public_value"]) < 1e-5, f"pub mismatch: {fr} vs {rr}"
+            if use_aux:
+                assert abs(fr["aux_p_win"] - rr["aux_p_win"]) < 1e-5, f"aux mismatch: {fr} vs {rr}"
+
+    # 2. Corrupt entry-cache falls back to `.frame.json.gz`.
+    for bin_file in (both_dir / "entry-cache").glob("*.bin"):
+        bin_file.write_bytes(b"corrupt")
+    fb_rows = [dict(r) for r in eligible]
+    practice.entry_values(model, vocab, fb_rows, precision="fp32", use_aux=True)
+    assert all("public_value" in r and "aux_p_win" in r for r in fb_rows)
+
+    # 3. shard_frames=False skips `.frame.json.gz` completely while serving practice_plan from entry-cache.
+    rank_dir = tmp_path / "round-0001" / ".rank-0"
+    merged_dir = tmp_path / "round-0001" / "runs-000"
+    layout_fast = dict(layout_both, shard_frames=False)
+    writer2 = WaveWriter(rank_dir, fight_entries=True, async_io=False)
+    try:
+        with NativeSamplers(model, vocab, engines=2, threads=2, max_batch=8) as pool:
+            pool.collect(runner, jobs, sample=False, on_run=lambda _, r: writer2.add(r), layout=layout_fast)
+    finally:
+        writer2.close_files()
+
+    assert not list((rank_dir / "fights").glob("*.frame.json.gz"))
+    merge_rank_waves(merged_dir, [rank_dir])
+    assert (merged_dir / "entry-cache" / "index.jsonl").stat().st_size > 0
+    monkeypatch.setattr(
+        practice,
+        "_load_entry_chunk",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("legacy JSON loader must not run")),
+    )
+    chosen = practice.planned_starts(tmp_path, 1, model, vocab, 2, "ec-seed", use_aux=True)
+    assert len(chosen) == 2
+    assert all("public_value" in c and "aux_p_win" in c for c in chosen)
+
+
+

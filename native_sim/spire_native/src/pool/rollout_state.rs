@@ -3,7 +3,9 @@
 
 use crate::enc::entities::number;
 use crate::enc::frames::clean_entity;
+use crate::enc::representation::{observation, RustObservation};
 use crate::enc::vocab::EncAssets;
+use crate::enc::EncCache;
 use crate::pool::obs_cache::{encode_run_cache_spoc1, CachedMacroInput, CachedStepInput};
 use crate::pool::zlib_ffi::{gzip_compress, sha256_hex, sha256_hex_parts};
 use crate::sim::engine::{NativeTrainingEngine, SplitFrame};
@@ -922,6 +924,7 @@ pub struct FightRecordItem {
     pub meta: Map<String, Value>,
     pub save_gz: Option<Vec<u8>>,
     pub public_entry_gz: Option<Vec<u8>>,
+    pub entry_obs: Option<RustObservation>,
     pub played: bool,
 }
 
@@ -972,12 +975,33 @@ impl FightLog {
         fight: Option<i64>,
         entry: Option<&FightEntryInfo>,
         floor: Option<i64>,
+        assets: &EncAssets,
+        cache: &mut EncCache,
+        keep_public_entry_json: bool,
     ) -> Result<(), String> {
         if entry.is_some() {
             let full = sf.to_full_frame();
-            return self.entered(engine, &full, fight, entry, floor);
+            return self.entered(
+                engine,
+                &full,
+                fight,
+                entry,
+                floor,
+                assets,
+                cache,
+                keep_public_entry_json,
+            );
         }
-        self.entered(engine, &sf.frame, fight, None, floor)
+        self.entered(
+            engine,
+            &sf.frame,
+            fight,
+            None,
+            floor,
+            assets,
+            cache,
+            keep_public_entry_json,
+        )
     }
 
     pub fn passed(&mut self, frame: &Value, fight: Option<i64>) {
@@ -1007,6 +1031,9 @@ impl FightLog {
         fight: Option<i64>,
         entry: Option<&FightEntryInfo>,
         floor: Option<i64>,
+        assets: &EncAssets,
+        cache: &mut EncCache,
+        keep_public_entry_json: bool,
     ) -> Result<(), String> {
         if let Some(en) = entry {
             let save_gz = if self.saves && !en.from_event {
@@ -1031,20 +1058,27 @@ impl FightLog {
             } else {
                 None
             };
-            let public_entry_gz = if self.entry_frames && save_gz.is_some() {
+            let (public_entry_gz, entry_obs) = if self.entry_frames && save_gz.is_some() {
                 if let Some(obj) = frame.as_object() {
-                    let pub_only: Map<String, Value> = obj
+                    let mut pub_only: Map<String, Value> = obj
                         .iter()
                         .filter(|(k, _)| k.as_str() != "privileged")
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
-                    let bytes = serde_json::to_vec(&Value::Object(pub_only)).unwrap();
-                    Some(gzip_compress(&bytes, 1))
+                    let gz = if keep_public_entry_json {
+                        let bytes = serde_json::to_vec(&Value::Object(pub_only.clone())).unwrap();
+                        Some(gzip_compress(&bytes, 1))
+                    } else {
+                        None
+                    };
+                    pub_only.insert("episode_mode".into(), json!("practice"));
+                    let obs = observation(assets, &Value::Object(pub_only), cache, None)?;
+                    (gz, Some(obs))
                 } else {
-                    None
+                    (None, None)
                 }
             } else {
-                None
+                (None, None)
             };
             let (hp, mhp) = vitals(frame);
             let mut m = Map::new();
@@ -1075,6 +1109,7 @@ impl FightLog {
                 meta: m,
                 save_gz,
                 public_entry_gz,
+                entry_obs,
                 played: false,
             });
             self.open_idx = Some(self.fights.len() - 1);
@@ -1529,6 +1564,7 @@ pub struct CompletedRunPayload {
     pub digest_gz: Option<Vec<u8>>,
     pub gae_scalars_gz: Option<Vec<u8>>,
     pub obs_cache_spoc1: Option<Vec<u8>>,
+    pub entry_cache_spoc1: Option<Vec<u8>>,
     pub fight_saves_gz: Vec<Option<Vec<u8>>>,
     pub fight_entry_frames_gz: Vec<Option<Vec<u8>>>,
     pub map_points_gz: Vec<Vec<u8>>,
@@ -1554,7 +1590,7 @@ pub fn finalize_run_payload(
     ledger: &MilestoneLedger,
     fights: &FightTracker,
     boundaries: Option<&ValueBoundaries>,
-    fight_log: Option<&FightLog>,
+    fight_log: Option<FightLog>,
     stands: &[(Option<i64>, Option<i64>, Option<i64>)],
     macros: Vec<MacroRec>,
     env_actions: Vec<Value>,
@@ -1602,7 +1638,7 @@ pub fn finalize_run_payload(
     // Check fight_records outcome override for practice segments
     let mut final_outcome: Option<String> = outcome.map(str::to_owned);
     if cfg.two_chain && job.until_fight_end && is_complete && !macros.is_empty() {
-        if let Some(fl) = fight_log {
+        if let Some(ref fl) = fight_log {
             let any_died = fl
                 .fights
                 .iter()
@@ -1966,22 +2002,53 @@ pub fn finalize_run_payload(
         None
     };
 
-    // Build fight_records metadata + binary saves
+    // Build fight_records metadata + binary saves + compact SPOC1 entry-cache
     let mut fight_records_meta: Option<Vec<Value>> = None;
     let mut fight_saves_gz: Vec<Option<Vec<u8>>> = Vec::new();
     let mut fight_entry_frames_gz: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut entry_cache_spoc1: Option<Vec<u8>> = None;
     if let Some(fl) = fight_log {
         let mut recs = Vec::with_capacity(fl.fights.len());
-        for f in &fl.fights {
-            let mut m = f.meta.clone();
+        let mut entry_macros: Vec<CachedMacroInput> = Vec::new();
+        for f in fl.fights {
+            let mut m = f.meta;
             m.insert("run_id".into(), json!(run_id));
             m.insert("group".into(), json!(job.group));
             m.insert("character".into(), json!(job.character));
             m.insert("seed".into(), json!(job.seed));
             m.insert("ascension".into(), json!(ascension));
+            if let Some(obs) = f.entry_obs {
+                let step_idx = entry_macros.len() as i32;
+                let n_act = obs.action_indices.len();
+                m.insert("entry_cache_step".into(), json!(step_idx));
+                entry_macros.push(CachedMacroInput {
+                    macro_idx: step_idx,
+                    phase: "combat".into(),
+                    is_fight: true,
+                    old_log_prob: 0.0,
+                    temperature: f64::NAN,
+                    priv_rows: Vec::new(),
+                    steps: vec![CachedStepInput {
+                        obs,
+                        legal_mask: vec![true; n_act],
+                        label: 0,
+                        drawn: None,
+                    }],
+                });
+            }
             recs.push(Value::Object(m));
-            fight_saves_gz.push(f.save_gz.clone());
-            fight_entry_frames_gz.push(f.public_entry_gz.clone());
+            fight_saves_gz.push(f.save_gz);
+            fight_entry_frames_gz.push(f.public_entry_gz);
+        }
+        if !entry_macros.is_empty() && is_complete {
+            entry_cache_spoc1 = Some(encode_run_cache_spoc1(
+                assets,
+                run_id,
+                &job.character,
+                ascension,
+                source_str,
+                &entry_macros,
+            ));
         }
         fight_records_meta = Some(recs);
     }
@@ -2008,6 +2075,7 @@ pub fn finalize_run_payload(
         digest_gz,
         gae_scalars_gz,
         obs_cache_spoc1,
+        entry_cache_spoc1,
         fight_saves_gz,
         fight_entry_frames_gz,
         map_points_gz,
