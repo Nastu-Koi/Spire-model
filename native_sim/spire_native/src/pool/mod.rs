@@ -331,7 +331,8 @@ fn start_job_on_slot(
     } else {
         None
     };
-    let keep_frame_json = cfg.trajectory_mode == "none" || cfg.trajectory_mode == "full";
+    let keep_frame_json =
+        (cfg.trajectory_mode == "none" && cfg.keep_shard_frames) || cfg.trajectory_mode == "full";
 
     Ok(ActiveRun {
         job,

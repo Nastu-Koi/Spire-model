@@ -18,6 +18,13 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::sync::Arc;
 
+struct ClearActiveGuard;
+impl Drop for ClearActiveGuard {
+    fn drop(&mut self) {
+        sts2_core::energy_cost::ModifierArena::default().activate();
+    }
+}
+
 pub struct SimHandle {
     engine: NativeTrainingEngine,
     last_json: CString,
@@ -65,6 +72,7 @@ pub extern "C" fn sim_reset(
     seed: *const c_char,
     ascension: i32,
 ) -> *const c_char {
+    let _guard = ClearActiveGuard;
     let h = unsafe { &mut *ptr };
     let ch = unsafe { CStr::from_ptr(character) }.to_str().unwrap_or("");
     let sd = unsafe { CStr::from_ptr(seed) }.to_str().unwrap_or("");
@@ -74,6 +82,7 @@ pub extern "C" fn sim_reset(
 
 #[no_mangle]
 pub extern "C" fn sim_step_index(ptr: *mut SimHandle, index: usize) -> *const c_char {
+    let _guard = ClearActiveGuard;
     let h = unsafe { &mut *ptr };
     let res = h.engine.step_index(index);
     store_json(h, res)
@@ -81,6 +90,7 @@ pub extern "C" fn sim_step_index(ptr: *mut SimHandle, index: usize) -> *const c_
 
 #[no_mangle]
 pub extern "C" fn sim_map_checkpoint(ptr: *mut SimHandle) -> *const c_char {
+    let _guard = ClearActiveGuard;
     let h = unsafe { &mut *ptr };
     let res = h.engine.map_checkpoint();
     store_json(h, res)
@@ -88,6 +98,7 @@ pub extern "C" fn sim_map_checkpoint(ptr: *mut SimHandle) -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn sim_fight_value_boundary(ptr: *mut SimHandle, died: i32) -> *const c_char {
+    let _guard = ClearActiveGuard;
     let h = unsafe { &mut *ptr };
     let res = h.engine.fight_value_boundary(died != 0);
     store_json(h, res)
@@ -95,6 +106,7 @@ pub extern "C" fn sim_fight_value_boundary(ptr: *mut SimHandle, died: i32) -> *c
 
 #[no_mangle]
 pub extern "C" fn sim_reseed(ptr: *mut SimHandle, seed: u64) -> *const c_char {
+    let _guard = ClearActiveGuard;
     let h = unsafe { &mut *ptr };
     let res = h.engine.reseed(seed);
     store_json(h, res)
@@ -109,6 +121,7 @@ pub extern "C" fn sim_resume_packet(
     has_fresh_seed: i32,
     fresh_seed: u64,
 ) -> *const c_char {
+    let _guard = ClearActiveGuard;
     let h = unsafe { &mut *ptr };
     let mode_s = unsafe { CStr::from_ptr(mode) }.to_str().unwrap_or("");
     let save_s = unsafe { CStr::from_ptr(save_json) }.to_str().unwrap_or("");

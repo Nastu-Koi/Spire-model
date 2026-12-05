@@ -19,15 +19,15 @@ from main.encoding.vocabulary import REFERENCE_ROLES
 class _HostPinnedRing(local):
     """Per-thread reusable flat pinned host staging buffers to avoid per-call cudaHostAlloc."""
 
-    MAX_SLOTS = 16
-    MAX_NUMEL = 65536
+    MAX_SLOTS = 128
+    MAX_NUMEL = 2_097_152
 
     def __init__(self):
         self.slots = {}
 
     def to_device(self, tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
         numel = tensor.numel()
-        if numel == 0 or numel > self.MAX_NUMEL or not torch.is_inference_mode_enabled():
+        if numel == 0 or numel > self.MAX_NUMEL or tensor.requires_grad:
             return tensor.pin_memory().to(device, non_blocking=True)
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         key = (dev_idx, tensor.dtype)
@@ -43,13 +43,13 @@ class _HostPinnedRing(local):
         if buf is None:
             cap = max(numel, 4096)
             cap = 1 << (cap - 1).bit_length()
-            with torch.inference_mode(False):
+            with torch.inference_mode(False), torch.no_grad():
                 buf = torch.empty((cap,), device="cpu", dtype=tensor.dtype, pin_memory=True)
             event = torch.cuda.Event()
-        view = buf[:numel].view(tensor.shape)
-        with torch.inference_mode(False):
+        with torch.inference_mode(False), torch.no_grad():
+            view = buf[:numel].view(tensor.shape)
             view.copy_(tensor)
-        out = view.to(device, non_blocking=True)
+            out = view.to(device, non_blocking=True)
         event.record(torch.cuda.current_stream(device))
         ring.append((buf, event))
         return out
@@ -150,7 +150,7 @@ class ProgramGroup(Packed):
     so that the encoder computes nothing for the padding and scatters the nodes
     into place (`SharedEncoder.programs`)."""
 
-    fields: Fields  # [nodes, width]
+    fields: Fields | None  # [nodes, width], or None when indexed via `field_index` into `batch.tokens`
     length: int
     lengths: torch.Tensor  # [programs] nodes per program
     edges: torch.Tensor  # [edges, 4]: program, source node, target node, relation
@@ -161,6 +161,8 @@ class ProgramGroup(Packed):
     nodes: torch.Tensor  # [nodes] row of each node in the padded [programs * length] layout
     # (local row, program-table slot) for the route memories read by v7.
     route_programs: tuple[tuple[int, int], ...] = ()
+    # Optional [nodes] index into deduplicated `batch.tokens` rows (avoids duplicating program node Fields).
+    field_index: torch.Tensor | None = None
 
 
 def route_program_rows(slots, wanted, offset=0):

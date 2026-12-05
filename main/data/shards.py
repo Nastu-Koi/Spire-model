@@ -277,7 +277,7 @@ class RunShards:
 
     def window_names(self, shards=8, shuffle=False):
         """The shards of every window, `shards` to a window, each as (root, file)."""
-        names = sorted({(row.get("root", 0), row["shard"]) for row in self.rows})
+        names = sorted({(row.get("root", 0), row["shard"]) for row in self.rows if row.get("shard") is not None})
         if shuffle:
             random.shuffle(names)
         return [names[start : start + shards] for start in range(0, len(names), shards)]

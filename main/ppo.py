@@ -117,8 +117,20 @@ def _wave(pool, runner, directory, jobs, *, practice_mode, timings=None, dist_ct
         todo = [job for job in jobs if job[1]["run_id"] not in writer.done]
     try:
         if todo:
-            pool.collect(runner, todo, sample=True, on_run=lambda _, run: writer.add(run),
-                         layout=dict(SEGMENTS, combat_frames=True, fight_entries=True, entry_saves=not practice_mode))
+            shard_frames = not isinstance(pool, NativeSamplers)
+            pool.collect(
+                runner,
+                todo,
+                sample=True,
+                on_run=lambda _, run: writer.add(run),
+                layout=dict(
+                    SEGMENTS,
+                    combat_frames=True,
+                    fight_entries=True,
+                    entry_saves=not practice_mode,
+                    shard_frames=shard_frames,
+                ),
+            )
     finally:
         writer.close_files()
     written, failed = writer.written, writer.failed

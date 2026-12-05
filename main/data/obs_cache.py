@@ -663,11 +663,28 @@ def pack_cached_replay(macros_spec: list[tuple[CachedRun, int]], vocabulary, *, 
 
     host_rules = None
     wanted_routes: set[int] = set()
+    host_route_referenced = None
     if single_stack:
         route_arr = np.asarray(all_route_slots, dtype=np.int64)
         prog_arr = np.asarray(token_programs, dtype=np.int64)
         host_rules = (route_arr, prog_arr)
         wanted_routes = set(prog_arr[route_arr != 0].tolist())
+        host_route_referenced = (
+            bool(np.any(route_arr[ref_sources])) if (ref_sources and wanted_routes) else False
+        )
+
+    # Distinct token + program-node row deduplication across the microbatch.
+    place: dict[bytes, int] = {}
+    unique_refs: list[tuple[CachedRun, int]] = []
+    tok_idx_list: list[int] = []
+    for run, rid in all_token_refs:
+        dig = run.row_digest_bytes[rid]
+        slot = place.get(dig)
+        if slot is None:
+            slot = len(unique_refs)
+            place[dig] = slot
+            unique_refs.append((run, rid))
+        tok_idx_list.append(slot)
 
     by_length: dict[int, list[int]] = {}
     for slot, (run, pid, _) in enumerate(prog_specs):
@@ -678,6 +695,7 @@ def pack_cached_replay(macros_spec: list[tuple[CachedRun, int]], vocabulary, *, 
     groups: list[ProgramGroup] = []
     for length, slots in sorted(by_length.items()):
         p_refs: list[tuple[CachedRun, int]] = []
+        p_field_idx: list[int] = []
         p_lengths: list[int] = []
         p_nodes: list[int] = []
         p_edges_chunks: list[np.ndarray] = []
@@ -689,8 +707,19 @@ def pack_cached_replay(macros_spec: list[tuple[CachedRun, int]], vocabulary, *, 
             arr = run.arrays
             n0, n1 = int(arr["prog_node_offsets"][pid]), int(arr["prog_node_offsets"][pid + 1])
             n_nodes = n1 - n0
-            for nr in arr["prog_node_rows"][n0:n1].tolist():
-                p_refs.append((run, nr))
+            if single_stack:
+                rdigs = run.row_digest_bytes
+                for nr in arr["prog_node_rows"][n0:n1].tolist():
+                    dig = rdigs[nr]
+                    fslot = place.get(dig)
+                    if fslot is None:
+                        fslot = len(unique_refs)
+                        place[dig] = fslot
+                        unique_refs.append((run, nr))
+                    p_field_idx.append(fslot)
+            else:
+                for nr in arr["prog_node_rows"][n0:n1].tolist():
+                    p_refs.append((run, nr))
             p_nodes.extend(local_row * length + j for j in range(n_nodes))
             p_lengths.append(n_nodes)
             e0, e1 = int(arr["prog_edge_offsets"][pid]), int(arr["prog_edge_offsets"][pid + 1])
@@ -711,7 +740,7 @@ def pack_cached_replay(macros_spec: list[tuple[CachedRun, int]], vocabulary, *, 
         )
         groups.append(
             ProgramGroup(
-                _pack_fields_from_refs(p_refs),
+                None if single_stack else _pack_fields_from_refs(p_refs),
                 length,
                 torch.tensor(p_lengths, dtype=torch.long),
                 edges_tensor,
@@ -721,22 +750,11 @@ def pack_cached_replay(macros_spec: list[tuple[CachedRun, int]], vocabulary, *, 
                 torch.as_tensor(slots, dtype=torch.long),
                 torch.tensor(p_nodes, dtype=torch.long),
                 route_program_rows(slots, wanted_routes) if wanted_routes else (),
+                field_index=torch.tensor(p_field_idx, dtype=torch.long) if single_stack else None,
             )
         )
 
-    # Distinct token row deduplication across the microbatch (`distinct=True`).
-    place: dict[bytes, int] = {}
-    unique_refs: list[tuple[CachedRun, int]] = []
-    tok_idx_list: list[int] = []
-    for run, rid in all_token_refs:
-        dig = run.row_digest_bytes[rid]
-        slot = place.get(dig)
-        if slot is None:
-            slot = len(unique_refs)
-            place[dig] = slot
-            unique_refs.append((run, rid))
-        tok_idx_list.append(slot)
-    if len(unique_refs) < len(all_token_refs):
+    if single_stack or len(unique_refs) < len(all_token_refs):
         token_fields = _pack_fields_from_refs(unique_refs)
         token_index = torch.tensor(tok_idx_list, dtype=torch.long)
     else:
@@ -802,6 +820,7 @@ def pack_cached_replay(macros_spec: list[tuple[CachedRun, int]], vocabulary, *, 
         host_rules=host_rules,
         in_combat=in_combat_tensor,
         phase_mode=phase_mode,
+        host_route_referenced=host_route_referenced,
     )
     return Replay(
         batch,

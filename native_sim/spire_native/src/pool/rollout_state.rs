@@ -34,6 +34,10 @@ const PLAYER_RESOURCES: &[&str] = &[
     "relics",
 ];
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize)]
 pub struct RoundConfig {
     pub precision: String,
@@ -56,6 +60,8 @@ pub struct RoundConfig {
     pub trajectory_mode: String,
     pub combat_frames: bool,
     pub keep_obs_cache: bool,
+    #[serde(default = "default_true")]
+    pub keep_shard_frames: bool,
     pub fight_entries_default: bool,
     pub entry_saves_default: bool,
 }
@@ -1692,7 +1698,8 @@ pub fn finalize_run_payload(
     }
 
     // Build digest_gz & gae_scalars_gz (when segment layout)
-    let digest_gz = if is_segment_layout && !digest_unreadable {
+    let want_digest = is_segment_layout && cfg.keep_shard_frames;
+    let digest_gz = if want_digest && !digest_unreadable {
         let mut payload = json!({
             "run_id": run_id,
             "group": job.group,
@@ -1754,8 +1761,10 @@ pub fn finalize_run_payload(
         None
     };
 
-    // Build shard `member_gz` if `is_segment_layout` (fast JSON assembly using pre-serialized step frames)
-    let member_gz = if is_segment_layout {
+    // Build shard `member_gz` if `is_segment_layout` (fast JSON assembly using pre-serialized step frames).
+    // When `keep_shard_frames` is false (cache-only PPO waves), skip full JSON shards on complete runs
+    // while still emitting quarantine traces for failed runs.
+    let member_gz = if is_segment_layout && (cfg.keep_shard_frames || !is_complete) {
         let mut full = base_trace.clone();
         if let Some(bnd) = boundaries {
             full.insert("value_boundaries".into(), json!(bnd.records));

@@ -15,6 +15,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import threading
 import time
 
 import numpy as np
@@ -40,11 +41,28 @@ def is_native_rust_engine(engine_root: str | Path | None) -> bool:
     return isinstance(engine_root, str) and engine_root.strip().lower() == NATIVE_RUST_ENGINE
 
 
+_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
+_LIB_LOCK = threading.Lock()
+
+
 def _load_lib(path: str | Path | None = None) -> ctypes.CDLL:
-    so = Path(path) if path is not None else DEFAULT_LIB
-    if not so.is_file():
-        raise FileNotFoundError(f"libspire_native.so not found at {so}")
-    lib = ctypes.CDLL(str(so))
+    so = (Path(path) if path is not None else DEFAULT_LIB).resolve()
+    cached = _LIB_CACHE.get(so)
+    if cached is not None:
+        return cached
+    with _LIB_LOCK:
+        cached = _LIB_CACHE.get(so)
+        if cached is not None:
+            return cached
+        if not so.is_file():
+            raise FileNotFoundError(f"libspire_native.so not found at {so}")
+        lib = ctypes.CDLL(str(so))
+        _init_lib_signatures(lib)
+        _LIB_CACHE[so] = lib
+        return lib
+
+
+def _init_lib_signatures(lib: ctypes.CDLL) -> None:
 
     # SimHandle FFI
     lib.sim_create.argtypes = [ctypes.c_int]
@@ -121,7 +139,6 @@ def _load_lib(path: str | Path | None = None) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.pool_completed_vec_item.restype = ctypes.c_int
-    return lib
 
 
 def build_assets_init(vocabulary) -> dict:
@@ -563,6 +580,7 @@ class NativeSamplers:
         traj = layout.get("trajectory", True)
         trajectory_mode = "none" if traj is False else ("summary" if traj == "summary" else "full")
         combat_frames = bool(layout.get("combat_frames", True))
+        shard_frames = bool(layout.get("shard_frames", True))
         fight_entries_default = bool(layout.get("fight_entries", False))
         entry_saves_default = bool(layout.get("entry_saves", True))
 
@@ -586,6 +604,7 @@ class NativeSamplers:
             "trajectory_mode": trajectory_mode,
             "combat_frames": combat_frames,
             "keep_obs_cache": (trajectory_mode == "none"),
+            "keep_shard_frames": shard_frames,
             "fight_entries_default": fight_entries_default,
             "entry_saves_default": entry_saves_default,
         }
@@ -851,3 +870,14 @@ class NativeRustEngine:
 
     def __exit__(self, *_):
         self.close()
+
+
+# Ensure mimalloc process init inside libspire_native.so binds to the main thread
+# rather than a short-lived ThreadPoolExecutor worker (e.g. FightTargets._start_hosts).
+if DEFAULT_LIB.is_file() and threading.current_thread() is threading.main_thread():
+    _warm_lib = _load_lib(DEFAULT_LIB)
+    _warm_h = _warm_lib.sim_create(0)
+    if _warm_h:
+        _warm_lib.sim_destroy(_warm_h)
+    del _warm_lib, _warm_h
+

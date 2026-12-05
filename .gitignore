@@ -11,7 +11,7 @@ __pycache__/
 /runs/
 /checkpoints/
 /data/
-/build/
+/build
 /dist/
 bin/
 obj/

@@ -25,7 +25,7 @@ import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from main.data.index import HEADER, INDEX, ShardWriter, index_row, member, read_index
+from main.data.index import CONTRACTS, HEADER, INDEX, ShardWriter, index_row, member, read_index
 from main.data.obs_cache import CACHE_DIR, CACHE_INDEX, ObsCacheWriter, merge_obs_cache
 from main.data.shards import RunShards
 from main.env.protocol import CHARACTERS
@@ -104,7 +104,7 @@ class WaveWriter:
             self.recorded += bool(row.get("distributions"))
         # The contracts of the rows found, from one of their runs each.
         for row in self.shards.rows:
-            if row["contract"] not in self.shards.contracts:
+            if row["contract"] not in self.shards.contracts and row.get("shard") is not None:
                 run = RunShards(self.directory, [row]).read([row["shard"]])[0]
                 self.shards.contracts[row["contract"]] = run["contract"]
         self.fights = FightWriter(self.directory, self.done if resume else None) if fight_entries else None
@@ -194,7 +194,7 @@ class WaveWriter:
             "complete",
             run["run_id"],
             maps,
-            run["member"],
+            run.get("member"),
             row,
             run["stored_steps"],
             run["contract"],
@@ -286,8 +286,14 @@ def merge_rank_waves(directory, rank_dirs):
         number = 0
         if not (stage / INDEX).exists():
             (stage / INDEX).write_bytes(member(HEADER))
+        merged_contracts = {}
+        if (stage / CONTRACTS).is_file():
+            merged_contracts.update(json.loads((stage / CONTRACTS).read_text(encoding="utf-8")))
         with (stage / INDEX).open("ab") as index:
             for source in sources:
+                src_contracts = source / CONTRACTS
+                if src_contracts.is_file():
+                    merged_contracts.update(json.loads(src_contracts.read_text(encoding="utf-8")))
                 shard_map = {}
                 for shard in sorted((source / "accepted").glob("*.jsonl.gz")):
                     while (accepted / f"{number:05d}.jsonl.gz").exists():
@@ -298,7 +304,8 @@ def merge_rank_waves(directory, rank_dirs):
                     number += 1
                 if (source / INDEX).is_file():
                     for row in read_index(source):
-                        index.write(member(dict(row, shard=shard_map[row["shard"]])))
+                        mapped_shard = shard_map[row["shard"]] if row.get("shard") is not None else None
+                        index.write(member(dict(row, shard=mapped_shard)))
                 for name in (digests.FILE, digests.GAE_FILE, FIGHT_FILE):
                     path = source / name
                     if not path.is_file() or not path.stat().st_size:
@@ -321,6 +328,8 @@ def merge_rank_waves(directory, rank_dirs):
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             dest.unlink(missing_ok=True)
                             os.link(path, dest)
+        if merged_contracts:
+            (stage / CONTRACTS).write_text(json.dumps(merged_contracts, ensure_ascii=False), encoding="utf-8")
         merge_obs_cache(stage, sources)
         # Both trees stay intact up to publication. The temporary directory then
         # owns the previous tree, including its completed .rank-* directories.

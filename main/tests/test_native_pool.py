@@ -350,3 +350,96 @@ def test_native_samplers_resume_fight_from_save_path(tmp_path: Path):
         assert r.get("obs_cache")
         member = orjson.loads(gzip.decompress(r["member"]))
         validate_run(member)
+
+
+def test_native_rust_engine_cross_thread_pool_safety():
+    _require_native_lib()
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        engs = list(ex.map(lambda _: NativeRustEngine(privileged=True), range(4)))
+    try:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            phases = list(ex.map(lambda e: e.reset("Ironclad", "thread-safe-1", 9)["public"]["phase"], engs))
+        assert len(phases) == 4
+        assert all(p in ("map", "event", "combat") for p in phases)
+    finally:
+        for eng in engs:
+            eng.close()
+
+
+def test_cache_only_wave_no_json_shards_with_resume_and_replay(tmp_path: Path):
+    _require_native_lib()
+    from main.data.shards import RunShards
+    from main.learn.loader import stream
+    from main.network.config import TrainConfig
+    from main.play.groups import WaveWriter, merge_rank_waves
+
+    model, vocab = _tiny_policy(asymmetric_value=True, seed=23)
+    runner = RolloutRunner(
+        model,
+        vocab,
+        precision="no",
+        version=1,
+        max_steps=80,
+        ascension=9,
+        temperatures={"combat": 0.45, "other": 0.85},
+        two_chain=True,
+        value_boundaries=True,
+        reward_version=model.config.reward_version,
+        iteration=1,
+    )
+    wave_dir = tmp_path / "runs-000"
+    jobs = [
+        (
+            "Ironclad",
+            {"seed": f"cache-only-{i}", "run_id": f"cache-only-{i}", "group": f"cache-only-{i}", "until_act": 2},
+            None,
+        )
+        for i in range(2)
+    ]
+    layout = dict(SEGMENTS, combat_frames=True, fight_entries=True, entry_saves=True, shard_frames=False)
+    writer = WaveWriter(wave_dir, fight_entries=True, async_io=False)
+    try:
+        with NativeSamplers(model, vocab, engines=2, threads=2, max_batch=8) as pool:
+            pool.collect(runner, jobs, sample=True, on_run=lambda _, r: writer.add(r), layout=layout)
+    finally:
+        writer.close_files()
+
+    # No full JSON shards or digests written; obs-cache, gae-scalars, and contracts.json exist.
+    assert list((wave_dir / "accepted").glob("*.jsonl.gz")) == []
+    assert (wave_dir / "contracts.json").is_file()
+    assert (wave_dir / "gae-scalars.jsonl.gz").stat().st_size > 0
+    assert (wave_dir / "obs-cache" / "index.jsonl").stat().st_size > 0
+
+    # WaveWriter(resume=True) recovers done + contracts without touching accepted/*.jsonl.gz.
+    resumed = WaveWriter(wave_dir, resume=True, fight_entries=True, async_io=False)
+    try:
+        assert resumed.done == {"cache-only-0", "cache-only-1"}
+        assert len(resumed.shards.contracts) == 1
+    finally:
+        resumed.close_files()
+
+    # Stream from obs-cache and verify replay forward + backward runs with shared ProgramGroup.field_index.
+    shards = RunShards(wave_dir)
+    assert shards.macros > 0
+    cfg = TrainConfig(precision="no", loader_workers=0, logical_batch_size=32, microbatch_size=32)
+    model.train()
+    seen_shared_prog = False
+    for logical in stream(shards, vocab, cfg, window_shards=4, shuffle=False):
+        for micro, prep in logical:
+            assert prep is not None
+            if prep.batch.programs:
+                assert all(g.field_index is not None and g.fields is None for g in prep.batch.programs)
+                seen_shared_prog = True
+            lp, ent, acc, vals = model.replay(prep, with_accuracy=True, with_values=True)
+            (lp.sum() + vals.sum()).backward()
+    assert seen_shared_prog
+
+    # Also verify merge_rank_waves handles shard=None rows cleanly.
+    merged_dir = tmp_path / "merged"
+    merge_rank_waves(merged_dir, [wave_dir])
+    merged_shards = RunShards(merged_dir)
+    assert merged_shards.macros == shards.macros
+    assert (merged_dir / "contracts.json").is_file()
+

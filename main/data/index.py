@@ -11,6 +11,7 @@ from main.env.seeds import seed_group
 
 
 INDEX = "index.jsonl.gz"
+CONTRACTS = "contracts.json"
 HEADER = dict(kind="policy_index", control_version=CONTROL_VERSION)
 # What the index says of a sampled run beyond its identity: its policy, its
 # iteration, its group and how it ended, for the advantages and the reports.
@@ -110,7 +111,10 @@ class ShardWriter:
         append = resume and path.is_file()
         if append:
             self.rows = read_index(self.directory)
-            self.shards = sorted({row["shard"] for row in self.rows})
+            self.shards = sorted({row["shard"] for row in self.rows if row.get("shard")})
+            contracts_path = self.directory / CONTRACTS
+            if contracts_path.is_file():
+                self.contracts.update(json.loads(contracts_path.read_text(encoding="utf-8")))
             (self.directory / "accepted").mkdir(exist_ok=True)
         else:
             (self.directory / "accepted").mkdir()
@@ -130,8 +134,18 @@ class ShardWriter:
             self.index.write(line)
 
     def write(self, member, row, samples, contract):
-        """A run: its gzip member, its index row without shard and line, how many
-        samples (decision steps) it holds, and the engine contract it names."""
+        """A run: its gzip member (or None for obs-cache-only waves), its index row
+        without shard and line, how many samples (decision steps) it holds, and the
+        engine contract it names."""
+        if member is None:
+            is_new = row["contract"] not in self.contracts
+            self.contracts[row["contract"]] = contract
+            if is_new:
+                stage = self.directory / (CONTRACTS + ".tmp")
+                stage.write_text(json.dumps(self.contracts, ensure_ascii=False), encoding="utf-8")
+                stage.replace(self.directory / CONTRACTS)
+            self._index_row(dict(row, shard=None, line=None))
+            return
         if self.stream is None or self.filled >= self.limit:
             self.close_shard()
             number = len(self.shards)

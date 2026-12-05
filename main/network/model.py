@@ -313,7 +313,19 @@ class SharedEncoder(nn.Module):
         use the current frame and are recomputed on every decision."""
         cached = isinstance(batch, TableBatch)
         has_token_fields = (not cached) or bool(len(batch.new_token_rows))
-        if has_token_fields and batch.programs:
+        shared_prog_fields = (
+            (not cached)
+            and bool(batch.programs)
+            and all(group.field_index is not None for group in batch.programs)
+        )
+        unique_node_weights = None
+        if shared_prog_fields:
+            token_vecs = self._call_fields(batch.tokens)
+            unique_node_weights = batch.tokens.numbers[..., 7].amax(-1).float()
+            program_field_vecs = tuple(
+                token_vecs.index_select(0, group.field_index) for group in batch.programs
+            )
+        elif has_token_fields and batch.programs:
             from main.encoding.batch import Fields
             parts = [batch.tokens, *(group.fields for group in batch.programs)]
             sizes = [batch.tokens.mask.shape[0], *(len(group.nodes) for group in batch.programs)]
@@ -341,13 +353,17 @@ class SharedEncoder(nn.Module):
             base = entity_table[batch.token_rows]
             vectors = table.program_vectors
             route_nodes = table.nodes
+            group_nodes = None
+            prog_loc = None
         else:
             entity_table = token_vecs
             if batch.token_index is not None:
                 entity_table = entity_table[batch.token_index]
             base = entity_table
             vectors = base.new_zeros((batch.program_count, base.shape[-1]))
-            route_nodes = {}
+            route_nodes = None
+            group_nodes = []
+            prog_loc = {}
 
         slots, program_ids = batch.host_rules
         route_rows = np.flatnonzero(slots)
@@ -358,23 +374,33 @@ class SharedEncoder(nn.Module):
             if group.length == 1:
                 pooled = nodes[:, 0]
             else:
-                node_weights = group.fields.numbers[..., 7].amax(-1).float()
+                if unique_node_weights is not None and group.field_index is not None:
+                    node_weights = unique_node_weights.index_select(0, group.field_index)
+                else:
+                    node_weights = group.fields.numbers[..., 7].amax(-1).float()
                 weights = node_weights.new_zeros(mask.numel()).index_copy_(0, group.nodes, node_weights).view_as(mask)
                 total = weights.sum(1, keepdim=True)
                 weights = torch.where((total - 1).abs() < 1e-5, weights, mask / group.lengths[:, None])
                 pooled = (nodes * weights.unsqueeze(-1)).sum(1)
             vectors.index_copy_(0, group.slots, pooled.to(vectors.dtype))
-            for i, program in group.route_programs:
-                mem, msk = nodes[i], mask[i]
-                mlen = mem.shape[0]
-                # Pre-pad once on cache insertion to 32 (or 64) so reads avoid repeated per-pass F.pad calls.
-                target_len = 32 if mlen <= 32 else (64 if mlen <= 64 else mlen)
-                if mlen < target_len:
-                    mem = F.pad(mem, (0, 0, 0, target_len - mlen))
-                    msk = F.pad(msk, (0, target_len - mlen), value=False)
-                route_nodes[program] = (mem, msk)
-                if cached and target_len in (32, 64):
-                    table.put_route(program, target_len, mem, msk)
+            if cached:
+                for i, program in group.route_programs:
+                    mem, msk = nodes[i], mask[i]
+                    mlen = mem.shape[0]
+                    # Pre-pad once on cache insertion to 32 (or 64) so reads avoid repeated per-pass F.pad calls.
+                    target_len = 32 if mlen <= 32 else (64 if mlen <= 64 else mlen)
+                    if mlen < target_len:
+                        mem = F.pad(mem, (0, 0, 0, target_len - mlen))
+                        msk = F.pad(msk, (0, target_len - mlen), value=False)
+                    route_nodes[program] = (mem, msk)
+                    if target_len in (32, 64):
+                        table.put_route(program, target_len, mem, msk)
+            elif group.route_programs:
+                # Keep full [count, length, D] group tensors directly (zero per-program F.pad / torch.stack!).
+                g_slot = len(group_nodes)
+                group_nodes.append((nodes, mask))
+                for i, program in group.route_programs:
+                    prog_loc[program] = (g_slot, i)
 
         base = base + vectors[batch.token_programs]
         inputs = self._referenced(base, batch)
@@ -382,48 +408,69 @@ class SharedEncoder(nn.Module):
             # All four queries of a frontier share the same node matrix. Several
             # frames may also use that program with different player states.
             rows_by_program = {}
-            for row in route_rows:
-                rows_by_program.setdefault(program_ids[row], []).append(row)
+            for row, pid in zip(route_rows.tolist(), program_ids[route_rows].tolist()):
+                rows_by_program.setdefault(pid, []).append(row)
             # Chunk into uniform query width (usually 4) so all route programs run in one batched bmm.
             chunk_q = 4
             chunks_rows = []
             chunks_prog = []
             chunks_len = []
+            use_group_gather = not cached
             use_contig = cached
-            for program, rows in rows_by_program.items():
-                if use_contig and program in table.route_slot:
-                    mlen, rslot = table.route_slot[program]
-                    for off in range(0, len(rows), chunk_q):
-                        chunks_rows.append(rows[off:off + chunk_q])
-                        chunks_prog.append(rslot)
-                        chunks_len.append(mlen)
-                else:
-                    use_contig = False
-                    break
-            if not use_contig:
-                chunks_rows = []
-                chunks_mem = []
-                chunks_mask = []
-                chunks_len = []
+            group_spans = []
+            if use_group_gather:
+                by_gslot = {}
                 for program, rows in rows_by_program.items():
-                    memory, mask = route_nodes[program]
-                    mlen = memory.shape[0]
+                    g_slot, local_i = prog_loc[program]
+                    g_list = by_gslot.setdefault(g_slot, [])
                     for off in range(0, len(rows), chunk_q):
-                        chunks_rows.append(rows[off:off + chunk_q])
-                        chunks_mem.append(memory)
-                        chunks_mask.append(mask)
-                        chunks_len.append(mlen)
+                        g_list.append((rows[off:off + chunk_q], local_i))
+                for g_slot, items in by_gslot.items():
+                    c0 = len(chunks_rows)
+                    local_is = []
+                    for r_chunk, local_i in items:
+                        chunks_rows.append(r_chunk)
+                        local_is.append(local_i)
+                    group_spans.append((g_slot, c0, len(chunks_rows), local_is))
+            else:
+                for program, rows in rows_by_program.items():
+                    if use_contig and program in table.route_slot:
+                        mlen, rslot = table.route_slot[program]
+                        for off in range(0, len(rows), chunk_q):
+                            chunks_rows.append(rows[off:off + chunk_q])
+                            chunks_prog.append(rslot)
+                            chunks_len.append(mlen)
+                    else:
+                        use_contig = False
+                        break
+                if not use_contig:
+                    chunks_rows = []
+                    chunks_mem = []
+                    chunks_mask = []
+                    chunks_len = []
+                    for program, rows in rows_by_program.items():
+                        memory, mask = route_nodes[program]
+                        mlen = memory.shape[0]
+                        for off in range(0, len(rows), chunk_q):
+                            chunks_rows.append(rows[off:off + chunk_q])
+                            chunks_mem.append(memory)
+                            chunks_mask.append(mask)
+                            chunks_len.append(mlen)
             n_chunks = len(chunks_rows)
-            actual_max_q = max(len(r) for r in chunks_rows)
-            idx_np = np.zeros((n_chunks, actual_max_q), dtype=np.int64)
-            slot_np = np.zeros((n_chunks, actual_max_q), dtype=np.int64)
-            q_valid_np = np.zeros((n_chunks, actual_max_q), dtype=bool)
-            for ci, rows in enumerate(chunks_rows):
-                k = len(rows)
-                arr_r = np.asarray(rows, dtype=np.int64)
-                idx_np[ci, :k] = arr_r
-                slot_np[ci, :k] = slots[arr_r] - 1
-                q_valid_np[ci, :k] = True
+            actual_max_q = max(map(len, chunks_rows))
+            all_full = all(len(r) == actual_max_q for r in chunks_rows)
+            if all_full:
+                idx_np = np.asarray(chunks_rows, dtype=np.int64)
+                slot_np = slots[idx_np] - 1
+                q_valid_np = None
+            else:
+                idx_np = np.zeros((n_chunks, actual_max_q), dtype=np.int64)
+                q_valid_np = np.zeros((n_chunks, actual_max_q), dtype=bool)
+                for ci, rows in enumerate(chunks_rows):
+                    k = len(rows)
+                    idx_np[ci, :k] = rows
+                    q_valid_np[ci, :k] = True
+                slot_np = np.where(q_valid_np, slots[idx_np] - 1, 0)
             if base.is_cuda:
                 ridx = self._route_pin_idx
                 self._route_pin_idx = ridx ^ 1
@@ -431,24 +478,21 @@ class SharedEncoder(nn.Module):
                 buf_i64 = self._route_pin_i64[ridx]
                 if buf_i64 is None or buf_i64.numel() < need_i64:
                     cap = max(2048, 1 << (need_i64 - 1).bit_length())
-                    with torch.inference_mode(False):
+                    with torch.inference_mode(False), torch.no_grad():
                         buf_i64 = torch.empty((cap,), dtype=torch.int64, pin_memory=True)
                     self._route_pin_i64[ridx] = buf_i64
                 p_len = 2 * n_chunks * actual_max_q
-                p_view = buf_i64[:p_len].view(2, n_chunks, actual_max_q)
-                p_view[0].copy_(torch.from_numpy(idx_np))
-                p_view[1].copy_(torch.from_numpy(slot_np))
-                placement = p_view.to(base.device, non_blocking=True)
+                with torch.inference_mode(False), torch.no_grad():
+                    p_view = buf_i64[:p_len].view(2, n_chunks, actual_max_q)
+                    p_view[0].copy_(torch.from_numpy(idx_np))
+                    p_view[1].copy_(torch.from_numpy(slot_np))
+                    placement = p_view.to(base.device, non_blocking=True)
             else:
                 ridx = 0
                 buf_i64 = None
                 placement = on_device(np.stack((idx_np, slot_np)), base.device)
             indices, slots_in_group = placement[0], placement[1]
             q = self.route_queries[slots_in_group] + inputs[indices]
-            # Group chunks by pre-padded memory length (32 vs 64) to avoid any per-pass F.pad calls.
-            by_mlen = {}
-            for ci, ml in enumerate(chunks_len):
-                by_mlen.setdefault(ml, []).append(ci)
             # If no reference_source reads from a route token, adding route summaries directly to
             # `inputs` produces the exact same result without running `_referenced()` a second time.
             skip_second_ref = getattr(batch, "host_route_referenced", None) is False
@@ -470,12 +514,13 @@ class SharedEncoder(nn.Module):
                 buf_b = self._route_pin_bool[ridx]
                 if buf_b is None or buf_b.numel() < n_b:
                     cap = max(1024, 1 << (n_b - 1).bit_length())
-                    with torch.inference_mode(False):
+                    with torch.inference_mode(False), torch.no_grad():
                         buf_b = torch.empty((cap,), dtype=torch.bool, pin_memory=True)
                     self._route_pin_bool[ridx] = buf_b
-                v = buf_b[:n_b].view(arr_np.shape)
-                v.copy_(torch.from_numpy(arr_np))
-                return v.to(base.device, non_blocking=True)
+                with torch.inference_mode(False), torch.no_grad():
+                    v = buf_b[:n_b].view(arr_np.shape)
+                    v.copy_(torch.from_numpy(arr_np))
+                    return v.to(base.device, non_blocking=True)
 
             off_i64 = 2 * n_chunks * actual_max_q
             def _pin_i64_1d(vals):
@@ -483,48 +528,68 @@ class SharedEncoder(nn.Module):
                 arr = np.asarray(vals, dtype=np.int64)
                 if not base.is_cuda:
                     return on_device(arr, base.device)
-                v = buf_i64[off_i64:off_i64 + len(vals)]
-                v.copy_(torch.from_numpy(arr))
-                off_i64 += len(vals)
-                return v.to(base.device, non_blocking=True)
+                with torch.inference_mode(False), torch.no_grad():
+                    v = buf_i64[off_i64:off_i64 + len(vals)]
+                    v.copy_(torch.from_numpy(arr))
+                    off_i64 += len(vals)
+                    return v.to(base.device, non_blocking=True)
 
-            if len(by_mlen) == 1:
-                ml0 = next(iter(by_mlen))
-                if use_contig:
-                    rs_t = _pin_i64_1d(chunks_prog)
-                    mem_tbl, msk_tbl = table.route_buffers(ml0)
-                    memory = mem_tbl.index_select(0, rs_t)
-                    mask_t = msk_tbl.index_select(0, rs_t)
-                else:
-                    memory = torch.stack(chunks_mem)
-                    mask_t = torch.stack(chunks_mask)
-                summary = _route_bmm(q, memory, mask_t)
-                if q_valid_np.all():
+            if use_group_gather:
+                summaries = []
+                for g_slot, c0, c1, local_is in group_spans:
+                    nodes_g, mask_g = group_nodes[g_slot]
+                    li_t = _pin_i64_1d(local_is)
+                    mem_g = nodes_g.index_select(0, li_t)
+                    msk_g = mask_g.index_select(0, li_t)
+                    summaries.append(_route_bmm(q[c0:c1], mem_g, msk_g))
+                summary = summaries[0] if len(summaries) == 1 else torch.cat(summaries, dim=0)
+                if all_full:
                     target_buf = target_buf.index_add(0, indices.flatten(), summary.flatten(0, 1))
                 else:
                     q_valid = _pin_bool(q_valid_np)
                     target_buf = target_buf.index_add(0, indices[q_valid], summary[q_valid])
             else:
-                all_valid = q_valid_np.all()
-                q_valid = None if all_valid else _pin_bool(q_valid_np)
-                for ml, cis in by_mlen.items():
-                    ci_t = _pin_i64_1d(cis)
-                    q_g = q.index_select(0, ci_t)
+                # Group chunks by pre-padded memory length (32 vs 64) to avoid any per-pass F.pad calls.
+                by_mlen = {}
+                for ci, ml in enumerate(chunks_len):
+                    by_mlen.setdefault(ml, []).append(ci)
+                if len(by_mlen) == 1:
+                    ml0 = next(iter(by_mlen))
                     if use_contig:
-                        rs_t = _pin_i64_1d([chunks_prog[i] for i in cis])
-                        mem_tbl, msk_tbl = table.route_buffers(ml)
-                        mem_g = mem_tbl.index_select(0, rs_t)
-                        msk_g = msk_tbl.index_select(0, rs_t)
+                        rs_t = _pin_i64_1d(chunks_prog)
+                        mem_tbl, msk_tbl = table.route_buffers(ml0)
+                        memory = mem_tbl.index_select(0, rs_t)
+                        mask_t = msk_tbl.index_select(0, rs_t)
                     else:
-                        mem_g = torch.stack([chunks_mem[i] for i in cis])
-                        msk_g = torch.stack([chunks_mask[i] for i in cis])
-                    summary = _route_bmm(q_g, mem_g, msk_g)
-                    idx_g = indices.index_select(0, ci_t)
-                    if all_valid:
-                        target_buf = target_buf.index_add(0, idx_g.flatten(), summary.flatten(0, 1))
+                        memory = torch.stack(chunks_mem)
+                        mask_t = torch.stack(chunks_mask)
+                    summary = _route_bmm(q, memory, mask_t)
+                    if all_full:
+                        target_buf = target_buf.index_add(0, indices.flatten(), summary.flatten(0, 1))
                     else:
-                        qv_g = q_valid.index_select(0, ci_t)
-                        target_buf = target_buf.index_add(0, idx_g[qv_g], summary[qv_g])
+                        q_valid = _pin_bool(q_valid_np)
+                        target_buf = target_buf.index_add(0, indices[q_valid], summary[q_valid])
+                else:
+                    all_valid = all_full
+                    q_valid = None if all_valid else _pin_bool(q_valid_np)
+                    for ml, cis in by_mlen.items():
+                        ci_t = _pin_i64_1d(cis)
+                        q_g = q.index_select(0, ci_t)
+                        if use_contig:
+                            rs_t = _pin_i64_1d([chunks_prog[i] for i in cis])
+                            mem_tbl, msk_tbl = table.route_buffers(ml)
+                            mem_g = mem_tbl.index_select(0, rs_t)
+                            msk_g = msk_tbl.index_select(0, rs_t)
+                        else:
+                            mem_g = torch.stack([chunks_mem[i] for i in cis])
+                            msk_g = torch.stack([chunks_mask[i] for i in cis])
+                        summary = _route_bmm(q_g, mem_g, msk_g)
+                        idx_g = indices.index_select(0, ci_t)
+                        if all_valid:
+                            target_buf = target_buf.index_add(0, idx_g.flatten(), summary.flatten(0, 1))
+                        else:
+                            qv_g = q_valid.index_select(0, ci_t)
+                            target_buf = target_buf.index_add(0, idx_g[qv_g], summary[qv_g])
             if skip_second_ref:
                 inputs = target_buf
             else:
