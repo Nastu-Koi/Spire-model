@@ -3,6 +3,8 @@ import fcntl
 import hashlib
 import json
 import shutil
+import subprocess
+import sys
 import time
 import uuid
 from collections import Counter
@@ -217,7 +219,26 @@ def reduce_noise(learner):
                 group[key] *= .5
 
 
-def run(output, settings, device, checkpoints, iterations, *, denoise=False):
+def _run_periodic_eval(checkpoint, dev_seeds, output_dir, *, device, ascension, workers):
+    cmd = [
+        sys.executable, "-m", "main", "--device", str(device), "evaluate",
+        "--checkpoint", str(checkpoint),
+        "--weights", "ema",
+        "--precision", "fp32",
+        "--ascension", str(ascension),
+        "--seeds", str(dev_seeds),
+        "--workers", str(max(1, min(64, int(workers)))),
+        "--output", str(output_dir),
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def run(output, settings, device, checkpoints, iterations, *, denoise=False,
+        archive_every=None, eval_every=None):
+    if archive_every is not None and archive_every < 0:
+        raise ValueError("archive_every must be non-negative")
+    if eval_every is not None and eval_every < 0:
+        raise ValueError("eval_every must be non-negative")
     output, checkpoints = Path(output), Path(checkpoints)
     already = torch.distributed.is_available() and torch.distributed.is_initialized()
     dist_ctx = init_distributed(device)
@@ -232,7 +253,10 @@ def run(output, settings, device, checkpoints, iterations, *, denoise=False):
                     except BlockingIOError:
                         raise ValueError(f"Another trainer is writing to {directory}") from None
             barrier(dist_ctx)
-            result = _run(output, settings, dist_ctx.device, checkpoints, iterations, denoise, dist_ctx=dist_ctx)
+            result = _run(
+                output, settings, dist_ctx.device, checkpoints, iterations, denoise,
+                dist_ctx=dist_ctx, archive_every=archive_every, eval_every=eval_every,
+            )
             barrier(dist_ctx)
             return result
     finally:
@@ -302,7 +326,8 @@ def _sampling_summary(waves):
     )
 
 
-def _run(output, settings, device, checkpoints, iterations, denoise, *, dist_ctx=SINGLE):
+def _run(output, settings, device, checkpoints, iterations, denoise, *, dist_ctx=SINGLE,
+         archive_every=None, eval_every=None):
     identity = output / "iterate.json"
     saved = json.loads(identity.read_text()) if identity.is_file() else None
     fresh = settings.initial_seed is not None
@@ -592,12 +617,31 @@ def _run(output, settings, device, checkpoints, iterations, denoise, *, dist_ctx
                 learner.save(current, extra=extra)
                 if number == 10:
                     archive_checkpoint(current, final_checkpoint)
+                periodic_archive = (archive_every and number % archive_every == 0) or (
+                    eval_every and number % eval_every == 0
+                )
+                if periodic_archive and number != 10:
+                    archive_checkpoint(current, checkpoints / f"round-{number:04d}")
                 write_run(directory/"report.json", report)
                 prune_round_artifacts(output, number)
             else:
                 prior = learner.checkpoint_metadata.get("training_seeds", [])
                 learner.checkpoint_metadata["training_seeds"] = sorted(set(prior) | seeds_used)
             barrier(dist_ctx)
+            if eval_every and number % eval_every == 0 and settings.dev_seeds:
+                if hasattr(pool, "rest"):
+                    pool.rest()
+                if str(device).startswith("cuda"):
+                    torch.cuda.empty_cache()
+                if dist_ctx.is_main:
+                    eval_ckpt = final_checkpoint if number == 10 else checkpoints / f"round-{number:04d}"
+                    eval_out = output / f"eval-r{number:04d}-ema"
+                    if not (eval_out / "report.json").is_file():
+                        _run_periodic_eval(
+                            eval_ckpt, settings.dev_seeds, eval_out,
+                            device=device, ascension=cfg.ascension, workers=settings.workers,
+                        )
+                barrier(dist_ctx)
             if iterations is not None:
                 history["iterations"][str(number)] = report
     if iterations is not None and iterations >= 10:

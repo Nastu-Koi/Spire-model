@@ -84,7 +84,7 @@ def parser():
         type=int,
         help="Initial distinct entries (default 64); fresh groups fill the natural macro target",
     )
-    x.add_argument("--archive-every", type=int, default=20)
+    x.add_argument("--archive-every", type=int)
     x.add_argument("--price-every", type=int)
     x.add_argument("--price-pairs", type=int)
     x.add_argument("--fight-macro-ratio", type=float)
@@ -98,7 +98,7 @@ def parser():
         "--dev-seeds",
         help="Fixed development seeds (six characters × 100 for the A10 mainline)",
     )
-    x.add_argument("--eval-every", type=int, default=20)
+    x.add_argument("--eval-every", type=int)
     x.add_argument(
         "--async-actor-gpus",
         help="Comma-separated physical GPU ids for the async Actor process group (e.g. 4,5,6 or 0)",

@@ -96,18 +96,22 @@ def run_iterate(args, runtime):
             else:
                 raise ValueError(f"Unknown SPIRE_ASYNC_ROLE: {async_role!r}")
         else:
-            state = ppo.run(args.output, settings, args.device, checkpoints, args.iterations, denoise=args.denoise)
+            state = ppo.run(
+                args.output, settings, args.device, checkpoints, args.iterations,
+                denoise=args.denoise, archive_every=args.archive_every, eval_every=args.eval_every,
+            )
     else:
         if args.forever:
             raise ValueError("Continuous training requires an A10 two-chain PPO run")
         from main.iterate import Driver, Settings
-        settings = Settings(**common, ranked_combat=ranked, batch=args.batch, kl=args.kl, archive_every=args.archive_every,
+        settings = Settings(**common, ranked_combat=ranked, batch=args.batch, kl=args.kl,
+                            archive_every=(20 if args.archive_every is None else args.archive_every),
                             fight_macro_ratio=(args.fight_macro_ratio if args.fight_macro_ratio is not None else saved.get("fight_macro_ratio", .5)),
                             outside_pg_scale=(args.outside_pg_scale if args.outside_pg_scale is not None else saved.get("outside_pg_scale", 2.)),
                             price_every=(args.price_every if args.price_every is not None else saved.get("price_every", 1)),
                             price_pairs=(args.price_pairs if args.price_pairs is not None else saved.get("price_pairs", 1024)),
                             split_phase_heads=(False if args.no_split_phase_heads else saved.get("split_phase_heads", ranked)),
-                            eval_every=args.eval_every)
+                            eval_every=(20 if args.eval_every is None else args.eval_every))
         state = Driver(args.output, settings, args.device, runtime=runtime, checkpoints=checkpoints,
                        allow_low_value_ev=args.allow_low_value_ev).run(args.iterations)
     if int(os.environ.get("RANK", 0)) == 0:

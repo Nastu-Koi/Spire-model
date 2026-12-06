@@ -336,3 +336,29 @@ def test_async_first_wave_snapshot_refill_and_shutdown(tmp_path, monkeypatch, fa
             assert report["async_prefetched"] == (n == 2)
             assert (report["prefetch_overlap_seconds"] > 0.) == (n == 2)
         assert not (output/"round-0003").exists()
+
+
+def test_periodic_archive_and_eval_preserve_resume_identity(experiment, monkeypatch):
+    eval_calls = []
+    rest_calls = []
+
+    def fake_eval(checkpoint, dev_seeds, output_dir, *, device, ascension, workers):
+        eval_calls.append((checkpoint.name, dev_seeds, output_dir.name, ascension, workers))
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "report.json").write_text("{}")
+
+    monkeypatch.setattr(ppo, "_run_periodic_eval", fake_eval)
+    monkeypatch.setattr(
+        ppo,
+        "Samplers",
+        lambda *a, **kw: nullcontext(SimpleNamespace(clear_tables=lambda: None, rest=lambda: rest_calls.append(1))),
+    )
+    output = experiment.identity.parent
+    checkpoints = experiment.progress.parent.parent
+    saved = json.loads(experiment.identity.read_text())["settings"]
+    clean = {k: v for k, v in saved.items() if k not in ("config_sha256", "learning_rates_sha256")}
+    settings = ppo.Settings(**clean)
+    ppo.run(output, settings, "cpu", checkpoints, 2, archive_every=2, eval_every=2)
+    assert (checkpoints / "round-0002" / "progress.json").is_file()
+    assert eval_calls == [("round-0002", "dev", "eval-r0002-ema", 10, 1)]
+    assert rest_calls == [1]

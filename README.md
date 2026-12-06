@@ -119,7 +119,7 @@ python -m main --device cuda iterate --distill-run runs/a10-six/distill \
   --output runs/a10-six/ppo --seed-root a10-six-ppo --iterations 10
 ```
 
-每轮运行整局（支持 `--characters` 指定角色集与 `--character-runs Character=N` 按角色局数配比，A9 五角色可使用 `configs/rtxpro6000-a9.json` 及 `outside_pg_scale=3.0`），从当前及前两轮真实存档选取换种子练习，并从本轮整局与练习中抽取 32,768 个不同宏决策。战斗与局外按「角色 × 阶段 × 是否专项练习」分别归一化优势。默认每轮按 4,096 决策步长训练 2 个 epoch（共 16 次优化步），维护衰减率 0.99 的 FP32 EMA 权重；每轮结束后自动清理超出最近 3 轮窗口的历史轨迹分片，仅保留历轮 `report.json` 与 `practice-starts.json`。第 10 轮后，起点、第 10 轮实时权重及 EMA 分别在开发集上做 FP32 贪心评估，报告位于 `evaluation-0010/report.json`。
+每轮运行整局（支持 `--characters` 指定角色集与 `--character-runs Character=N` 按角色局数配比，A9 五角色可使用 `configs/rtxpro6000-a9.json` 及 `outside_pg_scale=3.0`），从当前及前两轮真实存档选取换种子练习，并从本轮整局与练习中抽取 32,768 个不同宏决策。战斗与局外按「角色 × 阶段 × 是否专项练习」分别归一化优势。默认每轮按 4,096 决策步长训练 2 个 epoch（共 16 次优化步），维护衰减率 0.99 的 FP32 EMA 权重；每轮结束后自动清理超出最近 3 轮窗口的历史轨迹分片，仅保留历轮 `report.json` 与 `practice-starts.json`。第 10 轮后，起点、第 10 轮实时权重及 EMA 分别在开发集上做 FP32 贪心评估，报告位于 `evaluation-0010/report.json`；持续训练时可显式传入 `--archive-every N` / `--eval-every N`（配合 `--dev-seeds`），每 N 轮自动归档 `round-NNNN` 并在释放采样池与显存缓存后启动独立子进程完成 FP32 贪心 EMA 开发集评估（输出至 `eval-rNNNN-ema/report.json`，不影响 `iterate.json` 续训校验）。
 
 ### 六角色稠密奖励实验
 
