@@ -1,20 +1,64 @@
 """A10 practice rewards and selection from real, independently reseeded map entries."""
 from collections import defaultdict
+import gzip
+import json
 import math
 import random
 from pathlib import Path
 
 
+def _wave_ruleset(wave_dir, rows):
+    """Return `(has_save, ruleset)` from the first readable fight checkpoint in a wave.
+
+    Standalone Rust saves carry `save.spire_standalone.ruleset`; `.NET` saves do not
+    (`ruleset is None`). When no checkpoint file is present on disk (e.g. unit tests
+    with synthetic paths), returns `(False, None)` so no filtering is applied.
+    """
+    for row in rows:
+        raw = row.get("path")
+        if not raw:
+            continue
+        path = Path(raw)
+        if not path.is_file():
+            candidate = Path(wave_dir) / raw
+            if not candidate.is_file():
+                continue
+            path = candidate
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as stream:
+                data = json.load(stream)
+        except (OSError, ValueError):
+            return False, None
+        standalone = (data.get("save") or {}).get("spire_standalone")
+        return True, standalone.get("ruleset") if isinstance(standalone, dict) else None
+    return False, None
+
+
 def recent_entries(output, round_number):
     from main.play.fights import fight_rows
 
-    starts, results = [], []
+    waves_by_round = []
+    results = []
     for number in range(max(1, round_number - 2), round_number + 1):
         directory = Path(output) / f"round-{number:04d}"
         for wave in sorted(directory.glob("runs-*/fights.jsonl")):
-            starts.extend(fight_rows(directory, wave.parent.name))
+            waves_by_round.append((number, wave.parent, fight_rows(directory, wave.parent.name)))
         if number < round_number and (directory / "practice/fights.jsonl").is_file():
             results.extend(fight_rows(directory, "practice"))
+    current_has_save, current_ruleset = False, None
+    for number, wave_dir, rows in waves_by_round:
+        if number == round_number:
+            has_save, ruleset = _wave_ruleset(wave_dir, rows)
+            if has_save:
+                current_has_save, current_ruleset = True, ruleset
+                break
+    starts = []
+    for number, wave_dir, rows in waves_by_round:
+        if current_has_save and number < round_number:
+            has_save, ruleset = _wave_ruleset(wave_dir, rows)
+            if has_save and ruleset != current_ruleset:
+                continue
+        starts.extend(rows)
     starts.sort(key=lambda r: (r["run_id"], r["fight"]))
     return starts, results
 

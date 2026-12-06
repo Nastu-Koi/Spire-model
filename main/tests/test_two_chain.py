@@ -337,6 +337,38 @@ def test_three_round_practice_pool_persists_its_selection_and_second_boss_quota(
     assert len(fallback) == 40 and all(r["encounter"] == "first" for r in fallback)
 
 
+def test_recent_entries_skips_incompatible_ruleset_waves(tmp_path):
+    import gzip, json
+    from main.learn import practice
+
+    for n, ruleset in [(1, "old-hash"), (2, "old-hash"), (3, "new-hash")]:
+        wave = tmp_path / f"round-{n:04d}/runs-000"
+        fights_dir = wave / "fights"
+        fights_dir.mkdir(parents=True)
+        snap = fights_dir / f"Defect-s{n}-001.json.gz"
+        with gzip.open(snap, "wt", encoding="utf-8") as stream:
+            json.dump({"at": 1, "fight": 1, "save": {"spire_standalone": {"ruleset": ruleset}}}, stream)
+        row = dict(run_id=f"game-{n}-1", fight=1, character="Defect", seed=f"s{n}", act=1, kind="monster",
+                   second_boss=False, encounter="slime", died=False, public_value=0.,
+                   path=str(snap), public_entry="frame")
+        (wave / "fights.jsonl").write_text(json.dumps(row) + "\n")
+    rows, _ = practice.recent_entries(tmp_path, 3)
+    assert {r["seed"] for r in rows} == {"s3"}
+
+    # Once a fourth round shares the new ruleset, both new-ruleset rounds are included.
+    wave4 = tmp_path / "round-0004/runs-000"
+    (wave4 / "fights").mkdir(parents=True)
+    snap4 = wave4 / "fights/Defect-s4-001.json.gz"
+    with gzip.open(snap4, "wt", encoding="utf-8") as stream:
+        json.dump({"at": 1, "fight": 1, "save": {"spire_standalone": {"ruleset": "new-hash"}}}, stream)
+    row4 = dict(run_id="game-4-1", fight=1, character="Defect", seed="s4", act=1, kind="monster",
+                second_boss=False, encounter="slime", died=False, public_value=0.,
+                path=str(snap4), public_entry="frame")
+    (wave4 / "fights.jsonl").write_text(json.dumps(row4) + "\n")
+    rows4, _ = practice.recent_entries(tmp_path, 4)
+    assert {r["seed"] for r in rows4} == {"s3", "s4"}
+
+
 def test_equal_entry_values_share_calibration_across_bins():
     from main.learn.practice import calibrate
 
