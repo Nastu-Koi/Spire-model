@@ -9,9 +9,7 @@
 
 ## 当前路线
 
-最终目标是五角色 A10 整局通关率。当前入口是结构 7 的五角色蒸馏，再从价值准入通过的学生权重启动五角色 A9 合并 PPO。战斗用排序中位优势，初始 64 个入场，药价在 RL 启动前拟合。当前行为见[架构](../architecture.md)和[训练实现](../implementation/learn.md)。
-
-首批 V6 真实训练使用本地入口 `.scratch/model-rebuild/run-training.sh`，先执行 20 轮 A9 蒸馏，再在价值达标的检查点中选留出 KL 最低的一轮启动 20 轮 Defect A9 PPO；无达标轮则停止。实际阶段和日志以本地 `runs/v6-20261118/{phase,launch.log}` 为准。重构时的固定帧验收见 [74](74-model-system-rebuild.md)，它不提供真实训练的能力结论。
+最终目标是全角色高进阶整局通关率。当前主线使用结构 7（384 宽 / 8 层 / 6 头 / SwiGLU 1024，含分离阶段策略头与特权 `PhaseCritic` + `aux_combat`），依托进程内 Rust 原生采样池（`native_sim/` + `NativeSamplers` + `SPOC1` `obs-cache`/`entry-cache` + 采样内联 `value_map` 边界估值）运行 A9 五角色双倍批双链 PPO（`configs/rtxpro6000-a9-v12-262k.json`：`AdamW`、`262k/65k`、`act_stratified_gae=true`、`outside_value_backbone_grad_scale=0.0`、`advantage_clip=3.0`、`other_temperature=1.0`、`practice_use_aux=true`），每 50 轮自动归档并做固定开发集 FP32 贪心 EMA 评估。当前设计与实现见[架构](../architecture.md)、[采样实现](../implementation/play.md)和[训练实现](../implementation/learn.md)。
 
 ## 阶段时间线
 
@@ -50,6 +48,9 @@
 | 11-11 | ppo-one 450M 三循环无提升后搁置；20M 上 ppo-def（交替轮，动量 bug 修复前）212 → 163；ppo-def-joint（合并轮）212 → 239（5 循环），成为当时的主线 | [64](64-two-network-ppo.md)、[69](69-momentum-across-round-kinds.md) |
 | 11-12 ~ 11-16 | V5 蒸馏保真未达标；修正进程导入后续训仍进入平台，11-18 确认退役 | [75](75-retire-structure-v5.md) |
 | 11-18 | V6 接为主线，冻结旧策略，完成重构与固定帧性能优化 | [74](74-model-system-rebuild.md) |
+| 11-23 ~ 11-29 | 结构 7 与 A10 双链 PPO 成型：特权 `PhaseCritic` + `aux_combat`、终局 ±1 与出入场 `ΔV` 边界统一、原生 Alpha v0.114.0 宿主 | [86](86-v7-public-reference-reduction.md)–[99](99-steam-assembly-links.md) |
+| 12-01 ~ 12-04 | A9 五角色 RL 算法稳定性排查与收敛突破：保留主干价值梯度、切 `AdamW` + `outside_value_backbone_grad_scale=0.0` + `advantage_clip=3.0` + `act_stratified_gae` + `practice_use_aux`，淘汰同进程/lag=1 异步与 `PhaseCritic` v2；`v11` 71 轮 500 局 FP32 EMA 达 `43.6%` | [110](110-a9-v5-high-entropy-collapse.md)–[116](116-critic-v2-outside-cross-attn-overfit.md) |
+| 12-05 ~ 12-06 | 进程内 Rust 模拟器与纯 Rust v7 编码器落地（`native_sim/` + `NativeSamplers` + `SPOC1` `obs-cache`/`entry-cache` + 采样内联 `value_map` 边界估值 + `/dev/shm` 有界流式加载），单卡支撑 `262k/65k` 双倍批 `v12-262k`（~420s/轮），并接入 `--archive-every` / `--eval-every` 周期评估与离线工具链内聚 | [117](117-sampling-speed-overhaul-misses.md) |
 
 ## 历史版本与评估
 

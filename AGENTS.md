@@ -12,6 +12,14 @@
 
 使用 single-context 布局；探索代码前按 `docs/agents/domain.md` 读取术语与设计文档。
 
+## 验证命令
+
+- 轻量单测（无引擎/无 GPU）：`/home/nastukoi/miniconda3/envs/sts2/bin/pytest -q -m 'not engine and not cuda'`
+- 原生采样池与核心链路回归：`/home/nastukoi/miniconda3/envs/sts2/bin/pytest -q -W error::UserWarning main/tests/test_native_pool.py main/tests/test_two_chain.py main/tests/test_loader.py main/tests/test_audit_p1_ppo_resume.py`
+- 原生 `.NET` 引擎测试：`/home/nastukoi/miniconda3/envs/sts2/bin/pytest -q -m engine`
+- Rust 模拟器与编码器离线单测：`python3 native_sim/tools/build_campaign.py --offline --test`
+- 重建 `libspire_native.so`：`python3 native_sim/tools/build_campaign.py --offline`
+
 ## 文档
 
 ### 代码改动同步更新文档

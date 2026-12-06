@@ -23,3 +23,7 @@ RL 分片中的 `sampled_value` 保存宏动作第一次有效策略选择的 V(
 多进程加载（`loader.stream`）由 `loader_feeders` 个供给进程按轮转分配窗口。供给进程逐个解码窗口，每个窗口凑满的逻辑批交给为它 fork 的打包进程（`loader_workers` 个，不带线程）；解码下一个窗口时，前 `PACKING_WINDOWS`（2）个窗口的打包进程仍在打包，所以一个供给进程同时持有至多三个窗口。打包进程把整条消息序列化好写进自己的管道，供给进程不解包、原样转发给训练进程。每个供给进程最后一个窗口凑不满一个逻辑批的尾数交给单独的尾批进程；各供给进程的尾数到齐后，尾批进程按供给进程编号顺序拼接并立即打包，与供给进程的打包并行。尾数拼出的完整批就绪即可交付，唯一不足一个逻辑批的结果在所有完整批之后交付。逻辑批的组成与张量只由种子和窗口分配决定，与在哪个进程打包无关；`unregistered` 只列打包进程词表此前没见过的名字，哪一批列出取决于进程，词表汇报的并集不变。
 
 每个打包进程在创建共享张量前，将自己的 PID 登记到本次流专用的临时目录。训练进程结束供给进程组后按登记记录回收未消费的共享文件，提前结束也能找到已经退出的打包进程。训练进程仍映射的文件按完整文件名保留，到后续清理时再检查。
+
+## `SPOC1` 观测与入场紧凑缓存
+
+训练波支持将每局已编码的公开观测、去重字段行与局部程序、合法动作掩码、采样分布及特权行打包为二进制旁路 `obs-cache/`（格式 `SPOC1`，见 `main/data/obs_cache.py`）；原生 Rust 采样波在 `shard_frames=False` 下跳过完整 JSON 分片 `accepted/*.jsonl.gz` 与 `decisions.jsonl.gz`，仅保留 `obs-cache/`、`entry-cache/`（战斗练习公开入场帧紧凑缓存）、`gae-scalars.jsonl.gz`、`fights/`、`index.jsonl.gz` 与 `contracts.json`（失败对局仍写入 `quarantine/`）。`loader.stream` 走 `obs-cache/` 快速路径时通过消费确认管道将 `/dev/shm` 在途逻辑批上限限制为 `CACHED_INFLIGHT_BATCHES=16`，并按 `MAX_CACHED_EPOCH_DECISIONS=200_000` 控制是否跨 epoch 缓存（超阈值时逐 epoch 重流式加载，避免大批量撑爆 `/dev/shm`）。
