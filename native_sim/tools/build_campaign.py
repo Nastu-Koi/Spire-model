@@ -144,9 +144,6 @@ if __name__ == "__main__":
     parser.add_argument("--test", action="store_true", help="Run cargo test instead of cargo build")
     args = parser.parse_args()
     cache = ROOT / "target" / "campaign-upstream"
-    shared_sim = Path("/home/nastukoi/main/Spire-simulator/target")
-    if not (cache / ".git").is_dir() and (shared_sim / "campaign-upstream" / ".git").is_dir():
-        cache = shared_sim / "campaign-upstream"
     source = args.source or cache
     if args.offline:
         os.environ["GIT_NO_LAZY_FETCH"] = "1"
@@ -161,8 +158,6 @@ if __name__ == "__main__":
         command.append("--offline")
     environment = dict(os.environ, SPIRE_RULESET_SHA256=ruleset)
     local_tools = ROOT / "target/build-tools"
-    if not (local_tools / "rust/bin/cargo").is_file() and (shared_sim / "build-tools/rust/bin/cargo").is_file():
-        local_tools = shared_sim / "build-tools"
     compiler_bin = local_tools / "rust/bin"
     if shutil.which("cargo") is None and (compiler_bin / "cargo").is_file():
         environment["PATH"] = os.pathsep.join((str(compiler_bin), os.environ.get("PATH", os.defpath)))
