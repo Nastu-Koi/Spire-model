@@ -1308,4 +1308,87 @@ mod confirm_grant_test {
         assert_eq!(c.game.run_state.pending_card_grants.len(), 1);
         assert_eq!(c.game.run_state.master_deck.len(), deck_before + 1);
     }
+
+    #[test]
+    fn value_map_clears_transient_overlays_and_pending_choices() {
+        use sts2_core::runstate::ScreenReward;
+        use sts2_core::{EventId, PotionKind, RelicId};
+
+        let mut base =
+            Campaign::reset("CHARACTER.NECROBINDER", "48DC6943D81B3A70", 9).expect("campaign");
+        base.value.enabled = true;
+        // Advance past Neow so the act 1 map is active.
+        while base.game.phase() != Phase::MapChoice {
+            base.advance(0).expect("advance to map");
+        }
+
+        let cases: Vec<(&str, Box<dyn Fn(&mut Campaign)>)> = vec![
+            (
+                "pending_deck_upgrades",
+                Box::new(|c| {
+                    c.game.run_state.pending_deck_upgrades = 1;
+                    c.game.run_state.current_event = Some(EventId::BattlewornDummy);
+                }),
+            ),
+            (
+                "pending_card_grants",
+                Box::new(|c| {
+                    c.game.run_state.pending_card_grants.push(PendingCardGrant {
+                        options: vec![mk_card(9301, CardId::StrikeIronclad)],
+                        pick: 1,
+                        min_pick: 0,
+                    });
+                }),
+            ),
+            (
+                "chest_relic_reward_screen",
+                Box::new(|c| {
+                    c.game
+                        .debug_open_reward_screen(vec![ScreenReward::ChestRelic(RelicId::Anchor)]);
+                }),
+            ),
+            (
+                "pending_potion_swaps",
+                Box::new(|c| {
+                    c.game.debug_queue_potion_swap(PotionKind::FirePotion);
+                }),
+            ),
+        ];
+
+        for (label, mutate) in cases {
+            let mut c = base.clone();
+            c.value.entry = Some((c.history.len(), Box::new(c.game.run_state.clone())));
+            c.game.run_state.current_hp -= 1;
+            mutate(&mut c);
+            let res = values::finish_frames(&mut c, false, false).expect("finish_frames");
+            for key in ["before_packet", "after_packet"] {
+                let pkt = &res[key];
+                assert_eq!(
+                    pkt["core"]["phase"].as_str(),
+                    Some("map"),
+                    "{label} ({key}): expected phase=map, got {}",
+                    pkt["core"]["phase"]
+                );
+                assert!(
+                    pkt["core"]["rewards"].is_null(),
+                    "{label} ({key}): expected null rewards on value_map"
+                );
+                assert!(
+                    pkt["core"]["event"].is_null(),
+                    "{label} ({key}): expected null event on value_map"
+                );
+                let legal = pkt["core"]["legal"].as_array().expect("legal array");
+                assert!(
+                    !legal.is_empty(),
+                    "{label} ({key}): expected non-empty map legal moves"
+                );
+                for act in legal {
+                    assert!(
+                        act.get("move").is_some(),
+                        "{label} ({key}): unexpected non-map action on value_map: {act}"
+                    );
+                }
+            }
+        }
+    }
 }

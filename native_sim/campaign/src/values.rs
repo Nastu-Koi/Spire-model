@@ -392,38 +392,9 @@ pub fn resume(game: &mut Campaign, mode: &str, req: &Value) -> Result<(), String
             if *owner != player(old) {
                 return Err("Unrecognized valuation resource set".into());
             }
-            state.current_hp = old.current_hp;
-            state.max_hp = old.max_hp;
-            state.gold = old.gold;
-            state.max_potion_slots = old.max_potion_slots;
-            state.potions.clone_from(&old.potions);
-            state
-                .potion_slot_indices
-                .clone_from(&old.potion_slot_indices);
-            state.master_deck.clone_from(&old.master_deck);
-            state.relics.clone_from(&old.relics);
-            state.relic_counters.clone_from(&old.relic_counters);
-            state.relic_floors.clone_from(&old.relic_floors);
-            state.archaic_cards = old.archaic_cards;
-            state.orobas_relics = old.orobas_relics;
+            apply_entry_resources(state, old);
         }
-        game.empty_rewards = false;
-        game.combat_rewards = false;
-        game.selected = None;
-        game.shop_removal = false;
-        game.game.load_value_map();
-        install_map(game);
-        let rs = &game.game.run_state;
-        game.value.completed_map = rs
-            .current_act_map
-            .as_ref()
-            .and_then(|m| {
-                m.get_point(*rs.visited_map_coords.last()?).map(|node| {
-                    node.point_type == sts2_core::map::MapPointType::Boss
-                        && node.children.is_empty()
-                })
-            })
-            .unwrap_or(false);
+        prepare_value_map_clone(game);
         return Ok(());
     }
     if game.game.phase() != Phase::MapChoice || meta["floor"] != floor(&game.game.run_state) {
