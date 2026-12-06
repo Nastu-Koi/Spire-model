@@ -25,7 +25,6 @@ A10 使用一个共享主干和战斗、局外两组动作头与价值头。蒸�
 | `main/play/` | 对局循环、多进程采样、整局轮、战斗组、战斗评估集、评估报告（[play](docs/implementation/play.md)） |
 | `main/learn/`、`main/iterate.py`、`main/distill.py` | 数据供给、训练器、价值头与 GAE、裁剪目标、战斗代价与战斗组优势、训练驱动、蒸馏（[learn](docs/implementation/learn.md)） |
 | `main/steam/` | 实机接管（[steam](docs/implementation/steam.md)） |
-| `spire_codex_data/` | 公开对局下载、来源审计与愚者人类回放对齐；独立工具，训练不读它的产出（[demos](docs/implementation/demos.md)） |
 | `public_history/` | 无头与 Steam 共用的公开历史状态机（[env](docs/implementation/env.md#公开历史c)） |
 | `steam_takeover/` | Steam Mod：实机接管的控制桥接（[steam](docs/implementation/steam.md)） |
 | `alpha_host/` | AlphaDefect v0.114.0 原生无头引擎适配宿主（由 `scripts/build_alpha_host.py` 构建） |
@@ -200,26 +199,11 @@ python -m main fight-compare runs/<运行>/own-fights/<a> [runs/<运行>/own-fig
 # 抽一次，之后固定：普通、精英、Boss 3:4:4，类内均匀，--root 定随机数
 python -m main fight-set --sources <入场存档目录…> --exclude <要排除的 selection.json…> \
   --root <名字> --output data/<名字>
-# 求解器在同一批存档上打一遍（按毫秒计时，不与采样或别的重任务并行）
-python -m spire_codex_data.entry_battles run --selection data/<名字>/fights.json --output data/<名字>/solver
 ```
 
-- `fight-set` 的来源是入场存档目录（每份存档一个文件，带对局的角色、种子、难度；整局轮的 `run/fights/` 不带，从同波的 `fights.jsonl` 补），去掉事件战斗和 `--exclude` 的 selection 里的战斗，默认 440 场。写出 `saves/`、`fights.json`（也是 `entry_battles` 的 selection）与 `seeds.json`。整局轮的入场存档会被训练的清理步删掉，要先复制出来。
+- `fight-set` 的来源是入场存档目录（每份存档一个文件，带对局的角色、种子、难度；整局轮的 `run/fights/` 不带，从同波的 `fights.jsonl` 补），去掉事件战斗和 `--exclude` 的 selection 里的战斗，默认 440 场。写出 `saves/`、`fights.json` 与 `seeds.json`。整局轮的入场存档会被训练的清理步删掉，要先复制出来。
 - 集的种子不能拿去采样：`iterate --exclude-seeds` 要连同默认列表一起列上它的 `seeds.json`。`fight-eval` 会核对集的种子不在检查点的训练种子里。
 - 格式与口径见 [play](docs/implementation/play.md#评估)。
-
-## 示范生成与搜索解耦
-
-`spire_codex_data`（下载公开对局与愚者人类回放对齐）是独立工具，命令见 [demos](docs/implementation/demos.md)；训练不读它的产出。旧 C# `combat_solver_cli/` 已从本仓库删除。
-
-愚者精英和 Boss 的人类回放可在 v0.114.0 Alpha 宿主里逐步重放。以下命令复用已审计的回放清单和玩家划分，输出按训练、验证分开的完整战斗决策。输入规格及隔离原因见 [人类战斗回放](docs/implementation/demos.md#愚者精英和-boss-的人类回放)。
-
-```bash
-python -m spire_codex_data.replay_align \
-  --manifest runs/a10-v7-redesign/fool-r219-teacher/human.json \
-  --raw data/fool-r219-spire-codex \
-  --output runs/a10-v7-redesign/fool-native-alignment --workers 4
-```
 
 ## Steam
 

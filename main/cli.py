@@ -276,7 +276,7 @@ def parser():
     )
     x.add_argument(
         "--solver",
-        help="Output of `spire_codex_data.entry_battles run` on the set; the set's solver/ if it has one",
+        help="Optional pre-generated solver results directory for the set; defaults to the set's solver/ if present",
     )
     x.add_argument(
         "--precision",

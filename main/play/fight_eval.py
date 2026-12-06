@@ -3,10 +3,9 @@
 A set (`build_set`) is a few hundred fights the policy walked into, normal, elite and
 boss 3:4:4 (`fight_groups.quotas`), drawn evenly within each kind from a directory of
 entry saves and copied into the set's own directory: the saves (`SAVES`), the list of
-the fights (`MANIFEST`, a selection as `spire_codex_data.entry_battles` reads one, so
-that the solver fights the same saves) and the seeds of their runs (`SEEDS`, a seed
+the fights (`MANIFEST`) and the seeds of their runs (`SEEDS`, a seed
 file for `iterate --exclude-seeds`). An entry save names its run's character, seed
-and ascension beside the save itself, as the solver reads it.
+and ascension beside the save itself.
 
 `play_set` plays every fight once by the policy's most likely action (`sample=False`),
 in the engines of sampling processes, from its entry save to the first decision after

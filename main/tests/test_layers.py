@@ -50,21 +50,6 @@ def test_no_subpackage_imports_one_above_or_beside_it():
     assert not wrong, "\n".join(sorted(wrong))
 
 
-def test_only_the_top_reaches_outside_main():
-    """Below the top, `main` does not import the demonstration and solver pipelines,
-    which import it."""
-    wrong = []
-    for path in MAIN.rglob("*.py"):
-        if "tests" in path.parts:
-            continue
-        module = ".".join(path.relative_to(MAIN.parent).with_suffix("").parts)
-        if unit(module) == "top":
-            continue
-        wrong += [f"{module} -> {target}" for target in imports(path)
-                  if target.split(".")[0] == "spire_codex_data"]
-    assert not wrong, "\n".join(sorted(wrong))
-
-
 def test_nothing_imports_the_command_line_entry():
     wrong = []
     for path in MAIN.rglob("*.py"):

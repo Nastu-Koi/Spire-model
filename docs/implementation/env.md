@@ -31,7 +31,7 @@
 
 ## 控制分工
 
-`control.py` 为运行、索引、训练和 `spire_codex_data` 的锚点生成提供同一套判断：
+`control.py` 为运行、索引与训练提供同一套判断：
 
 - 普通宝箱（宝箱节点与问号房间里的）进入 `treasure` 阶段，统一执行 `treasure-open-take-leave-v1`：开箱 → 领取遗物 → 离开；出现多个可选遗物时报错，不擅自选第一个。遗物触发的选牌仍交给策略。
 - 事件仅有一个可用 `CHOOSE_EVENT_OPTION`、其余合法动作仅为 `DISCARD_POTION`（或没有药水动作）时自动执行该选项；有可用药水、第二个事件选项或其他实质动作时交给模型，锁定选项不算可用。
@@ -128,9 +128,9 @@ python public_history/tests/full_runs.py /absolute/Sts2Headless.dll /tmp/history
 
 ## 已知的坑
 
-- 改引擎公开字段或随机数消耗会让重放证据与夹具的状态哈希失效；字段变化可用 `combat_solver_cli/tests/native/refresh_hashes.py` 重写哈希，随机数消耗变化则只能重新捕获。
+- 改引擎公开字段或随机数消耗会让重放证据与夹具的状态哈希失效，需要重新捕获夹具。
 - 引擎测试会重新编译 worker；有任务在跑时不要在主仓库编译。
-- `CardSelectCmd` 装了测试选牌器就跳过选牌的暂停信号（`SignalPlayerChoiceBegun`），而真实游戏的 `StartTurn` 靠这个信号在回合准备第一次选牌时先跑 `AfterSideTurnStart`（橙子面团生成牌、提灯给能量等），再回到准备里余下的遗物。引擎因此在带选择上下文的选牌里让测试选牌器暂时让位（`SelectionMetadata`），游戏走本地玩家的路径：发出暂停信号，再问本地选牌器，而本地选牌器就是同一个无头选牌器（`RunSimulator.InstallSelector`）。去掉它，回合准备的手牌与随机数消耗就会与真实游戏不同（烤火手套的消耗选牌时手里还没有橙子面团的牌，选择悖论的生成牌在 `CombatCardGeneration` 上差一次生成），求解器按真实游戏模拟的计划也对不上（[solver](solver.md#回合准备选牌)）。
+- `CardSelectCmd` 装了测试选牌器就跳过选牌的暂停信号（`SignalPlayerChoiceBegun`），而真实游戏的 `StartTurn` 靠这个信号在回合准备第一次选牌时先跑 `AfterSideTurnStart`（橙子面团生成牌、提灯给能量等），再回到准备里余下的遗物。引擎因此在带选择上下文的选牌里让测试选牌器暂时让位（`SelectionMetadata`），游戏走本地玩家的路径：发出暂停信号，再问本地选牌器，而本地选牌器就是同一个无头选牌器（`RunSimulator.InstallSelector`）。去掉它，回合准备的手牌与随机数消耗就会与真实游戏不同（烤火手套的消耗选牌时手里还没有橙子面团的牌，选择悖论的生成牌在 `CombatCardGeneration` 上差一次生成）。
 
 ### Alpha 原生宿主
 
